@@ -31,6 +31,16 @@ class Unknown(RuntimeError):
     """Observation incomplete. Reconcile without losing the job."""
 
 
+class Rejected(Unknown):
+    """A submission provably failed before starting or PBS explicitly refused it."""
+
+
+_REFUSAL = re.compile(
+    r"qsub: (?:Unknown queue|Queue is not enabled|Maximum number of jobs already in queue"
+    r"|Job violates queue and/or server resource limits|Unauthorized Request|Bad UID for job execution)"
+)
+
+
 def check(value, message):
     if not value:
         raise Unknown(message)
@@ -115,6 +125,7 @@ def render(spec, job):
         "#PBS -N " + job["name"], "#PBS -r n", "#PBS -c n", "#PBS -j oe", "#PBS -k oe",
         "set -euo pipefail", "umask 077",
         "exec > >(tee -a " + shlex.quote(str(directory / "pbs.log")) + ") 2>&1",
+        '[[ "${PBS_QUEUE:?}" == ' + shlex.quote(QUEUES[q]) + ' ]] || exit 64',
         "cd " + shlex.quote(spec["release"]),
         "exec " + " ".join(map(shlex.quote, cmd)), ""])
 
@@ -170,6 +181,9 @@ class PBS:
             r = subprocess.run(args, capture_output=True, text=True, env=env, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             event(self.audit, "ERROR", call=ident, error=str(e))
+            if (args[0] == "qsub" and isinstance(e, (FileNotFoundError, PermissionError))
+                    and e.filename == args[0]):
+                raise Rejected(str(e)) from e
             raise Unknown(str(e)) from e
         # Do not retain Variable_List (may contain credentials) in scheduler logs.
         mutation = args[0] in ("qsub", "qdel")
@@ -179,6 +193,9 @@ class PBS:
               sha256=hashlib.sha256(r.stdout.encode()).hexdigest(), error=error,
               stderr_sha256=hashlib.sha256(r.stderr.encode()).hexdigest())
         if r.returncode:
+            if (args[0] == "qsub" and r.returncode > 0 and not r.stdout.strip()
+                    and _REFUSAL.fullmatch(r.stderr.strip())):
+                raise Rejected(r.stderr.strip())
             raise Unknown("%s returned %d: %s" % (args[0], r.returncode, error or "see audit"))
         return r.stdout
 
@@ -243,20 +260,28 @@ class PBS:
         check(sha(script) == job["script_sha"], "script changed before qsub")
         check(now() < DEADLINE, "past submission deadline")
         write(folder / "intent.json", dict(job=job, **stamp()))
-        output = self.command(["qsub", str(script)], timeout=60)
+        try:
+            output = self.command(["qsub", str(script)], timeout=60)
+        except Rejected as e:
+            write(folder / "rejected.json", dict(job=job, reason=str(e), **stamp()))
+            raise
         jid = output.strip()
         check(ID.fullmatch(jid), "qsub output ambiguous")
         write(folder / "submitted.json", dict(id=jid, **stamp()))
         return jid
 
-    def cancel_queued(self, job):
+    def cancel_queued(self, job, authorize=None, *, held_sibling=False):
+        allowed = {"Q", "H"} if held_sibling and authorize is not None else {"Q"}
         row = self.observe(job)
-        if row["job_state"] != "Q":
+        if row["job_state"] not in allowed:
             return
         # Revoke under the same gate as GPU acquisition before a Q -> R race.
         folder = Path(job["folder"])
         with lock(folder.parent / "gate.lock", wait=True):
             check(not (folder / "owner.json").exists(), "never cancel the writer")
+            check(sha(folder / "stage.pbs") == job["script_sha"], "candidate script changed")
+            if authorize is not None and not authorize():
+                return
             write(folder / "revoked.json", dict(id=job["id"], **stamp()))
-        if self.observe(job)["job_state"] == "Q":
+        if self.observe(job)["job_state"] in allowed:
             self.command(["qdel", job["id"]])

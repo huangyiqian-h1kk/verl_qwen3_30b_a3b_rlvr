@@ -18,6 +18,6 @@ args=()
 for var in D3_ATTEMPT D3_GENERATION D3_ROOT D3_TASK D3_QUEUE D3_HOME D3_ENV D3_RELEASE D3_UPSTREAM D3_ASSETS D3_RANK PBS_JOBID; do
     args+=(--env "$var=${!var}")
 done
-singularity exec --cleanenv --nv --no-home --pwd "$D3_RELEASE" \
+singularity exec --pid --cleanenv --nv --no-home --pwd "$D3_RELEASE" \
     --bind "/groups:/groups,$PBS_LOCALDIR/d3tmp:/tmp" "${args[@]}" "$D3_ENV/slime0614-abci.sif" \
     bash "$D3_RELEASE/d3_mopd/container.sh" > "$D3_ATTEMPT/container_$rank.log" 2>&1

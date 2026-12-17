@@ -114,7 +114,8 @@ def run_payload(root, folder, spec, token, lease):
     try:
         failures = 0
         while proc.poll() is None:
-            write(folder / "heartbeat.json", dict(pid=proc.pid, **stamp()))
+            write(folder / "heartbeat.json", dict(pid=proc.pid, id=token["id"],
+                  generation=token["generation"], **stamp()))
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -167,6 +168,8 @@ def worker(root, folder):
     check(spec["root"] == str(root) and spec["release"] == str(RELEASE)
           and job["folder"] == str(folder) and ID.fullmatch(jid), "worker identity")
     check(q in spec["queues"] and (name != "r4" or q == "reserved"), "queue not allowed")
+    if "PBS_QUEUE" in os.environ:
+        check(os.environ["PBS_QUEUE"] == QUEUES[q], "actual PBS queue mismatch")
     check(job["name"] == os.environ["PBS_JOBNAME"], "wrong job name")
     check(sha(RELEASE / "d3_mopd/guardian.py") == spec["guardian_sha"] and
           sha(RELEASE / "d3_mopd/pbs.py") == spec["pbs_sha"], "guardian release changed")
@@ -184,14 +187,16 @@ def worker(root, folder):
     with lock(pair / "gate.lock", wait=True):
         state = read(task_file(root, name))
         current = state.get("jobs", {}).get(q, {})
-        if (state["spec"] != spec or state["status"] != "OPEN" or
+        if (state["spec"] != spec or state["registration"] != request["registration"]
+                or state["status"] != "OPEN" or
                 current.get("folder") != str(folder) or (folder / "revoked.json").exists()
                 or (root / "STOP").exists()):
             return skipped(folder, "inactive, revoked or stopped")
         check(sha(folder / "stage.pbs") == current["script_sha"], "PBS script modified")
         if (pair / "owner.json").exists():
             return skipped(folder, "paired owner already admitted")
-        token = dict(id=jid, generation=uuid.uuid4().hex, folder=str(folder), queue=q,
+        token = dict(id=jid, generation=uuid.uuid4().hex, registration=state["registration"],
+                     folder=str(folder), queue=q,
                      task=name, **identity())
         acquiring = lock(writer(root, name))
         try:
@@ -210,6 +215,13 @@ def worker(root, folder):
         acquiring.__exit__(None, None, None)
 
 
+def completed_payload(folder, owner, result, outcome):
+    status = result.get("status")
+    return (owner and outcome.get("rc") == 0 and not outcome.get("signals")
+            and outcome.get("token") == owner and status in ("PASS", "RESUME_REQUIRED")
+            and status == outcome.get("status") and outcome.get("result_sha") == sha(folder / "result.json"))
+
+
 def classify(job, row):
     """Only observed terminal jobs reach this point. External signs never cover a real FAIL."""
     folder = Path(job["folder"])
@@ -224,11 +236,8 @@ def classify(job, row):
         return "IDENTITY_ERROR"
     if result.get("status") == "FAIL":
         return "PAYLOAD_FAILURE"
-    if code == "0" and owner and outcome.get("rc") == 0 and not outcome.get("signals"):
-        status = result.get("status")
-        if (outcome.get("token") == owner and status in ("PASS", "RESUME_REQUIRED")
-                and status == outcome.get("status") and outcome.get("result_sha") == sha(folder / "result.json")):
-            return status
+    if code == "0" and completed_payload(folder, owner, result, outcome):
+        return result["status"]
     if outcome and outcome.get("rc") not in (0, -15, -9, 137, 143) and not outcome.get("signals"):
         return "PAYLOAD_FAILURE"
     if code in ("271","265") and re.fullmatch(
@@ -314,6 +323,10 @@ class Guardian:
                 check(not active(writer(self.root, spec["task"])), "ended writer still holds lock")
             reason = classify(job, row)
             report = dict(job=job, result=reason, pbs=job["observation"], **stamp())
+            if q == "spot":
+                event(self.log, "SPOT_TERMINAL", job_id=job["id"], task=spec["task"],
+                      nodes=spec["nodes"], walltime=(row.get("resources_used") or {}).get("walltime"),
+                      requested_ceiling=str(RATE * spec["nodes"] * spec["hours"]))
             write(folder / "terminal.json", report)
             event(self.log, "TERMINAL", report=report)
             st["last_terminal"] = report
@@ -336,6 +349,54 @@ class Guardian:
                 # are fenced by state before any lock is released.
                 os.replace(pair / "owner.json", folder / "retired_owner.json")
 
+    def rejected(self, st, q, job):
+        folder = Path(job["folder"])
+        proof = read(folder / "rejected.json")
+        check(proof["job"] == job == read(folder / "intent.json")["job"]
+              and not (folder / "submitted.json").exists() and not (folder / "boot.json").exists(),
+              "conflicting submission evidence")
+        count = st.setdefault("refusals", {}).get(q, {}).get("count", 0) + 1
+        delay = min(1800, 60 * 2**min(5, count-1))
+        st["refusals"][q] = dict(count=count, proof=proof,
+                                  retry_after=(now()+dt.timedelta(seconds=delay)).isoformat())
+        del st["jobs"][q]
+        self.save(st)
+        event(self.log, "QSUB_REJECTED", task=st["spec"]["task"], **st["refusals"][q])
+
+    def can_revoke(self, st, job, owner):
+        """Recheck the candidate and winner under this pair's admission gate."""
+        folder = Path(job["folder"])
+        request = read(folder / "request.json")
+        check(folder.parent == Path(st["pair"]) and request["registration"] == st["registration"]
+              and request["spec"] == st["spec"] and request["job"]["script_sha"] == job["script_sha"]
+              and read(folder / "submitted.json")["id"] == job["id"], "stale backup")
+        if (self.root / "STOP").exists() or st["status"] != "OPEN":
+            return True
+        if not owner or read(folder.parent / "owner.json") != owner:
+            return False
+        winner = Path(owner["folder"])
+        current = st["jobs"][owner["queue"]]
+        check(winner.parent == folder.parent and winner != folder and current["folder"] == str(winner)
+              and owner["registration"] == st["registration"] and current.get("id") == owner["id"]
+              and read(winner / "owner.json") == owner, "owner identity conflict")
+        if current["observation"]["job_state"] != "R":
+            return False
+        half = read(winner / "halfway.json", {})
+        if owner["queue"] != "spot" and half.get("status") != "PASS":
+            return False
+        # The payload may have committed and relinquished the lease while PBS
+        # still reports R. Only a sealed, successful outcome then suffices.
+        result = read(winner / "result.json", {})
+        outcome = read(winner / "outcome.json", {})
+        if completed_payload(winner, owner, result, outcome):
+            return True
+        heart = read(winner / "heartbeat.json", {})
+        return (not outcome and result.get("status") != "FAIL" and heart.get("id") == owner["id"]
+                and heart.get("generation") == owner["generation"]
+                and (owner["queue"] == "spot" or half.get("generation") == owner["generation"])
+                and 0 <= (now()-dt.datetime.fromisoformat(heart["utc"])).total_seconds() <= 120
+                and active(writer(self.root, st["spec"]["task"])))
+
     def reconcile(self, st):
         if not st["jobs"]:
             self.complete(st)
@@ -344,6 +405,9 @@ class Guardian:
         for q, job in list(st["jobs"].items()):
             folder = Path(job["folder"])
             if not job.get("id"):
+                if (folder / "rejected.json").exists():
+                    self.rejected(st, q, job)
+                    continue
                 if not (folder / "intent.json").exists():
                     # Controller stopped after saving the intent path but before
                     # PBS.submit wrote its durable invocation marker.
@@ -368,7 +432,7 @@ class Guardian:
                 os.replace(pair / "owner.json", old / "retired_owner.json")
                 owner = {}
         for q,job in list(st["jobs"].items()):
-            if job["observation"]["job_state"] != "Q" or job["folder"] == owner.get("folder"):
+            if job["observation"]["job_state"] not in ("Q","H") or job["folder"] == owner.get("folder"):
                 continue
             cancel = (self.root / "STOP").exists() or st["status"] != "OPEN"
             if owner:
@@ -378,7 +442,8 @@ class Guardian:
                 if current["observation"]["job_state"] == "R":
                     cancel |= owner["queue"] == "spot" or halfway.get("status") == "PASS"
             if cancel:
-                self.pbs.cancel_queued(job)
+                self.pbs.cancel_queued(job, lambda: self.can_revoke(st, job, owner),
+                                       held_sibling=bool(owner) or st["status"] in ("FINISHING", "NEXT"))
         self.complete(st)
         self.save(st)
 
@@ -405,9 +470,15 @@ class Guardian:
         write(folder / "request.json", dict(spec=spec, job=job, registration=st["registration"]))
         st["jobs"][q] = job
         self.save(st)
-        job["id"] = self.pbs.submit(job)
+        try:
+            job["id"] = self.pbs.submit(job)
+        except pbs.Rejected:
+            self.rejected(st, q, job)
+            return False
+        st.get("refusals", {}).pop(q, None)
         self.save(st)
         event(self.log, "SUBMITTED", job=job, registration=st["registration"], segment=st["segment"])
+        return True
 
     def admit(self, states):
         waiting = [s for s in states if s["status"] in ("OPEN", "READY")
@@ -431,6 +502,9 @@ class Guardian:
             for q in spec["queues"]:
                 if q in st["jobs"] or counts[q]+spec["nodes"] > 3:
                     continue
+                refusal = st.get("refusals", {}).get(q)
+                if refusal and now() < dt.datetime.fromisoformat(refusal["retry_after"]):
+                    continue
                 need_bytes = 0 if st["jobs"] else spec["reserve_bytes"]
                 if used["headroom"] < reserved + need_bytes:
                     st["admission"] = dict(reason="storage", reserved=reserved, required=need_bytes, **used)
@@ -449,6 +523,10 @@ class Guardian:
                     if point_room is None:
                         user, group = self.pbs.points()
                         point_room = min(POINT_LIMIT-user, group)
+                    event(self.log, "SPOT_BUDGET", task=spec["task"], user_used=str(user),
+                          user_available=str(POINT_LIMIT-user), group_available=str(group),
+                          pending_ceiling=str(points), candidate_ceiling=str(cost), rate=str(RATE),
+                          allowed=point_room >= points + cost)
                     if point_room < points + cost:
                         st["admission"] = dict(reason="points", remaining=str(point_room),
                                                projected=str(points+cost))
@@ -457,7 +535,8 @@ class Guardian:
                 if self.stopped():
                     return
                 st.pop("admission", None)
-                self.propose(st, q)
+                if not self.propose(st, q):
+                    continue
                 reserved += need_bytes
                 counts[q] += spec["nodes"]
                 points += cost
@@ -524,6 +603,7 @@ def main():
         print(json.dumps(register(root, a.task, a.payload, a.nodes, a.hours, a.reserve_bytes,
                                   a.replace, a.reserved_only), indent=2))
     elif a.action == "worker":
+        check(os.environ.get("PBS_QUEUE") in QUEUES.values(), "missing or unknown PBS_QUEUE")
         return worker(root, a.attempt.resolve())
     elif a.action == "status":
         print(json.dumps(dict(tasks=g.states(), heartbeat=read(g.control / "heartbeat.json"),

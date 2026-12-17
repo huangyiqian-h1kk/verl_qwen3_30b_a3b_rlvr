@@ -20,12 +20,12 @@ else
 fi
 source "$D3_RELEASE/d3_mopd/train_args.sh"
 python3 -m d3_mopd.preflight -- "${D3_ARGS[@]}"
-trap 'rc=$?; trap - EXIT; if [[ $D3_RANK == 0 ]]; then echo "$rc" > "$D3_ATTEMPT/ray_finished"; fi; exit "$rc"' EXIT
+trap 'rc=$?; trap - EXIT; if [[ $D3_RANK == 0 ]]; then echo "$rc" > "$D3_ATTEMPT/ray_finished"; fi; timeout 45s ray stop --force || true; exit "$rc"' EXIT
 ip=$(python3 -c 'import socket;print(socket.gethostbyname(socket.gethostname()))')
 if [[ $D3_RANK == 0 ]]; then
     port=$(python3 -c 'import socket;s=socket.socket();s.bind(("",0));print(s.getsockname()[1]);s.close()')
     ray start --head --node-ip-address="$ip" --port="$port" --temp-dir=/tmp/r --num-gpus=8 \
-        --object-store-memory=137438953472 --disable-usage-stats --include-dashboard=false
+        --min-worker-port=24000 --max-worker-port=28000 --object-store-memory=137438953472 --disable-usage-stats --include-dashboard=false
     export RAY_ADDRESS="$ip:$port"
     echo "$RAY_ADDRESS" > "$D3_ATTEMPT/ray.tmp"
     mv "$D3_ATTEMPT/ray.tmp" "$D3_ATTEMPT/ray_address"
@@ -38,7 +38,7 @@ else
     done
     set -x
     ray start --address="$(cat "$D3_ATTEMPT/ray_address")" --node-ip-address="$ip" --num-gpus=8 \
-        --object-store-memory=137438953472 --disable-usage-stats
+        --min-worker-port=24000 --max-worker-port=28000 --object-store-memory=137438953472 --disable-usage-stats
     set +x
     until [[ -e "$D3_ATTEMPT/ray_finished" ]]; do sleep 5; done
 fi

@@ -2,7 +2,7 @@
 import asyncio
 from collections import Counter
 from contextlib import contextmanager
-import hashlib
+import socket
 import json
 import math
 import os
@@ -73,12 +73,26 @@ def stop_all(children):
 def servers(models,tp,tag):
     """Private loopback engines, only on a verified eight-GPU PBS node."""
     require(tp*len(models)==8 and os.environ.get("D3_GPU_NODE")=="1","invalid placement")
+    with socket.socket() as test:
+        test.bind(("127.0.0.1",0))
+    # Avoid both existing listeners and sockets in TIME_WAIT after a handoff.
+    for base in range(44000,59000,1500):
+        try:
+            for off in [0,1000]:
+                for i in range(len(models)):
+                    with socket.socket() as test:
+                        test.bind(("127.0.0.1",base+100*i+off))
+        except OSError:
+            continue
+        break
+    else:
+        raise RuntimeError("no engine port range available")
     children=[]
     urls={}
     handles=[]
     try:
         for i,(key,path) in enumerate(models.items()):
-            port=44101+100*i
+            port=base+100*i
             urls[key]=f"http://127.0.0.1:{port}/generate"
             devices=",".join(str(x) for x in range(i*tp,(i+1)*tp))
             a=[sys.executable,"-u","-m","sglang.launch_server","--host","127.0.0.1","--port",str(port),
