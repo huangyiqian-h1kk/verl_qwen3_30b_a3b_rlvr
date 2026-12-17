@@ -23,11 +23,14 @@ def initialize(args):
     ordered=sorted(nodes,key=lambda n:ipaddress.ip_address(n["NodeManagerAddress"]))
     args.d3_trainer_node_id=ordered[0]["NodeID"]
     log("PLACEMENT",topology=os.environ["D3_LAYOUT"],ips=[n["NodeManagerAddress"] for n in ordered])
+    plan=read(attempt()/"plan.json",{})
+    args.d3_start=plan.get("start",0)
     pgs=create_placement_groups(args)
     init_tracking(args)
     manager,_=create_rollout_manager(args,pgs["rollout"])
     actor,critic=create_training_models(args,pgs,manager)
     check(critic is None and not args.use_critic,"unexpected critic")
+    check(args.start_rollout_id==args.d3_start,"native actor and sampler resume disagree")
     log("ACTOR_READY",start=args.start_rollout_id)
     return manager,actor
 
@@ -39,7 +42,11 @@ def synchronize(args,manager,actor,index):
         ray.get(manager.check_weights.remote(action="compare"))
     if args.offload_rollout:
         ray.get(manager.onload_kv.remote())
-    log("SYNCHRONIZED",completed=index,compared=bool(args.check_weight_update_equal))
+    engines=ray.get(manager.get_updatable_engines_and_lock.remote())[0]
+    versions=ray.get([e.get_weight_version.remote() for e in engines])
+    check(len(versions)==args.rollout_num_gpus//4 and
+          {str(v) for v in versions}=={str(index-args.d3_start+1)},"stale student engine")
+    log("SYNCHRONIZED",completed=index,versions=versions,compared=bool(args.check_weight_update_equal))
 
 def main():
     args=parse_args()

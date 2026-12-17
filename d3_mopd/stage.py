@@ -25,6 +25,13 @@ def stage(upstream,target):
     patch_metrics.patch(target)
     touched={patch_metrics.TARGET:sha(target/patch_metrics.TARGET)}
     paths={
+        # T3 has separate SGLang engines but an offloaded actor on the teachers' GPUs.
+        # Distributed sync reads live tensors, so restore them while broadcasting.
+        'slime/backends/megatron_utils/actor.py':('46d80aa5ef7fad59cc68450be258f846cc1a75ec0cd1f04b83ccbd38fdf720a0',[
+            ('            and self.args.use_critic\n            and not self.args.colocate\n',
+             '            and not self.args.colocate\n'),
+            ('reconnect_rollout_engines = self.args.offload_train and self.args.use_critic and not self.args.colocate',
+             'reconnect_rollout_engines = self.args.offload_train and not self.args.colocate')]),
         'slime/rollout/sglang_rollout.py':("3deadaa4ee25e92d41736ae9f97dab83294fe318638c257fdf435efea79d0a56",[
             ('    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)\n',
              '    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)\n'

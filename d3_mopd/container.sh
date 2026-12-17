@@ -17,6 +17,7 @@ if [[ "$D3_TASK" == env ]]; then
     python3 -m d3_mopd.probe
 else
     source "$D3_RELEASE/d3_mopd/plan.sh"
+    if [[ $D3_RANK == 0 ]]; then python3 -m d3_mopd.training; fi
 fi
 source "$D3_RELEASE/d3_mopd/train_args.sh"
 python3 -m d3_mopd.preflight -- "${D3_ARGS[@]}"

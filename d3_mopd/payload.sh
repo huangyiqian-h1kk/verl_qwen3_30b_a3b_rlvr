@@ -14,6 +14,8 @@ export D3_UPSTREAM="$D3_ATTEMPT/slime_src"
 python3 -B -E -s -m d3_mopd.stage "$D3_HOME/upstream/03ebd38" "$D3_UPSTREAM"
 if [[ $D3_TASK == env ]]; then
     python3 -B -E -s -m d3_mopd.image > "$D3_ATTEMPT/image.log" 2>&1
+else
+    python3 -B -E -s -m d3_mopd.plan
 fi
 [[ -s $D3_ENV/slime0614-abci.sif ]]
 nodes=$(wc -l < "$D3_ATTEMPT/hosts")

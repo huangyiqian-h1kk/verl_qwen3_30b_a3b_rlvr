@@ -161,11 +161,25 @@ def local_scores(rows,tag):
     log("TEACHER_DONE",tag=tag,tokens=sum(len(t) for t in result))
     return result
 
+def validate_responses(samples,r,version):
+    require(len(samples)==2048*r and len({s.index for s in samples})==2048*r,"rollout count drift")
+    counts=Counter(s.group_index for s in samples)
+    require(len(counts)==2048 and set(counts.values())=={r},"incomplete prompt groups")
+    for s in samples:
+        require(s.status.value in ("completed","truncated") and s.reward==0.0 and not s.remove_sample,
+                "failed or aborted sample")
+        require(len(s.rollout_log_probs or [])==s.response_length and
+                all(math.isfinite(p) for p in s.rollout_log_probs),"invalid rollout logprobs")
+        require(s.status.value!="truncated" or s.response_length==s.metadata["generation_max_tokens"],
+                "generation truncated below the frozen budget")
+        require(not s.weight_versions or {str(x) for x in s.weight_versions}=={str(version)},
+                "stale rollout weights")
+
 def after_generation(manager,samples,rollout_id):
     import ray
     import torch
     r=int(os.environ["D3_R"])
-    require(len(samples)==2048*r,"rollout size drift")
+    validate_responses(samples,r,rollout_id-manager.args.d3_start+1)
     rows=[]
     for s in samples:
         m=s.metadata
