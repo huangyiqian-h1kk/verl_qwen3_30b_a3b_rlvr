@@ -1,0 +1,541 @@
+"""One 0390 controller for independent tasks, with a fresh GPU attempt per PBS ID.
+
+Register a frozen, executable-by-bash payload with its required disk reserve. A
+payload must write result.json to D3_ATTEMPT before exiting zero: status PASS, or
+RESUME_REQUIRED for the next formal allocation. A valid halfway.json status PASS
+permits revocation of queued SPOT. All scheduler subprocesses have audit records.
+"""
+import argparse
+import datetime as dt
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+from . import pbs
+from .pbs import (ID, DEADLINE, PROJECT, QUEUES, TERMINAL, POINT_LIMIT, RATE,
+                  active, check, event, lock, now, read, sha, stamp, write)
+
+TESTS = {"env":1, "11":1, "31":2, "41":2, "14":1, "34":2, "44":2}
+FORMAL = ("r1", "r4")
+RELEASE = Path(__file__).resolve().parent.parent
+END = {"BLOCKED", "DONE"}
+
+
+def identity():
+    return dict(pid=os.getpid(), host=socket.gethostname(), **stamp())
+
+
+def task_file(root, name):
+    return root / "guardian" / "tasks" / (name + ".json")
+
+
+def writer(root, name):
+    lane = {"11":"r1", "14":"r4"}.get(name, name)
+    return root / "guardian" / (lane + ".writer.lock")
+
+
+def reserve_for(task):
+    return (500 if task == "env" else 1600) * 10**9
+
+
+def register(root, task, payload, nodes, hours, reserve_bytes=None, replace=False,
+             reserved_only=False):
+    check(task in TESTS or task in FORMAL, "unrecognized task")
+    check(nodes in (1, 2) and nodes == TESTS.get(task, nodes), "invalid node count")
+    check(1 <= hours <= 24, "expected whole hours, 1 to 24")
+    size = reserve_bytes if reserve_bytes is not None else reserve_for(task)
+    check(0 < size < pbs.USER_BYTES - pbs.MARGIN, "invalid write reserve")
+    if task == "env":
+        size = max(reserve_for("env"), size)
+    payload = Path(payload).resolve(strict=True)
+    check(payload.is_file(), "payload file required")
+    spec = dict(root=str(root), task=task, payload=str(payload), payload_sha=sha(payload),
+                python=sys.executable, release=str(RELEASE), nodes=nodes, hours=hours,
+                guardian_sha=sha(RELEASE / "d3_mopd/guardian.py"),
+                pbs_sha=sha(RELEASE / "d3_mopd/pbs.py"),
+                reserve_bytes=size, queues=["reserved"] if task == "r4" or reserved_only
+                else ["reserved","spot"])
+    with lock(root / "guardian/controller.lock", wait=True):
+        path = task_file(root, task)
+        old = read(path)
+        if old:
+            if old["spec"] == spec and not replace:
+                return old
+            check(replace and old["status"] == "BLOCKED" and not old["jobs"]
+                  and not active(writer(root, task)), "not an inactive failed task")
+            write(root / "guardian/history" / (task + "." + old["registration"] + ".json"), old)
+        check(now() < DEADLINE, "delegation expired")
+        state = dict(spec=spec, status="READY", jobs={}, registration=uuid.uuid4().hex,
+                     created=stamp(), external_count=0, consecutive=0, segment=0)
+        write(path, state)
+        return state
+
+
+def skipped(folder, reason):
+    write(folder / "skipped.json", dict(reason=reason, **stamp()))
+    print("D3 job skipped:", reason, flush=True)
+    return 0
+
+
+def run_payload(root, folder, spec, token, lease):
+    audit = folder / "commands.jsonl"
+    client = pbs.PBS(audit)
+    usage = client.storage()
+    write(folder / "storage_start.json", dict(usage, **stamp()))
+    if usage["headroom"] < spec["reserve_bytes"]:
+        write(folder / "result.json", dict(status="FAIL", error="insufficient storage", **stamp()))
+        return 66
+    check(sha(spec["payload"]) == spec["payload_sha"], "payload changed")
+    argv = ["/bin/bash", spec["payload"]]
+    env = dict(os.environ, D3_ATTEMPT=str(folder), D3_ROOT=str(root), D3_TASK=spec["task"],
+               D3_QUEUE=token["queue"], D3_GENERATION=token["generation"],
+               D3_RESERVE_BYTES=str(spec["reserve_bytes"]))
+    signals = []
+    event(audit, "PAYLOAD_START", argv=argv, token=token, sha=spec["payload_sha"])
+    proc = subprocess.Popen(argv, env=env, start_new_session=True, pass_fds=(lease.fileno(),))
+
+    def relay(sig, _frame):
+        signals.append(sig)
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    signal.signal(signal.SIGTERM, relay)
+    signal.signal(signal.SIGINT, relay)
+    try:
+        failures = 0
+        while proc.poll() is None:
+            write(folder / "heartbeat.json", dict(pid=proc.pid, **stamp()))
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                if signals:
+                    break
+                try:
+                    sample = client.storage()
+                    write(folder / "storage.json", dict(sample, **stamp()))
+                    failures = 0
+                    if sample["headroom"] >= 0:
+                        continue
+                except Exception as e:
+                    event(audit, "QUOTA_UNKNOWN", error=str(e))
+                    failures += 1
+                    if failures < 3:
+                        continue
+                write(folder / "result.json", dict(status="FAIL", error="storage guard", **stamp()))
+                break
+    finally:
+        if proc.poll() is None:
+            relay(signal.SIGTERM, None)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                relay(signal.SIGKILL, None)
+                proc.wait(timeout=15)
+        event(audit, "PAYLOAD_END", argv=argv, rc=proc.returncode, signals=signals)
+    result = read(folder / "result.json", {})
+    outcome = dict(token=token, rc=proc.returncode, signals=signals, status=result.get("status"),
+                   result_sha=sha(folder / "result.json") if (folder / "result.json").exists() else None,
+                   **stamp())
+    write(folder / "outcome.json", outcome)
+    if signals:
+        return 128 + int(signals[0])
+    if proc.returncode != 0:
+        return proc.returncode if proc.returncode > 0 else 128 - proc.returncode
+    if result.get("status") == "PASS" or (
+            spec["task"] in FORMAL and result.get("status") == "RESUME_REQUIRED"):
+        return 0
+    print("Missing explicit PASS or continuation receipt", flush=True)
+    return 65
+
+
+def worker(root, folder):
+    check(root / "pairs" in folder.parents, "invalid attempt path")
+    request = read(folder / "request.json")
+    spec, job = request["spec"], request["job"]
+    name, q = spec["task"], job["queue"]
+    jid = os.environ["PBS_JOBID"]
+    check(spec["root"] == str(root) and spec["release"] == str(RELEASE)
+          and job["folder"] == str(folder) and ID.fullmatch(jid), "worker identity")
+    check(q in spec["queues"] and (name != "r4" or q == "reserved"), "queue not allowed")
+    check(job["name"] == os.environ["PBS_JOBNAME"], "wrong job name")
+    check(sha(RELEASE / "d3_mopd/guardian.py") == spec["guardian_sha"] and
+          sha(RELEASE / "d3_mopd/pbs.py") == spec["pbs_sha"], "guardian release changed")
+    write(folder / "boot.json", dict(id=jid, **identity()))
+    for _ in range(120):
+        submit = read(folder / "submitted.json")
+        if submit:
+            break
+        time.sleep(1)
+    check(submit and submit["id"] == jid, "unconfirmed qsub identity")
+    hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
+    check(len(hosts) == spec["nodes"], "wrong number of physical nodes")
+    write(folder / "hosts", "".join(h + "\n" for h in hosts))
+    pair = folder.parent
+    with lock(pair / "gate.lock", wait=True):
+        state = read(task_file(root, name))
+        current = state.get("jobs", {}).get(q, {})
+        if (state["spec"] != spec or state["status"] != "OPEN" or
+                current.get("folder") != str(folder) or (folder / "revoked.json").exists()
+                or (root / "STOP").exists()):
+            return skipped(folder, "inactive, revoked or stopped")
+        check(sha(folder / "stage.pbs") == current["script_sha"], "PBS script modified")
+        if (pair / "owner.json").exists():
+            return skipped(folder, "paired owner already admitted")
+        token = dict(id=jid, generation=uuid.uuid4().hex, folder=str(folder), queue=q,
+                     task=name, **identity())
+        acquiring = lock(writer(root, name))
+        try:
+            lease = acquiring.__enter__()
+        except BlockingIOError:
+            return skipped(folder, "existing training writer")
+        try:
+            write(folder / "owner.json", token)
+            write(pair / "owner.json", token)
+        except BaseException:
+            acquiring.__exit__(None, None, None)
+            raise
+    try:
+        return run_payload(root, folder, spec, token, lease)
+    finally:
+        acquiring.__exit__(None, None, None)
+
+
+def classify(job, row):
+    """Only observed terminal jobs reach this point. External signs never cover a real FAIL."""
+    folder = Path(job["folder"])
+    if (folder / "revoked.json").exists() or (folder / "skipped.json").exists():
+        return "SKIPPED"
+    code = str(row.get("Exit_status", ""))
+    text = " ".join(str(row.get("comment", "")).split()).lower()
+    result = read(folder / "result.json", {})
+    outcome = read(folder / "outcome.json", {})
+    owner = read(folder / "owner.json")
+    if owner and owner["id"] != job["id"]:
+        return "IDENTITY_ERROR"
+    if result.get("status") == "FAIL":
+        return "PAYLOAD_FAILURE"
+    if code == "0" and owner and outcome.get("rc") == 0 and not outcome.get("signals"):
+        status = result.get("status")
+        if (outcome.get("token") == owner and status in ("PASS", "RESUME_REQUIRED")
+                and status == outcome.get("status") and outcome.get("result_sha") == sha(folder / "result.json")):
+            return status
+    if outcome and outcome.get("rc") not in (0, -15, -9, 137, 143) and not outcome.get("signals"):
+        return "PAYLOAD_FAILURE"
+    if code in ("271","265") and re.fullmatch(
+            r"(?:job run at .+ and )?terminated by root@[a-z0-9_.-]+", text):
+        return "EXTERNAL_ROOT"
+    if code == "-29" and "exceed" in text and "walltime" in text:
+        return "EXTERNAL_WALLTIME"
+    if re.fullmatch(r"(?:job run at .+ and )?(?:execution host down|node failure|system maintenance)", text):
+        return "EXTERNAL_NODE"
+    return "UNCLASSIFIED"
+
+
+def wall_hours(row):
+    raw = row.get("Resource_List", {}).get("walltime", "")
+    check(re.fullmatch(r"\d+:\d\d:\d\d", raw), "missing walltime on another SPOT request")
+    h, m, s = map(int, raw.split(":"))
+    return Decimal(h * 3600 + m * 60 + s) / 3600
+
+
+def account(rows, states):
+    counts = {k:0 for k in QUEUES}
+    reserved_points = Decimal(0)
+    bytes_needed = 0
+    seen = set()
+    for state in states:
+        spec = state["spec"]
+        if state["jobs"]:
+            bytes_needed += spec["reserve_bytes"]
+        for q, job in state["jobs"].items():
+            counts[q] += spec["nodes"]
+            if job.get("id"):
+                seen.add(job["id"])
+            if q == "spot":
+                reserved_points += RATE * spec["hours"] * spec["nodes"]
+    for jid,row in rows.items():
+        if jid in seen or row["job_state"] in TERMINAL:
+            continue
+        for q,queue in QUEUES.items():
+            if row["queue"] != queue:
+                continue
+            count = pbs.nodes_for(row)
+            counts[q] += count
+            if q == "spot":
+                reserved_points += RATE * count * wall_hours(row)
+    return counts, reserved_points, bytes_needed
+
+
+class Guardian:
+    def __init__(self, root, client=None):
+        self.root = root.resolve()
+        self.control = self.root / "guardian"
+        self.log = self.control / "actions.jsonl"
+        self.pbs = client or pbs.PBS(self.log)
+
+    def states(self):
+        return [read(path) for path in sorted((self.control / "tasks").glob("*.json"))]
+
+    def save(self, st):
+        st["updated"] = stamp()
+        write(task_file(self.root, st["spec"]["task"]), st)
+
+    def stopped(self):
+        return (self.root / "STOP").is_file() or now() >= DEADLINE
+
+    def complete(self, st):
+        if st["jobs"]:
+            return
+        if st["status"] in ("FINISHING", "BLOCKING"):
+            st["status"] = "DONE" if st["status"] == "FINISHING" else "BLOCKED"
+        elif st["status"] in ("NEXT", "OPEN"):
+            if st["status"] == "NEXT":
+                st["segment"] += 1
+            st["status"] = "READY"
+        self.save(st)
+
+    def end_job(self, st, q, job, row):
+        spec = st["spec"]
+        folder = Path(job["folder"])
+        pair = folder.parent
+        with lock(pair / "gate.lock", wait=True):
+            owner = read(pair / "owner.json", {})
+            if owner.get("folder") == str(folder):
+                check(not active(writer(self.root, spec["task"])), "ended writer still holds lock")
+            reason = classify(job, row)
+            report = dict(job=job, result=reason, pbs=job["observation"], **stamp())
+            write(folder / "terminal.json", report)
+            event(self.log, "TERMINAL", report=report)
+            st["last_terminal"] = report
+            del st["jobs"][q]
+            if reason == "PASS":
+                st.update(status="FINISHING", pass_receipt=report)
+            elif reason == "RESUME_REQUIRED" and spec["task"] in FORMAL:
+                st.update(status="NEXT", continuation_receipt=report, consecutive=0)
+            elif reason.startswith("EXTERNAL"):
+                st["external_count"] += 1
+                st["consecutive"] += 1
+                delay = min(1800, 30 * 2**min(6, st["consecutive"] - 1))
+                st["next_after"] = (now() + dt.timedelta(seconds=delay)).isoformat()
+            elif reason != "SKIPPED" and st["status"] == "OPEN":
+                st.update(status="BLOCKING", error=report)
+            self.save(st)
+            if owner.get("folder") == str(folder):
+                # Old writer is dead and committed result recorded. Surviving Q
+                # may take over iff state remains OPEN. Completed/failed pairs
+                # are fenced by state before any lock is released.
+                os.replace(pair / "owner.json", folder / "retired_owner.json")
+
+    def reconcile(self, st):
+        if not st["jobs"]:
+            self.complete(st)
+            return
+        pair = Path(st["pair"])
+        for q, job in list(st["jobs"].items()):
+            folder = Path(job["folder"])
+            if not job.get("id"):
+                if not (folder / "intent.json").exists():
+                    # Controller stopped after saving the intent path but before
+                    # PBS.submit wrote its durable invocation marker.
+                    del st["jobs"][q]
+                    self.save(st)
+                    continue
+                job["id"] = self.pbs.reconcile(job)
+                self.save(st)
+            row = self.pbs.observe(job)
+            job["observation"] = {k:row.get(k) for k in (
+                "job_state","Exit_status","comment","stime","obittime","resources_used")}
+            if row["job_state"] in TERMINAL:
+                self.end_job(st, q, job, row)
+        owner = read(pair / "owner.json", {})
+        if owner and not any(j["folder"] == owner["folder"] for j in st["jobs"].values()):
+            # Recover a controller crash between recording a terminal event and
+            # retiring the corresponding owner. Never assume it released its lease.
+            with lock(pair / "gate.lock", wait=True):
+                old = Path(owner["folder"])
+                check(old.parent == pair and read(old / "terminal.json")["job"]["id"] == owner["id"]
+                      and not active(writer(self.root, st["spec"]["task"])), "stale owner unresolved")
+                os.replace(pair / "owner.json", old / "retired_owner.json")
+                owner = {}
+        for q,job in list(st["jobs"].items()):
+            if job["observation"]["job_state"] != "Q" or job["folder"] == owner.get("folder"):
+                continue
+            cancel = (self.root / "STOP").exists() or st["status"] != "OPEN"
+            if owner:
+                current = st["jobs"][owner["queue"]]
+                check(current.get("id") == owner["id"], "owner identity conflict")
+                halfway = read(Path(owner["folder"]) / "halfway.json", {})
+                if current["observation"]["job_state"] == "R":
+                    cancel |= owner["queue"] == "spot" or halfway.get("status") == "PASS"
+            if cancel:
+                self.pbs.cancel_queued(job)
+        self.complete(st)
+        self.save(st)
+
+    def propose(self, st, q):
+        spec = st["spec"]
+        task = spec["task"]
+        if self.stopped():
+            return
+        check(q in spec["queues"] and (task != "r4" or q == "reserved"), "forbidden route")
+        check(st["status"] in ("READY","OPEN") and q not in st["jobs"], "duplicate task route")
+        check(sha(spec["payload"]) == spec["payload_sha"], "payload drift")
+        if st["status"] == "READY":
+            pair = self.root / "pairs" / task / uuid.uuid4().hex
+            pair.mkdir(parents=True)
+            st.update(pair=str(pair), status="OPEN")
+        pair = Path(st["pair"])
+        folder = pair / q
+        if folder.exists():
+            folder = pair / (q + "-" + uuid.uuid4().hex)
+        folder.mkdir()
+        job = dict(folder=str(folder), queue=q, name="0390_d3_" + task + "_" + q[0])
+        write(folder / "stage.pbs", pbs.render(spec,job))
+        job["script_sha"] = sha(folder / "stage.pbs")
+        write(folder / "request.json", dict(spec=spec, job=job, registration=st["registration"]))
+        st["jobs"][q] = job
+        self.save(st)
+        job["id"] = self.pbs.submit(job)
+        self.save(st)
+        event(self.log, "SUBMITTED", job=job, registration=st["registration"], segment=st["segment"])
+
+    def admit(self, states):
+        waiting = [s for s in states if s["status"] in ("OPEN", "READY")
+                   and len(s["jobs"]) < len(s["spec"]["queues"])
+                   and (not s.get("next_after") or now() >= dt.datetime.fromisoformat(s["next_after"]))
+                   and (not s["jobs"] or not (Path(s["pair"])/"owner.json").exists())]
+        if not waiting or self.stopped():
+            return
+        used = self.pbs.storage()
+        live = self.pbs.live()
+        counts, points, reserved = account(live, states)
+        check(all(n <= 3 for n in counts.values()), "queue cap already reached")
+        point_room = None
+        ready = {}
+        busy_lanes = {writer(self.root,s["spec"]["task"]) for s in states if s["jobs"]}
+        for st in waiting:
+            spec = st["spec"]
+            lane = writer(self.root, spec["task"])
+            if not st["jobs"] and (lane in busy_lanes or active(lane)):
+                continue
+            for q in spec["queues"]:
+                if q in st["jobs"] or counts[q]+spec["nodes"] > 3:
+                    continue
+                need_bytes = 0 if st["jobs"] else spec["reserve_bytes"]
+                if used["headroom"] < reserved + need_bytes:
+                    st["admission"] = dict(reason="storage", reserved=reserved, required=need_bytes, **used)
+                    self.save(st)
+                    continue
+                if q not in ready:
+                    try:
+                        ready[q] = self.pbs.ready(q)
+                    except Exception as e:
+                        event(self.log, "QUEUE_UNKNOWN", queue=q, error=str(e))
+                        ready[q] = False
+                if not ready[q]:
+                    continue
+                cost = RATE * spec["nodes"] * spec["hours"] if q == "spot" else Decimal(0)
+                if q == "spot":
+                    if point_room is None:
+                        user, group = self.pbs.points()
+                        point_room = min(POINT_LIMIT-user, group)
+                    if point_room < points + cost:
+                        st["admission"] = dict(reason="points", remaining=str(point_room),
+                                               projected=str(points+cost))
+                        self.save(st)
+                        continue
+                if self.stopped():
+                    return
+                st.pop("admission", None)
+                self.propose(st, q)
+                reserved += need_bytes
+                counts[q] += spec["nodes"]
+                points += cost
+                busy_lanes.add(lane)
+
+    def once(self):
+        with lock(self.control / "controller.lock"):
+            states = self.states()
+            failures = {}
+            for state in states:
+                if state["status"] in END:
+                    continue
+                try:
+                    self.reconcile(state)
+                except Exception as e:
+                    failures[state["spec"]["task"]] = repr(e)
+            if not failures:
+                try:
+                    self.admit(states)
+                except Exception as e:
+                    failures["admission"] = repr(e)
+            if failures:
+                event(self.log, "UNKNOWN", errors=failures)
+            summary = dict(**identity(), deadline=DEADLINE.isoformat(), stopped=self.stopped(),
+                           errors=failures, statuses={s["spec"]["task"]:s["status"] for s in states})
+            write(self.control / "heartbeat.json", summary)
+            return summary
+
+    def run(self, interval):
+        check(15 <= interval <= 300, "poll interval must be between 15 and 300 seconds")
+        with lock(self.control / "run.lock"):
+            while True:
+                try:
+                    print(json.dumps(self.once()), flush=True)
+                except Exception as e:
+                    event(self.log, "TICK_FAILED", error=repr(e))
+                if self.stopped():
+                    return
+                time.sleep(interval)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("register","worker","run","once","status"):
+        p = sub.add_parser(name)
+        p.add_argument("--root", type=Path, required=True)
+        if name == "register":
+            p.add_argument("--task", choices=sorted(TESTS)+list(FORMAL), required=True)
+            p.add_argument("--payload", type=Path, required=True)
+            p.add_argument("--nodes", type=int, required=True)
+            p.add_argument("--hours", type=int, required=True)
+            p.add_argument("--reserve-bytes", type=int)
+            p.add_argument("--replace", action="store_true")
+            p.add_argument("--reserved-only", action="store_true")
+        if name == "worker":
+            p.add_argument("--attempt", type=Path, required=True)
+        if name == "run":
+            p.add_argument("--interval", type=int, default=40)
+    a = parser.parse_args()
+    root = a.root.resolve()
+    g = Guardian(root)
+    if a.action == "register":
+        print(json.dumps(register(root, a.task, a.payload, a.nodes, a.hours, a.reserve_bytes,
+                                  a.replace, a.reserved_only), indent=2))
+    elif a.action == "worker":
+        return worker(root, a.attempt.resolve())
+    elif a.action == "status":
+        print(json.dumps(dict(tasks=g.states(), heartbeat=read(g.control / "heartbeat.json"),
+                              run_lock_held=active(g.control / "run.lock")), indent=2))
+    elif a.action == "once":
+        summary = g.once()
+        print(json.dumps(summary))
+        return 1 if summary["errors"] else 0
+    else:
+        g.run(a.interval)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
