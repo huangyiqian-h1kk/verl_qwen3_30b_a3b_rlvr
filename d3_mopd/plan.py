@@ -14,12 +14,15 @@ def assignment(task):
     check(task in ("11","14","31","41","34","44"),"unknown test")
     return ("r"+task[-1] if task[0]=="1" else "bench"+task),int(task[-1]),"T"+task[0],2
 
+SCIENCE=("d3_mopd/sampler.py","d3_mopd/curriculum.py","d3_mopd/train_args.sh","d3_mopd/patch_metrics.py",
+         "d3_mopd/stage.py","d3_mopd/teachers.py","d3_mopd/validation.py","d4_mopd/reward.py",
+         "d4_mopd/verifier_worker.py","d4_mopd/metrics.py")
+
 def recipe(assets,arm,r,release):
-    names=("sampler.py","curriculum.py","train_args.sh","patch_metrics.py")
     return dict(schema="0390-d3-recipe-v1",arm=arm,responses=r,rollouts=200,seed=42,
                 prompts=2048,global_batch=2048,context=65536,assets=assets["identity"],
                 upstream=UPSTREAM_COMMIT,image=CONTAINER,watcher=OPTIONS,router_replay="R2",
-                files={name:sha(release/"d3_mopd"/name) for name in names})
+                files={name:sha(release/name) for name in SCIENCE})
 
 def create():
     task=os.environ["D3_TASK"]

@@ -26,7 +26,7 @@ class Tokenizer:
         return list(text.encode())
 
     def decode(self, ids, skip_special_tokens):
-        if ids != [12, 13]:
+        if ids != [12, 13] and not (len(ids)>63000 and set(ids)=={12}):
             raise AssertionError("Wrong output token IDs")
         return "x" if skip_special_tokens else "x<end>"
 
@@ -90,7 +90,7 @@ class TestValidation(unittest.TestCase):
         if self.fail_at == index:
             raise RuntimeError("preemption")
         reason = "abort" if self.aborted else "length" if index == 8 else "stop"
-        return [12,13], reason, "v1"
+        return ([12]*params["max_new_tokens"] if reason=="length" else [12,13]), reason, "v1"
 
     async def score(self, data_source, solution_str, ground_truth, extra_info, manifest_path):
         self.assertEqual(extra_info["raw_completion"], "x<end>")
@@ -222,6 +222,9 @@ class TestValidation(unittest.TestCase):
             result = asyncio.run(run())
             self.assertEqual(result, ([12,13], "stop", "current"))
             self.assertEqual(ids, list(row["prompt"].encode()))
+            tok, fn = v._slime(SimpleNamespace(hf_checkpoint="/hf",d3_active_version=4), self.info)
+            with self.assertRaisesRegex(RuntimeError, "different student"):
+                asyncio.run(run())
             state.pendings={1}
             with self.assertRaisesRegex(RuntimeError, "idle"):
                 v._slime(SimpleNamespace(hf_checkpoint="/hf"), self.info)

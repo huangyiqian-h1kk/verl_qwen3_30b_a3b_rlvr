@@ -134,7 +134,7 @@ def evaluate(root, *, register=False, release=None, allow=(), step0_on_11=False)
         state = g.register(root, task, g.RELEASE / "d3_mopd/payload.sh",
                            nodes=g.TESTS.get(task, 1),
                            hours=5 if task == "11" and step0_on_11 else HOURS[task],
-                           reserved_only=(task == "r4"))
+                           reserve_bytes=2_500_000_000_000, reserved_only=(task == "r4"))
         report["registered"][task] = state["registration"]
     return report
 

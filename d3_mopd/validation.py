@@ -143,6 +143,9 @@ def _slime(args, info):
             sample = await generate_student(args, sample, params)
         need(sample.tokens[:len(ids)] == ids and len(sample.tokens) == len(ids) + sample.response_length,
              "Slime changed the frozen prompt or response length")
+        if sample.weight_versions and hasattr(args, "d3_active_version"):
+            need({str(x) for x in sample.weight_versions} == {str(args.d3_active_version)},
+                 "Validation used a different student version")
         reason = {Sample.Status.TRUNCATED: "length", Sample.Status.COMPLETED: "stop"}.get(sample.status)
         return sample.tokens[len(ids):], reason, sample.weight_versions[-1] if sample.weight_versions else None
 
@@ -156,7 +159,8 @@ async def _one(index, row, tok, generate, manifest_path):
     need(len(ids) == md["prompt_tokens"] and digest(ids) == md["prompt_token_hash"]
          and 0 < limit <= 65536 - len(ids), "Frozen prompt or generation budget changed")
     tokens, reason, version = await generate(index, row, ids, dict(GREEDY, max_new_tokens=limit))
-    need(reason in ("stop", "length") and 0 < len(tokens) <= limit,
+    need(reason in ("stop", "length") and 0 < len(tokens) <= limit
+         and (reason != "length" or len(tokens) == limit),
          "Aborted, empty or over-budget validation response")
     # Match the original agent loop. In particular, preserve tool and end-of-turn markers.
     raw = tok.decode(tokens, skip_special_tokens=False)
@@ -178,6 +182,7 @@ def _check_batch(batch, binding, start, rows):
         score = result["score"]
         need(item["index"] == index and item["finish_reason"] in ("stop", "length")
              and 0 < item["response_tokens"] <= md["generation_max_tokens"]
+             and (item["finish_reason"] != "length" or item["response_tokens"] == md["generation_max_tokens"])
              and result["mopd_sample_id"] == md["sample_id"] and result["mopd_domain"] == md["domain"]
              and result["mopd_source"] == md["source"] and 0 <= score <= 1
              and all(math.isfinite(result[key]) for key in SCORER_FIELDS),
@@ -268,6 +273,8 @@ def validate(args, completed_rollouts, *, assets_dir, run_dir, identity, checkpo
              and isinstance(checkpoint_identity, str) and checkpoint_identity.strip(),
              "Evaluation needs an identified, complete training checkpoint")
         checkpoint = str(Path(checkpoint).resolve())
+    if args is not None and hasattr(args, "d3_start"):
+        args.d3_active_version = step - args.d3_start + 1
     source = Path(base_run_dir).resolve() if step == 0 and base_run_dir else run
     shared = source != run
     need(args is not None or urls or shared or (run / "validation" / f"step_{step}.json").is_file(),
