@@ -22,6 +22,9 @@ from . import CONTAINER, UPSTREAM_COMMIT
 from .curriculum import WATCHER_SHA256, digest
 
 HOOKS = {
+    "slime/backends/megatron_utils/model_provider.py": "configure(provider, args)",
+    "slime/backends/megatron_utils/actor.py": "check_replay(RoutingReplay, num_microbatches, True, rollout_id)",
+    "slime/backends/megatron_utils/loss.py": "with_entropy=args.entropy_coef != 0",
     "slime/backends/megatron_utils/data.py": "emit_observation(rollout_id, reduced_log_dict, per_domain_total_counts)",
     "slime/backends/megatron_utils/model.py": "report_step(rollout_id,step_id,step_global_batch_size,grad_norm)",
     "slime/rollout/sglang_rollout.py": "token_check(sample, prompt_ids, sampling_params)",
@@ -51,7 +54,12 @@ def check_overlay(root: Path):
         path = (root / rel).resolve()
         check(root in path.parents and sha(path) == fingerprint, f"unexpected staged bytes at {rel}")
         data = path.read_text()
-        compile(data, str(path), "exec", dont_inherit=True)
+        # Pinned Slime's loss dispatcher uses Python 3.10 pattern matching.
+        if rel.endswith("/loss.py") and sys.version_info < (3, 10):
+            from .patch_no_entropy import PATCHED_SHA256
+            check(fingerprint==PATCHED_SHA256, "unreviewed policy loss")
+        else:
+            compile(data, str(path), "exec", dont_inherit=True)
         if rel in HOOKS:
             check(data.count(HOOKS[rel]) == 1, f"expected one hook in {rel}")
     check(sha(root / "tools/d3mopd/watcher.py") == WATCHER_SHA256, "wrong D³ watcher")

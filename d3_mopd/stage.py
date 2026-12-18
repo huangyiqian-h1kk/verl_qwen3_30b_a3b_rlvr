@@ -1,9 +1,9 @@
-"""Build an isolated Slime source overlay and verify the four patch sites."""
+"""Build an isolated Slime source overlay and verify the pinned patch sites."""
 from pathlib import Path
 import argparse
 import hashlib
 import shutil
-from . import patch_metrics
+from . import patch_metrics,patch_no_entropy
 from .pbs import check,sha,write
 
 def replace(root, rel, digest, changes):
@@ -24,10 +24,28 @@ def stage(upstream,target):
     shutil.copytree(upstream,target,ignore=shutil.ignore_patterns(".git","__pycache__","*.pyc"))
     patch_metrics.patch(target)
     touched={patch_metrics.TARGET:sha(target/patch_metrics.TARGET)}
+    patch_no_entropy.patch(target)
+    touched[patch_no_entropy.TARGET]=sha(target/patch_no_entropy.TARGET)
     paths={
+        'slime/backends/megatron_utils/model_provider.py':('1298d2c3bb29c169db923a01242880c1d9d8e38b76219c1d2c85834e987626af',[
+            ('        provider.finalize()\n',
+             '        from d3_mopd.activation import configure\n'
+             '        configure(provider, args)\n'
+             '        provider.finalize()\n'),
+            ('        model = original_provider(**provider_kwargs)\n',
+             '        model = original_provider(**provider_kwargs)\n'
+             '        from d3_mopd.activation import verify\n'
+             '        verify(model.config)\n')]),
         # T3 has separate SGLang engines but an offloaded actor on the teachers' GPUs.
         # Distributed sync reads live tensors, so restore them while broadcasting.
         'slime/backends/megatron_utils/actor.py':('46d80aa5ef7fad59cc68450be258f846cc1a75ec0cd1f04b83ccbd38fdf720a0',[
+            ('                os.environ["ROUTING_REPLAY_STAGE"] = "replay_backward"\n',
+             '                from d3_mopd.activation import check_replay\n'
+             '                check_replay(RoutingReplay, num_microbatches, False, rollout_id)\n'
+             '                os.environ["ROUTING_REPLAY_STAGE"] = "replay_backward"\n'),
+            ('            RoutingReplay.clear_all()\n',
+             '            check_replay(RoutingReplay, num_microbatches, True, rollout_id)\n'
+             '            RoutingReplay.clear_all()\n'),
             ('            and self.args.use_critic\n            and not self.args.colocate\n',
              '            and not self.args.colocate\n'),
             ('reconnect_rollout_engines = self.args.offload_train and self.args.use_critic and not self.args.colocate',

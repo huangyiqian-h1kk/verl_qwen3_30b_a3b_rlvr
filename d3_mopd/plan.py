@@ -14,7 +14,7 @@ def assignment(task):
     check(task in ("11","14","31","41","34","44"),"unknown test")
     return ("r"+task[-1] if task[0]=="1" else "bench"+task),int(task[-1]),"T"+task[0],2
 
-SCIENCE=("d3_mopd/sampler.py","d3_mopd/curriculum.py","d3_mopd/train_args.sh","d3_mopd/patch_metrics.py",
+SCIENCE=("d3_mopd/activation.py","d3_mopd/patch_no_entropy.py","d3_mopd/sampler.py","d3_mopd/curriculum.py","d3_mopd/train_args.sh","d3_mopd/patch_metrics.py",
          "d3_mopd/stage.py","d3_mopd/teachers.py","d3_mopd/validation.py","d4_mopd/reward.py",
          "d4_mopd/verifier_worker.py","d4_mopd/metrics.py")
 
