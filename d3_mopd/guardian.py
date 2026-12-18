@@ -285,14 +285,61 @@ def account(rows, states):
     return counts, reserved_points, bytes_needed
 
 
+def check_final(root, state, job):
+    """A saved rollout 200 may still need a fresh allocation for validation."""
+    from .checkpoint import recover
+    from .curriculum import digest
+    spec = state["spec"]
+    name = spec["task"]
+    run = root / "runs" / name
+    recipe = read(run / "recipe.json")
+    r = int(name[1])
+    identity_hash = digest(recipe)
+    result = read(Path(job["folder"]) / "result.json")
+    validation = read(run / "validation" / "step_200.json")
+    check(recipe["rollouts"] == 200 and recipe["responses"] == r and recipe["arm"] == name
+          and result["status"] == "PASS" and result["task"] == name and result["job"] == job["id"]
+          and result["release"] == Path(spec["release"]).name and result["synchronized"] is True
+          and result["responses"] == r and result["completed_rollouts"] == 200
+          and result["optimizer_updates"] == 200*r and result["identity"] == identity_hash,
+          "invalid final training receipt")
+    proof = recover(run, identity=identity_hash, responses=r)
+    check(proof and proof["status"] == "PASS" and proof["next_rollout_id"] == 200
+          and proof["optimizer_updates"] == 200*r
+          and validation and validation["arm"] == name and validation["step"] == 200
+          and validation["identity"] == identity_hash and validation["status"] == "PASS"
+          and validation["samples"] == 1024 and validation["split"] == "validation"
+          and validation["checkpoint_identity"] == result["checkpoint_identity"]
+          == proof["checkpoint_identity"], "incomplete final checkpoint or validation")
+
+
 class Guardian:
-    def __init__(self, root, client=None):
+    def __init__(self, root, client=None, *, until_complete=None):
         self.root = root.resolve()
         self.control = self.root / "guardian"
         self.log = self.control / "actions.jsonl"
         self.pbs = client or pbs.PBS(self.log)
+        self.registrations = {}
+        if until_complete is not None:
+            check(len(until_complete) == len(set(until_complete)) == len(FORMAL)
+                  and all(re.fullmatch(r"[0-9a-f]{32}", key) for key in until_complete),
+                  "expected the existing r1 and r4 registrations, in that order")
+            self.registrations = dict(zip(FORMAL, until_complete))
+
+    def formal_state(self, name):
+        state = read(task_file(self.root, name))
+        check(name in self.registrations and state and state["registration"] == self.registrations[name],
+              "missing or replaced registration for " + name)
+        spec = state["spec"]
+        queues = spec["queues"]
+        check(spec["root"] == str(self.root) and spec["task"] == name and spec["nodes"] == 1
+              and (queues == ["reserved"] or (name == "r1" and queues == ["reserved", "spot"])),
+              "unexpected formal specification for " + name)
+        return state
 
     def states(self):
+        if self.registrations:
+            return [self.formal_state(name) for name in FORMAL]
         return [read(path) for path in sorted((self.control / "tasks").glob("*.json"))]
 
     def save(self, st):
@@ -300,7 +347,30 @@ class Guardian:
         write(task_file(self.root, st["spec"]["task"]), st)
 
     def stopped(self):
-        return (self.root / "STOP").is_file() or now() >= DEADLINE
+        if (self.root / "STOP").is_file():
+            return True
+        if not self.registrations:
+            return now() >= DEADLINE
+        # A blocked arm is not a successful completion. Missing or changed
+        # registrations fail closed in states() before reconciliation.
+        try:
+            return all(st["status"] == "DONE" and not st["jobs"]
+                       and (st.get("pass_receipt") or {}).get("result") == "PASS"
+                       and st["pass_receipt"].get("final_verified") is True for st in self.states())
+        except (OSError, KeyError, TypeError, ValueError, pbs.Unknown):
+            return False
+
+    def continuation_allowed(self, job):
+        folder = Path(job["folder"])
+        request = read(folder / "request.json")
+        spec = request["spec"]
+        state = self.formal_state(spec["task"])
+        return (state["registration"] == request["registration"] and state["spec"] == spec
+                and state["status"] == "OPEN" and state["jobs"].get(job["queue"]) == job
+                and job["queue"] in spec["queues"] and request["job"] == job
+                and folder.parent == Path(state["pair"])
+                and folder.parent.parent == self.root / "pairs" / spec["task"]
+                and not (self.root / "STOP").exists())
 
     def complete(self, st):
         if st["jobs"]:
@@ -323,6 +393,9 @@ class Guardian:
                 check(not active(writer(self.root, spec["task"])), "ended writer still holds lock")
             reason = classify(job, row)
             report = dict(job=job, result=reason, pbs=job["observation"], **stamp())
+            if reason == "PASS" and self.registrations:
+                check_final(self.root, st, job)
+                report["final_verified"] = True
             if q == "spot":
                 event(self.log, "SPOT_TERMINAL", job_id=job["id"], task=spec["task"],
                       nodes=spec["nodes"], walltime=(row.get("resources_used") or {}).get("walltime"),
@@ -471,7 +544,10 @@ class Guardian:
         st["jobs"][q] = job
         self.save(st)
         try:
-            job["id"] = self.pbs.submit(job)
+            if self.registrations:
+                job["id"] = self.pbs.submit(job, continuation=self.continuation_allowed)
+            else:
+                job["id"] = self.pbs.submit(job)
         except pbs.Rejected:
             self.rejected(st, q, job)
             return False
@@ -560,7 +636,8 @@ class Guardian:
                     failures["admission"] = repr(e)
             if failures:
                 event(self.log, "UNKNOWN", errors=failures)
-            summary = dict(**identity(), deadline=DEADLINE.isoformat(), stopped=self.stopped(),
+            summary = dict(**identity(), deadline=None if self.registrations else DEADLINE.isoformat(),
+                           until_complete=self.registrations, release=RELEASE.name, stopped=self.stopped(),
                            errors=failures, statuses={s["spec"]["task"]:s["status"] for s in states})
             write(self.control / "heartbeat.json", summary)
             return summary
@@ -596,9 +673,10 @@ def main():
             p.add_argument("--attempt", type=Path, required=True)
         if name == "run":
             p.add_argument("--interval", type=int, default=40)
+            p.add_argument("--until-complete", nargs=2, metavar=("R1_REG", "R4_REG"))
     a = parser.parse_args()
     root = a.root.resolve()
-    g = Guardian(root)
+    g = Guardian(root, until_complete=getattr(a, "until_complete", None))
     if a.action == "register":
         print(json.dumps(register(root, a.task, a.payload, a.nodes, a.hours, a.reserve_bytes,
                                   a.replace, a.reserved_only), indent=2))

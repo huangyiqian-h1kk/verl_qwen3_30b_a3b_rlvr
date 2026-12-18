@@ -50,12 +50,17 @@ def prerequisite_matches(task, parent, recorded, expected, result_hash):
 
 
 class Supervisor:
-    def __init__(self, root, release, allow, assets_dir, interval=60, step0_on_11=False):
+    def __init__(self, root, release, allow, assets_dir, interval=60, step0_on_11=False,
+                 until_complete=None):
         self.root = Path(root).resolve(strict=True)
         self.control = self.root / "guardian"
         self.audit = self.control / "supervisor.jsonl"
         self.release = release
         self.allow = list(allow)
+        self.guardian = g.Guardian(self.root, until_complete=until_complete)
+        if self.guardian.registrations:
+            check(self.allow == list(g.FORMAL) and not step0_on_11,
+                  "continuation only permits the two existing formal arms")
         self.assets_dir = Path(assets_dir).resolve(strict=True)
         self.interval = interval
         self.step0_on_11 = step0_on_11
@@ -69,7 +74,7 @@ class Supervisor:
         promotion.frozen(g.RELEASE, release)
 
     def stopped(self):
-        return (g.Guardian(self.root).stopped() or (self.root / "SUPERVISOR_STOP").exists()
+        return (self.guardian.stopped() or (self.root / "SUPERVISOR_STOP").exists()
                 or (self.control / "SUPERVISOR_STOP").exists())
 
     def snapshot(self):
@@ -104,6 +109,8 @@ class Supervisor:
         output = self.control / ("guardian-recovery-" + call + ".log")
         argv = [sys.executable, "-B", "-E", "-s", "-m", "d3_mopd.guardian", "run",
                 "--root", str(self.root), "--interval", "40"]
+        if self.guardian.registrations:
+            argv.extend(["--until-complete", *self.guardian.registrations.values()])
         event(self.audit, "GUARDIAN_START", call=call, argv=argv, cwd=str(g.RELEASE),
               release=self.release, combined_output=str(output), previous=state["heartbeat"])
         try:
@@ -179,17 +186,25 @@ class Supervisor:
         return preview
 
     def tick(self):
-        summary = dict(**g.identity(), release=self.release, allow=self.allow, assets_dir=str(self.assets_dir))
+        summary = dict(**g.identity(), release=self.release, allow=self.allow, assets_dir=str(self.assets_dir),
+                       until_complete=self.guardian.registrations)
         try:
             promotion.frozen(g.RELEASE, self.release)
             self.reap()
             if not self.stopped():
+                if self.guardian.registrations:
+                    self.guardian.states()  # Validate bindings before any recovery.
                 status = self.snapshot()
                 if not status["held"] and status["stale"] and not self.child:
                     summary["recovery_confirmed"] = self.recover()
                     status = self.snapshot()
                 summary["guardian"] = status
-                if status["healthy"] and summary.get("recovery_confirmed", True) and not self.stopped():
+                if self.guardian.registrations:
+                    if status["held"]:
+                        check(status["heartbeat"].get("until_complete") == self.guardian.registrations
+                              and status["heartbeat"].get("release") == self.release,
+                              "active guardian belongs to another controller")
+                elif status["healthy"] and summary.get("recovery_confirmed", True) and not self.stopped():
                     summary["promotion"] = self.promote()
         except Exception as exc:
             # An unreadable heartbeat, unknown identity, or inaccessible state
@@ -223,6 +238,7 @@ def main():
     parser.add_argument("--allow", required=True, type=lambda s: s.split(","))
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--step0-on-11", action="store_true")
+    parser.add_argument("--until-complete", nargs=2, metavar=("R1_REG", "R4_REG"))
     parser.add_argument("--once", action="store_true")
     args = vars(parser.parse_args())
     once = args.pop("once")

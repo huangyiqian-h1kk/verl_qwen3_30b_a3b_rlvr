@@ -252,13 +252,18 @@ class PBS:
         write(folder / "submitted.json", dict(id=jid, recovered=True, **stamp()))
         return jid
 
-    def submit(self, job):
+    def submit(self, job, *, continuation=None):
         folder = Path(job["folder"])
         if (folder / "intent.json").exists():
             return self.reconcile(job)
         script = folder / "stage.pbs"
         check(sha(script) == job["script_sha"], "script changed before qsub")
-        check(now() < DEADLINE, "past submission deadline")
+        # Only an explicitly bound formal controller can submit after the
+        # original qualification window. Recheck at the last point before intent.
+        if continuation is None:
+            check(now() < DEADLINE, "past submission deadline")
+        else:
+            check(continuation(job), "formal continuation no longer authorized")
         write(folder / "intent.json", dict(job=job, **stamp()))
         try:
             output = self.command(["qsub", str(script)], timeout=60)
