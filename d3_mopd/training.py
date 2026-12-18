@@ -23,7 +23,8 @@ def guard_save():
 def base_validation():
     """Evaluate the initial HF student independently of the two timed rollouts."""
     from .validation import validate,check_verifier
-    from .teachers import assets,servers
+    from .teachers import assets
+    from .base_engines import ROOT, student_servers
     from .pbs import lock
     plan=read(attempt()/"plan.json")
     if plan["limit"]!=200:
@@ -32,12 +33,12 @@ def base_validation():
     root=Path(os.environ["D3_ROOT"])
     kwargs=dict(assets_dir=os.environ["D3_ASSETS"])
     check_verifier(kwargs["assets_dir"])
-    base=root/"base_validation"
+    base=root/ROOT
     with lock(root/"baseline.lock",wait=True):
         if not (base/"validation/step_0.json").is_file():
             student=assets()["student"]
             log("BASE_VALIDATION_START")
-            with servers({"student0":student,"student1":student},4,"base") as urls:
+            with student_servers(student) as urls:
                 validate(None,0,run_dir=base,identity=assets()["identity"],urls=urls,**kwargs)
         validate(None,0,run_dir=run,identity=plan["identity"],base_run_dir=base,**kwargs)
     log("BASE_VALIDATION_DONE",base=str(base))
