@@ -29,6 +29,26 @@ def age(beat):
     return (g.now() - when).total_seconds()
 
 
+# 11 is a scheduling prerequisite for 14, never the origin of R=4 weights.
+# The only allowed cross-release difference there is the independently pinned
+# port range + bind probe change. Same-arm adoption always requires exact bytes.
+TEACHER_FILE = "d3_mopd/teachers.py"
+ORIGINAL_PORTS_SHA = "531a6d56f7dfe137f3f56943547e93ea19f3ab676826a38cc7d2b51a71d58d29"
+PRIVATE_PORTS_SHA = "77ef0fe15d9289fcf40d56d75245d47d9b9c38236af20cca6cb756556ecd9c91"
+
+def prerequisite_matches(task, parent, recorded, expected, result_hash):
+    if not recorded or result_hash != digest(recorded):
+        return False
+    if recorded == expected:
+        return True
+    if task not in ("14","r4") or parent != "11":
+        return False
+    if expected["files"][TEACHER_FILE] != PRIVATE_PORTS_SHA:
+        return False
+    prior = {**expected, "files":{**expected["files"], TEACHER_FILE:ORIGINAL_PORTS_SHA}}
+    return recorded == prior
+
+
 class Supervisor:
     def __init__(self, root, release, allow, assets_dir, interval=60, step0_on_11=False):
         self.root = Path(root).resolve(strict=True)
@@ -127,8 +147,9 @@ class Supervisor:
                 return
             arm, responses, _, _ = plan.assignment(parent)
             expected = plan.recipe(info, arm, responses, g.RELEASE)
-            check(read(self.root / "runs" / arm / "recipe.json") == expected
-                  and result["identity"] == digest(expected), "science identity changed for " + parent)
+            recorded = read(self.root / "runs" / arm / "recipe.json")
+            check(prerequisite_matches(task, parent, recorded, expected, result["identity"]),
+                  "science identity changed for " + parent)
             parent = promotion.DEPENDENCIES[parent]
 
     def promote(self):

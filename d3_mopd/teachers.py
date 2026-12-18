@@ -76,12 +76,12 @@ def servers(models,tp,tag):
     with socket.socket() as test:
         test.bind(("127.0.0.1",0))
     # Avoid both existing listeners and sockets in TIME_WAIT after a handoff.
-    for base in range(44000,59000,1500):
+    for base in range(16500,22500,1500):
         try:
             for off in [0,1000]:
                 for i in range(len(models)):
                     with socket.socket() as test:
-                        test.bind(("127.0.0.1",base+100*i+off))
+                        test.bind(("0.0.0.0",base+100*i+off))
         except OSError:
             continue
         break
