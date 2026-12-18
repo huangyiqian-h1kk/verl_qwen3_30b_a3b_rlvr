@@ -42,6 +42,16 @@ def writer(root, name):
     return root / "guardian" / (lane + ".writer.lock")
 
 
+def record(root, name, challenge=False):
+    if challenge:
+        return root / "guardian" / "challengers" / (name + ".json")
+    return task_file(root, name)
+
+
+def lane_for(root, state):
+    return writer(root, state["spec"]["task"] + ("_trial" if state.get("challenge") else ""))
+
+
 def reserve_for(task):
     return (500 if task == "env" else 1600) * 10**9
 
@@ -95,6 +105,8 @@ def run_payload(root, folder, spec, token, lease):
         return 66
     check(sha(spec["payload"]) == spec["payload_sha"], "payload changed")
     argv = ["/bin/bash", spec["payload"]]
+    if read(folder / "request.json", {}).get("job", {}).get("challenge"):
+        argv = [sys.executable, "-B", "-E", "-s", "-m", "d3_mopd.t4_worker"]
     env = dict(os.environ, D3_ATTEMPT=str(folder), D3_ROOT=str(root), D3_TASK=spec["task"],
                D3_QUEUE=token["queue"], D3_GENERATION=token["generation"],
                D3_RESERVE_BYTES=str(spec["reserve_bytes"]))
@@ -185,7 +197,7 @@ def worker(root, folder):
     write(folder / "hosts", "".join(h + "\n" for h in hosts))
     pair = folder.parent
     with lock(pair / "gate.lock", wait=True):
-        state = read(task_file(root, name))
+        state = read(record(root, name, job.get("challenge")))
         current = state.get("jobs", {}).get(q, {})
         if (state["spec"] != spec or state["registration"] != request["registration"]
                 or state["status"] != "OPEN" or
@@ -198,7 +210,7 @@ def worker(root, folder):
         token = dict(id=jid, generation=uuid.uuid4().hex, registration=state["registration"],
                      folder=str(folder), queue=q,
                      task=name, **identity())
-        acquiring = lock(writer(root, name))
+        acquiring = lock(lane_for(root, state))
         try:
             lease = acquiring.__enter__()
         except BlockingIOError:
@@ -332,8 +344,12 @@ class Guardian:
               "missing or replaced registration for " + name)
         spec = state["spec"]
         queues = spec["queues"]
-        check(spec["root"] == str(self.root) and spec["task"] == name and spec["nodes"] == 1
-              and (queues == ["reserved"] or (name == "r1" and queues == ["reserved", "spot"])),
+        valid = (spec["nodes"] == 1 and (queues == ["reserved"] or
+                 (name == "r1" and queues == ["reserved", "spot"])))
+        if spec["nodes"] == 2:
+            from . import handoff
+            valid = handoff.accepted(self, state)
+        check(spec["root"] == str(self.root) and spec["task"] == name and valid,
               "unexpected formal specification for " + name)
         return state
 
@@ -344,7 +360,7 @@ class Guardian:
 
     def save(self, st):
         st["updated"] = stamp()
-        write(task_file(self.root, st["spec"]["task"]), st)
+        write(record(self.root, st["spec"]["task"], st.get("challenge")), st)
 
     def stopped(self):
         if (self.root / "STOP").is_file():
@@ -365,6 +381,9 @@ class Guardian:
         request = read(folder / "request.json")
         spec = request["spec"]
         state = self.formal_state(spec["task"])
+        if job.get("challenge"):
+            from . import handoff
+            state = handoff.bound_candidate(self, state)
         return (state["registration"] == request["registration"] and state["spec"] == spec
                 and state["status"] == "OPEN" and state["jobs"].get(job["queue"]) == job
                 and job["queue"] in spec["queues"] and request["job"] == job
@@ -390,10 +409,16 @@ class Guardian:
         with lock(pair / "gate.lock", wait=True):
             owner = read(pair / "owner.json", {})
             if owner.get("folder") == str(folder):
-                check(not active(writer(self.root, spec["task"])), "ended writer still holds lock")
+                check(not active(lane_for(self.root, st)), "ended writer still holds lock")
             reason = classify(job, row)
+            retirement = read(folder/"t4_retire.json",{})
+            if (spec["nodes"] == 1 and retirement.get("job") == job["id"]
+                    and retirement.get("candidate") and retirement.get("trial") and retirement.get("fallback")
+                    and reason == "UNCLASSIFIED" and str(row.get("Exit_status")) in ("265","271","143","-15")):
+                reason = "T4_RETIRE"
             report = dict(job=job, result=reason, pbs=job["observation"], **stamp())
             if reason == "PASS" and self.registrations:
+                check(not st.get("challenge"), "unadopted candidate cannot finish the campaign")
                 check_final(self.root, st, job)
                 report["final_verified"] = True
             if q == "spot":
@@ -413,7 +438,7 @@ class Guardian:
                 st["consecutive"] += 1
                 delay = min(1800, 30 * 2**min(6, st["consecutive"] - 1))
                 st["next_after"] = (now() + dt.timedelta(seconds=delay)).isoformat()
-            elif reason != "SKIPPED" and st["status"] == "OPEN":
+            elif reason not in ("SKIPPED","T4_RETIRE") and st["status"] in ("OPEN","RETIRING"):
                 st.update(status="BLOCKING", error=report)
             self.save(st)
             if owner.get("folder") == str(folder):
@@ -468,7 +493,7 @@ class Guardian:
                 and heart.get("generation") == owner["generation"]
                 and (owner["queue"] == "spot" or half.get("generation") == owner["generation"])
                 and 0 <= (now()-dt.datetime.fromisoformat(heart["utc"])).total_seconds() <= 120
-                and active(writer(self.root, st["spec"]["task"])))
+                and active(lane_for(self.root, st)))
 
     def reconcile(self, st):
         if not st["jobs"]:
@@ -501,7 +526,7 @@ class Guardian:
             with lock(pair / "gate.lock", wait=True):
                 old = Path(owner["folder"])
                 check(old.parent == pair and read(old / "terminal.json")["job"]["id"] == owner["id"]
-                      and not active(writer(self.root, st["spec"]["task"])), "stale owner unresolved")
+                      and not active(lane_for(self.root, st)), "stale owner unresolved")
                 os.replace(pair / "owner.json", old / "retired_owner.json")
                 owner = {}
         for q,job in list(st["jobs"].items()):
@@ -516,7 +541,7 @@ class Guardian:
                     cancel |= owner["queue"] == "spot" or halfway.get("status") == "PASS"
             if cancel:
                 self.pbs.cancel_queued(job, lambda: self.can_revoke(st, job, owner),
-                                       held_sibling=bool(owner) or st["status"] in ("FINISHING", "NEXT"))
+                                       held_sibling=bool(owner) or st["status"] in ("FINISHING", "NEXT", "RETIRING", "BLOCKING"))
         self.complete(st)
         self.save(st)
 
@@ -538,6 +563,8 @@ class Guardian:
             folder = pair / (q + "-" + uuid.uuid4().hex)
         folder.mkdir()
         job = dict(folder=str(folder), queue=q, name="0390_d3_" + task + "_" + q[0])
+        if st.get("challenge"):
+            job.update(challenge=True, qualified=bool(st.get("qualified")))
         write(folder / "stage.pbs", pbs.render(spec,job))
         job["script_sha"] = sha(folder / "stage.pbs")
         write(folder / "request.json", dict(spec=spec, job=job, registration=st["registration"]))
@@ -569,13 +596,17 @@ class Guardian:
         check(all(n <= 3 for n in counts.values()), "queue cap already reached")
         point_room = None
         ready = {}
-        busy_lanes = {writer(self.root,s["spec"]["task"]) for s in states if s["jobs"]}
+        busy_lanes = {lane_for(self.root,s) for s in states if s["jobs"]}
         for st in waiting:
             spec = st["spec"]
-            lane = writer(self.root, spec["task"])
+            lane = lane_for(self.root, st)
             if not st["jobs"] and (lane in busy_lanes or active(lane)):
                 continue
             for q in spec["queues"]:
+                if (q == "reserved" and st.get("challenge") and spec["task"] == "r1"
+                        and self.formal_state("r4")["status"] != "DONE"):
+                    # Do not take R4's only two slots during a retry backoff.
+                    continue
                 if q in st["jobs"] or counts[q]+spec["nodes"] > 3:
                     continue
                 refusal = st.get("refusals", {}).get(q)
@@ -629,9 +660,16 @@ class Guardian:
                     self.reconcile(state)
                 except Exception as e:
                     failures[state["spec"]["task"]] = repr(e)
+            extra = []
+            if self.registrations and (self.control/"prefer_t4.json").exists() and not failures:
+                try:
+                    from . import handoff
+                    extra = handoff.tick(self, states)
+                except Exception as e:
+                    failures["handoff"] = repr(e)
             if not failures:
                 try:
-                    self.admit(states)
+                    self.admit(extra + states)
                 except Exception as e:
                     failures["admission"] = repr(e)
             if failures:
@@ -639,6 +677,8 @@ class Guardian:
             summary = dict(**identity(), deadline=None if self.registrations else DEADLINE.isoformat(),
                            until_complete=self.registrations, release=RELEASE.name, stopped=self.stopped(),
                            errors=failures, statuses={s["spec"]["task"]:s["status"] for s in states})
+            if extra:
+                summary["challengers"] = {s["spec"]["task"]:s["status"] for s in extra}
             write(self.control / "heartbeat.json", summary)
             return summary
 
