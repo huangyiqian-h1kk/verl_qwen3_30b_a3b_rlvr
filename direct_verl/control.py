@@ -1,0 +1,371 @@
+"""Direct Influence PBS controller: isolated GPU diagnostic, A and B training.
+
+The diagnostic never exports a model. Its checked, signed-influence scale
+calibration and digest are the only run-specific inputs shared by both arms.
+The training roots keep independent, native 0->4->8->200 trajectories.
+"""
+import argparse
+import datetime as dt
+from decimal import Decimal
+import json
+import math
+import os
+from pathlib import Path
+import uuid
+
+from d3_mopd import pbs
+from d3_mopd.guardian import wall_hours
+from d3_mopd.pbs import check, event, lock, now, read, sha, stamp, write
+# Reuse only the scheduler protocol and error policy. Never instantiate
+# another experiment's runner or use its training or qualification state.
+from d3_verl.control import (Guardian as _PBSProtocol, classify, peer_usage,
+                             require_save_headroom as require_save_headroom, status as _pbs_status,
+                             valid_start as _valid_training_start)
+from .control_worker import HOURS, NAMES, NODES, RELEASE, ROUTES, render, worker
+
+STAGES = {"qualify4": (0, 4), "qualify8": (4, 8), "train": (8, 200)}
+NEXT = {"qualify4": "qualify8", "qualify8": "train"}
+END = {"BLOCKED", "DONE"}
+
+
+def _stopped(root):
+    return (root / "STOP").exists() or (root.parent / "STOP").exists()
+
+
+def status(root):
+    return dict(_pbs_status(root), stopped=_stopped(root))
+
+
+def _tau(result):
+    value = result["tau"]
+    check(type(value) in (int, float) and math.isfinite(value) and value > 0,
+          "probe calibration must be positive and finite")
+    return float(value)
+
+
+def _proof(root, plan, plan_sha, stage, proof):
+    folder = Path(proof["folder"])
+    check(folder.resolve(strict=True).parent == root / "attempts"
+          and read(folder / "terminal.json") == proof and proof["plan_sha"] == plan_sha
+          and proof["reason"] == "PASS" and proof["stage"] == stage
+          and sha(folder / "result.json") == proof["result_sha"], "damaged stage proof")
+    job = proof["job"]
+    check(job["folder"] == str(folder) and sha(folder / "request.json") == job["request_sha"]
+          and sha(folder / "stage.pbs") == job["script_sha"]
+          and read(folder / "submitted.json")["id"] == job["id"], "damaged job proof")
+    req = read(folder / "request.json")
+    check(all(req[k] == v for k, v in plan.items()) and req["stage"] == stage
+          and req["plan_sha"] == plan_sha and req["folder"] == str(folder)
+          and req["job_name"] == job["name"] and req["queue"] == job["queue"]
+          and req["start"] == proof["start"] and req["limit"] == proof["limit"]
+          and render(req) == (folder / "stage.pbs").read_text(), "foreign stage request")
+    result = read(folder / "result.json")
+    check(result["status"] == "PASS" and result["identity"] == plan["identity"]
+          and result["step"] == req["limit"] and classify(job, proof["pbs"], req) == "PASS"
+          and proof["pbs"]["job_state"] in pbs.TERMINAL, "unverified terminal evidence")
+    return result
+
+
+def probe_binding(probe_root):
+    """Return only the accepted scale and hash, never a warm-up checkpoint."""
+    root = Path(probe_root).resolve(strict=True)
+    plan = read(root / "plan.json")
+    state = read(root / "guardian" / "state.json")
+    check(plan["arm"] == "probe" and plan["probe_root"] == plan["root"] == str(root)
+          and plan["release"] == str(RELEASE) and state and state["status"] == "DONE"
+          and state["stage"] == "probe" and not state.get("job") and state["checkpoint"] == 0
+          and state["identity"] == plan["identity"] and state["plan_sha"] == sha(root / "plan.json")
+          and set(state["passed"]) == {"probe"}, "no verified GPU probe for this release")
+    proof = state["passed"]["probe"]
+    check(proof["start"] == 0 and proof["limit"] == 2, "wrong diagnostic stage")
+    result = _proof(root, plan, state["plan_sha"], "probe", proof)
+    return dict(tau=_tau(result), probe_result_sha=proof["result_sha"])
+
+
+def valid_start(stage, step):
+    if stage == "probe":
+        return type(step) is int and step == 0
+    return _valid_training_start(stage, step)
+
+
+def spot_projection(client, live):
+    pending = sum((pbs.RATE * pbs.nodes_for(row) * wall_hours(row) for row in live.values()
+                   if row["job_state"] not in pbs.TERMINAL and row["queue"] == pbs.QUEUES["spot"]),
+                  Decimal(0))
+    cost = pbs.RATE * NODES * HOURS
+    used, group = client.points()
+    room = min(pbs.POINT_LIMIT - used, group)
+    return dict(used=str(used), group_remaining=str(group), remaining=str(room), rate=str(pbs.RATE),
+                pending_ceiling=str(pending), candidate_ceiling=str(cost), allowed=room >= pending + cost)
+
+
+class Guardian(_PBSProtocol):
+    """Use the existing journal, lock, restart, qsub reconciliation and heartbeat code."""
+
+    def __init__(self, root, client=None, runtime=None):
+        if runtime is None:
+            from . import runtime
+        super().__init__(Path(root), client, runtime)
+
+    def stopped(self):
+        # The campaign STOP fences new submissions, supervisor restarts and
+        # queued workers across all arms. It does not cancel an allocation.
+        return _stopped(self.root)
+
+    def verify(self):
+        super().verify()
+        self.arm = self.plan["arm"]
+        self.roots = {k: Path(self.plan[k + "_root"]).resolve() for k in ROUTES}
+        check(self.arm in ROUTES and self.roots[self.arm] == self.root and
+              len(set(self.roots.values())) == 3 and all(str(p) == self.plan[k + "_root"]
+              for k, p in self.roots.items()), "invalid Direct campaign roots")
+        if self.arm == "probe":
+            check(self.plan["tau"] is None and self.plan["probe_result_sha"] is None,
+                  "diagnostic cannot import another scale")
+        else:
+            probe = read(self.roots["probe"] / "plan.json")
+            check(all(self.plan[k] == probe[k] for k in
+                      ("release", "a_root", "b_root", "probe_root", "peer_root", "manifest_sha")),
+                  "foreign Direct probe")
+            binding = probe_binding(self.roots["probe"])
+            check(all(self.plan[k] == v for k, v in binding.items()), "changed Direct probe binding")
+
+    def load(self):
+        state = read(self.state)
+        if state is None:
+            check(not any((self.root / "attempts").glob("*/intent.json"))
+                  and self.latest() == 0, "controller state missing from existing run")
+            return dict(plan_sha=self.plan_sha, identity=self.plan["identity"],
+                        stage="probe" if self.arm == "probe" else "qualify4",
+                        status="READY", checkpoint=0, passed={})
+        check(state["plan_sha"] == self.plan_sha and state["identity"] == self.plan["identity"]
+              and sha(self.path) == self.plan_sha, "plan or release conflicts with saved state")
+        check(state["status"] in {"READY", "OPEN", *END} and
+              (state["status"] == "BLOCKED" or (state["status"] == "OPEN") == bool(state.get("job"))),
+              "inconsistent job registration")
+        stages = list(NAMES[self.arm])
+        stage = state["stage"]
+        check(stage in stages and valid_start(stage, state["checkpoint"]), "invalid recovery stage")
+        expected = set(stages[:stages.index(stage)])
+        if state["status"] == "DONE":
+            check(stage == stages[-1] and state["checkpoint"] == (0 if stage == "probe" else 200),
+                  "premature completion")
+            expected.add(stage)
+        check(expected == set(state["passed"]), "missing prerequisite stage")
+        for name, proof in state["passed"].items():
+            _proof(self.root, self.plan, self.plan_sha, name, proof)
+        return state
+
+    def payload(self, state, folder, queue):
+        stage, start = state["stage"], state["checkpoint"]
+        check(queue in ROUTES[self.arm] and stage in NAMES[self.arm] and valid_start(stage, start),
+              "invalid recovery step or queue")
+        limit = 2 if stage == "probe" else STAGES[stage][1]
+        return dict(self.plan, folder=str(folder), start=start, limit=limit, stage=stage, queue=queue,
+                    job_name=NAMES[self.arm][stage], plan_sha=self.plan_sha)
+
+    def request(self, state):
+        job = state["job"]
+        folder = Path(job["folder"])
+        expected = self.payload(state, folder, job["queue"])
+        check(state["status"] == "OPEN" and job["name"] == expected["job_name"]
+              and folder.resolve().parent == self.root / "attempts"
+              and sha(folder / "request.json") == job["request_sha"]
+              and read(folder / "request.json") == expected
+              and sha(folder / "stage.pbs") == job["script_sha"]
+              and (folder / "stage.pbs").read_text() == render(expected), "unbound PBS attempt")
+        return expected
+
+    def submit(self, state, queue):
+        folder = self.root / "attempts" / uuid.uuid4().hex
+        folder.mkdir(parents=True, exist_ok=False)
+        req = self.payload(state, folder, queue)
+        write(folder / "request.json", req)
+        write(folder / "stage.pbs", render(req))
+        job = dict(folder=str(folder), queue=queue, name=req["job_name"],
+                   request_sha=sha(folder / "request.json"), script_sha=sha(folder / "stage.pbs"))
+        state.update(status="OPEN", job=job)
+        self.save(state)
+        event(self.log, "SUBMIT", job=job, stage=req["stage"], start=req["start"], plan_sha=self.plan_sha)
+        job["id"] = self.client.submit(job, continuation=self.authorized)
+        self.save(state)
+        event(self.log, "SUBMITTED", job=job)
+
+    def retry(self, state):
+        # Only a durable, reconciled refusal permits changing queue preference.
+        # A lost qsub response remains OPEN until the original ID is known.
+        job = state["job"]
+        if (Path(job["folder"]) / "rejected.json").is_file():
+            state["refused_queue"] = job["queue"]
+        else:
+            state.pop("refused_queue", None)
+        super().retry(state)
+
+    def sibling(self, live):
+        """Read-only. Pending submissions fence both arms under the shared lock."""
+        if self.arm == "probe":
+            return 0, None
+        key = "b" if self.arm == "a" else "a"
+        root = self.roots[key]
+        plan = read(root / "plan.json")
+        state = read(root / "guardian" / "state.json")
+        if not plan and not state:
+            return 0, "a_priority" if key == "a" else None
+        check(plan and plan["root"] == str(root) and plan["arm"] == key and
+              all(plan[k] == self.plan[k] for k in ("release", "peer_root", "a_root", "b_root",
+                                                    "probe_root", "probe_result_sha")),
+              "inconsistent sibling plan")
+        if not state:
+            return 0, "a_priority" if key == "a" else None
+        check(state["plan_sha"] == sha(root / "plan.json") and state["identity"] == plan["identity"]
+              and state["status"] in {"OPEN", "READY", *END}, "unbound sibling status")
+        if key == "a" and state["status"] in ("READY", "BLOCKED"):
+            return 0, "a_priority"
+        if state["status"] == "OPEN":
+            job = state["job"]
+            jid = job.get("id")
+            if not jid or jid not in live:
+                return 0, "sibling_submission_unresolved"
+            pbs.validate(job, live[jid])
+            return plan["reserve_bytes"], None
+        return 0, None
+
+    def admit(self, state):
+        if self.writing():
+            return dict(reason="writer_lock_held")
+        if state.get("retry_after") and now() < dt.datetime.fromisoformat(state["retry_after"]):
+            return dict(reason="retry_backoff", retry_after=state["retry_after"])
+        self.verify()
+        check(self.latest() == state["checkpoint"], "checkpoint changed outside guardian")
+        peer_lock = self.peer / "controller.lock"
+        check(peer_lock.is_file() and self.peer.resolve() != self.directory.resolve(),
+              "missing shared admission lock")
+        choices = {}
+        ready = []
+        for queue in ROUTES[self.arm]:
+            try:
+                if self.client.ready(queue):
+                    ready.append(queue)
+                else:
+                    choices[queue] = "queue_not_started"
+            except Exception as exc:
+                choices[queue] = "queue_unknown"
+                event(self.log, "QUEUE_UNAVAILABLE", queue=queue, error=repr(exc))
+        if not ready:
+            return dict(reason="queues_unavailable", choices=choices)
+        ready.sort(key=lambda q: q == state.get("refused_queue"))
+        storage = self.client.storage()
+        with lock(peer_lock):
+            live = self.client.live()
+            reserved, missing = peer_usage(self.peer, live)
+            if missing:
+                return dict(reason="peer_submission_unresolved", missing=missing)
+            sibling, reason = self.sibling(live)
+            if reason:
+                return dict(reason=reason)
+            jobs = {jid: row for jid, row in live.items() if row["job_state"] not in pbs.TERMINAL}
+            nodes = {q: {jid: pbs.nodes_for(r) for jid, r in jobs.items() if r["queue"] == name}
+                     for q, name in pbs.QUEUES.items()}
+            counts = {q: sum(ids.values()) for q, ids in nodes.items()}
+            info = dict(account_nodes=counts, requested=NODES, cap=3, jobs=nodes, choices=choices,
+                        peer_reserve=reserved, sibling_reserve=sibling,
+                        required=self.plan["reserve_bytes"], **storage)
+            if max(counts.values()) > 3:
+                return dict(reason="account_cap_exceeded", **info)
+            if storage["headroom"] < reserved + sibling + self.plan["reserve_bytes"]:
+                return dict(reason="storage_reserve", **info)
+            if any(row["Job_Name"] in NAMES[self.arm].values() for row in jobs.values()):
+                return dict(reason="other_direct_writer", **info)
+            for queue in ready:
+                if counts[queue] + NODES > 3:
+                    choices[queue] = "node_cap"
+                    continue
+                if queue == "spot":
+                    try:
+                        budget = spot_projection(self.client, live)
+                    except Exception as exc:
+                        choices[queue] = "points_unknown"
+                        event(self.log, "SPOT_UNKNOWN", error=repr(exc))
+                        continue
+                    info["spot"] = budget
+                    event(self.log, "SPOT_BUDGET", **budget)
+                    if not budget["allowed"]:
+                        choices[queue] = "points"
+                        continue
+                if self.stopped():
+                    return dict(reason="stopped")
+                event(self.log, "ADMITTED", queue=queue, **info)
+                self.submit(state, queue)
+                return dict(reason="submitted", queue=queue, **info)
+            return dict(reason="no_eligible_queue", **info)
+
+    def terminal(self, state, row, req):
+        job = state["job"]
+        folder = Path(job["folder"])
+        stage = state["stage"]
+        if job["queue"] == "spot":
+            event(self.log, "SPOT_TERMINAL", job_id=job["id"], arm=self.arm, stage=stage,
+                  nodes=NODES, walltime=(row.get("resources_used") or {}).get("walltime"),
+                  requested_ceiling=str(pbs.RATE * NODES * HOURS))
+        report = dict(stage=stage, folder=str(folder), job=job, plan_sha=self.plan_sha,
+                      start=req["start"], limit=req["limit"], pbs=job["observation"], **stamp())
+        try:
+            reason = classify(job, row, req)
+            step = self.latest()
+            check(valid_start(stage, step) and req["start"] <= step,
+                  "checkpoint rollback or unapproved recovery step")
+            if reason == "PASS":
+                check(step == (0 if stage == "probe" else req["limit"]), "missing terminal checkpoint")
+                self.runtime.verify_pass(req)
+                if stage == "probe":
+                    _tau(read(folder / "result.json"))
+                report["result_sha"] = sha(folder / "result.json")
+            state["checkpoint"] = step
+            report.update(reason=reason, checkpoint=step)
+        except Exception as exc:
+            report.update(reason="INVALID_EVIDENCE", error=repr(exc))
+        write(folder / "terminal.json", report)
+        event(self.log, "TERMINAL", report=report)
+        state["last_terminal"] = report
+        if report["reason"] == "PASS":
+            state["passed"][stage] = report
+            state.pop("job")
+            state.pop("retry_after", None)
+            state.pop("refused_queue", None)
+            state["consecutive"] = 0
+            if stage in ("train", "probe"):
+                state["status"] = "DONE"
+            else:
+                state.update(status="READY", stage=NEXT[stage])
+        elif report["reason"].startswith("EXTERNAL_"):
+            if state["checkpoint"] > req["start"]:
+                state["consecutive"] = 0
+            self.retry(state)
+        else:
+            state.update(status="BLOCKED", error=report)
+        self.save(state)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("supervise", "guardian", "worker", "status"))
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--attempt", type=Path)
+    args = parser.parse_args()
+    root = args.root.resolve(strict=True)
+    if args.action == "status":
+        print(json.dumps(status(root), indent=2))
+        return
+    controller = Guardian(root)
+    if args.action == "worker":
+        check(args.attempt, "missing --attempt")
+        return worker(controller, args.attempt)
+    if args.action == "guardian":
+        return controller.run()
+    from .control_supervisor import Supervisor
+    Supervisor(controller).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

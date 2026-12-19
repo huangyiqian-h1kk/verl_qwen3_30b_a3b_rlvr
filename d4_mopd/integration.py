@@ -107,8 +107,8 @@ def check_batch(batch, spec, arm, step, expected_ids, *, expected_counts=None):
     need(len(domains) == b, "Unexpected optimizer batch size")
     counts = Counter(domains)
     if expected_counts is not None:
-        need(arm == "d3_r1" and counts == expected_counts and set(counts) == set(DOMAINS),
-             "D3 batch differs from committed draw")
+        need(arm in ("d3_r1", "direct_a", "direct_b", "direct_probe") and counts == expected_counts and set(counts) == set(DOMAINS),
+             "Adaptive batch differs from committed draw")
     elif arm == "domain_mix":
         need(counts == {d: b//4 for d in DOMAINS}, "Mixed batch changed domain proportions")
     else:

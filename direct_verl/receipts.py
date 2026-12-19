@@ -1,0 +1,149 @@
+"""Validate training evidence before accepting an allocation or resuming a save."""
+from collections import Counter
+import json
+import math
+from pathlib import Path
+
+from d3_mopd.curriculum import digest as sampler_digest
+from d3_verl.runtime import verify_trace as verify_generation
+from d4_mopd import DOMAINS, checkpoints
+from d4_mopd.metrics import SELECTION_KEY
+from d4_teachers.common import digest, need, read
+
+
+def _finite(values):
+    return set(values) == set(DOMAINS) and all(type(v) in (int,float) and math.isfinite(v)
+                                                for v in values.values())
+
+
+def _valid_target(p):
+    return _finite(p) and abs(sum(p.values()) - 1) < 1e-10 and min(p.values()) >= .1 - 1e-12
+
+
+def boundary(root, plan, step):
+    folder = Path(root) / "checkpoints" / f"global_step_{step}"
+    proof, commit = read(folder / "direct.json"), read(folder / "mopd_complete.json")
+    s = proof["sampler"]
+    need(plan["arm"] in ("a", "b") and commit["identity"] == proof["identity"] == plan["identity"]
+         and commit["status"] == "PASS" and commit["arm"] == "direct_" + plan["arm"]
+         and commit["step"] == proof["step"] == step and 0 < step <= 200
+         and (step in (4, 8) or (step >= 10 and step % 5 == 0))
+         and commit["resumed_from"] == proof["loaded_step"]
+         and commit["sampler_identity"] == s["identity"] == plan["sampler_identity"]
+         and s["cursor"] == 2048 * step, "Incomplete or foreign Direct checkpoint")
+    state = json.loads(s["state_json"])
+    need(sampler_digest(state) == s["sha256"] and state["cursor"] == s["cursor"]
+         and len(state["history"]) == step and state["identity"] == s["identity"]
+         and all(_finite(row["influence"]) for row in state["history"])
+         and _valid_target(state["ratios"]), "Inconsistent signed sampler history")
+    if step in (4, 8):
+        need(proof["loaded_step"] == step - 4, "Qualification requires 0->4 and 4->8")
+    return proof
+
+
+def latest(root, plan):
+    root = Path(root)
+    if plan["arm"] == "probe":
+        need(not any((root / "checkpoints").glob("global_step_*")), "Diagnostic produced training state")
+        return 0
+    folder = checkpoints.latest(root / "checkpoints", plan["identity"], "direct_" + plan["arm"],
+                                plan["sampler_identity"])
+    if folder is None:
+        return 0
+    step = read(folder / "mopd_complete.json")["step"]
+    boundary(root, plan, step)
+    return step
+
+
+def check_update(folder, req, step, previous):
+    folder = Path(folder)
+    record = read(folder / f"update_{step}.json")
+    obs, verifier, actor = (record[k] for k in ("curriculum", "verifier", "direct"))
+    scores = read(folder / "influence_verifier" / f"step_{step}" / "scores.json")
+    rows = scores["records"]
+    need(record["identity"] == req["identity"] and record["step"] == obs["step"] == step
+         and verifier == scores["summary"] and verifier["step"] == step and verifier["status"] == "PASS"
+         and verifier["records_sha256"] == digest(rows) and all(r["step"] == step for r in rows)
+         and verifier["rows"] == len(rows) == len(set(r["uid"] for r in rows)) == 2048
+         and record["sample_ids_sha256"] == digest(sorted(r["sample_id"] for r in rows))
+         and Counter(r["domain"] for r in rows) == obs["counts"] and _finite(verifier["domain_means"])
+         and _finite(obs["influence"]) and _finite(obs["kl"]) and _valid_target(obs["ratios"])
+         and _valid_target(obs["next_ratios"]) and record["optimizer_updates_per_rollout_batch"] == 1,
+         "Invalid Direct score, influence or optimizer receipt")
+    if previous is not None:
+        need(obs["ratios"] == previous, "Wrong effective curriculum step")
+    arm = req["arm"]
+    diag = obs["diagnostic"]
+    if arm == "probe" and step == 1:
+        need(actor["status"] == "PRIMED" and actor["influence"] is None,
+             "Probe must prime Adam with a native update")
+    else:
+        need(actor["status"] == "PASS" and actor["influence"] == obs["influence"],
+             "Curriculum not bound to the measured reward gradient")
+    if arm == "probe":
+        expected = [512]*4 if step == 1 else [939,475,369,265]
+        need(diag["probe_fixed"] and obs["counts"] == dict(zip(DOMAINS, expected)),
+             "Incorrect diagnostic distribution")
+    elif arm == "a":
+        need(diag["updated"] and diag["tau"] == req["tau"] and
+             obs["ratios"] == obs["jittered_ratios"], "A did not apply the calibrated update")
+    else:
+        need(diag["updated"] == (step >= 20 and step % 10 == 0) and diag["tau"] == 0
+             and (diag["updated"] or obs["next_ratios"] == obs["ratios"]), "B cadence changed")
+        if step <= 20:
+            replay = read(Path(req["root"]) / "cpu_preflight.json")["replay"]
+            need(obs["ordered_ids"] == replay["ordered_draws"][step-1], "B warmup IDs changed")
+    return obs["next_ratios"]
+
+
+def verify_trace(folder, req, *, sync_end=None):
+    start, end = req["start"], req["limit"]
+    verify_generation(folder, req["identity"], start, end, sync_end=sync_end)
+    previous = dict.fromkeys(DOMAINS, .25) if start == 0 else read(folder / "curriculum_resume.json")["ratios"]
+    for n in range(start+1, end+1):
+        previous = check_update(folder, req, n, previous)
+
+
+def verify_pass(req):
+    root, folder = Path(req["root"]), Path(req["folder"])
+    identity, start, end = req["identity"], req["start"], req["limit"]
+    result, driver = read(folder / "result.json"), read(folder / "driver_done.json")
+    resume, replay = read(folder / "resume.json"), read(folder / "curriculum_resume.json")
+    need(result["status"] == "PASS" and result["step"] == driver["step"] == end
+         and identity == result["identity"] == resume["identity"] == replay["identity"] == driver["identity"]
+         and resume["step"] == replay["step"] == driver["start"] == start
+         and resume["model_optimizer_scheduler_rng_and_loader"] is bool(start), "Incomplete restore evidence")
+    nodes = result["physical_gpu_memory"]["nodes"]
+    need(len(nodes) == 2 and all(len(n["devices"]) == 8 for n in nodes), "Missing GPU telemetry")
+    verify_trace(folder, req)
+    if req["arm"] == "probe":
+        measured = read(folder / "update_2.json")["direct"]
+        need(start == 0 and end == 2 and latest(root,req) == 0 and
+             measured["probe_tau"] == result["tau"] and math.isfinite(result["tau"]) and result["tau"] > 0,
+             "Invalid probe evidence")
+        return
+    need(latest(root, req) == end, "Missing final checkpoint")
+    proof = boundary(root, req, end)
+    need(driver["sampler"] == proof["sampler"]["sha256"], "Sampler does not match native save")
+    if start and end <= 8:
+        need(replay["sampler"] == boundary(root, req, start)["sampler"]["sha256"],
+             "Qualification sampler changed across restart")
+    if end in (4,8):
+        original = root / "attempts" / proof["source_attempt"]
+        need(original.resolve().parent == root / "attempts", "Invalid checkpoint origin")
+        source = read(original / "request.json")
+        need(source["start"] == end-4 and source["limit"] == end and source["identity"] == identity
+             and source["arm"] == req["arm"] and source["folder"] == str(original),
+             "Wrong qualification source")
+        if original != folder:
+            verify_trace(original, source, sync_end=end-1)
+        if end == 8:
+            prior = boundary(root, req, 4)
+            need(prior["source_attempt"] != proof["source_attempt"] and
+                 read(original / "curriculum_resume.json")["sampler"] == prior["sampler"]["sha256"],
+                 "Fourth-step restart did not restore the original sampler")
+    for step in range(0, end+1, 10):
+        evaluation = read(root / "validation" / f"step_{step}.json")
+        need(evaluation["identity"] == identity and evaluation["status"] == "PASS" and
+             evaluation["step"] == step and evaluation["arm"] == "direct_" + req["arm"] and
+             math.isfinite(evaluation["metrics"][SELECTION_KEY]), "Missing official validation")

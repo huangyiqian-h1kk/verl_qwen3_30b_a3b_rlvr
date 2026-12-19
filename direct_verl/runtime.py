@@ -1,0 +1,98 @@
+"""Direct R1: preflight, loss-isolated diagnostic and training execution."""
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+
+from d4_teachers.common import need, now, read, write
+from .plan import compose, prepare, verify_plan
+from .receipts import latest, verify_pass
+
+
+def execute(req):
+    from d4_mopd.job_exit_v2 import failure_record
+    from d4_training_continuation.common import locked
+    root, folder = Path(req["root"]), Path(req["folder"])
+    with locked(root / "writer.lock"):
+        try:
+            write(folder / "result.json", dict(status="RUNNING", identity=req["identity"], at_utc=now()))
+            _execute(req, root, folder)
+            verify_pass(req)
+        except BaseException as exc:
+            write(folder / "result.json", failure_record(exc, req["identity"]))
+            raise
+
+
+def _execute(req, root, folder):
+    import ray
+    from omegaconf import OmegaConf
+    from verl.trainer.main_ppo import run_ppo
+    from d4_mopd.assets import verify
+    from d4_mopd.preflight import validate_native_config
+    from d4_mopd.profile_report import memory_summary
+    from .trainer import Runner
+    m = verify(req["manifest"])
+    need(latest(root, req) == req["start"] and not (root / "STOP").exists(), "Unexpected launch state")
+    for path in (root / "checkpoints").glob("global_step_*"):
+        if path.is_dir() and not (path / "mopd_complete.json").exists():
+            dest = folder / "incomplete_checkpoints" / path.name
+            dest.parent.mkdir(exist_ok=True)
+            path.rename(dest)
+    cfg = compose(m, req)
+    validate_native_config(cfg)
+    OmegaConf.save(cfg, folder / "resolved.yaml")
+    env = {k:os.environ[k] for k in ("PYTHONPATH","D4_MOPD_ATTEMPT","HF_HUB_OFFLINE","TRANSFORMERS_OFFLINE",
+                                      "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
+    ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars":env})
+    try:
+        deadline = time.monotonic()+900
+        while time.monotonic()<deadline:
+            nodes = [n for n in ray.nodes() if n["Alive"]]
+            if len(nodes)==2 and all(n["Resources"].get("GPU")==8 for n in nodes):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError("Two exclusive 8-GPU Ray nodes did not register")
+        for rank in range(2):
+            proof = read(folder / f"gpu_node_{rank}.json")
+            need(proof["status"] == "PASS" and proof["identity"] == m["identity"] and
+                 proof["versions"] == read(root / "cpu_preflight.json")["versions"], "GPU preflight missing")
+        run_ppo(cfg, Runner)
+        result = dict(status="PASS", identity=req["identity"], step=req["limit"], start=req["start"],
+                      at_utc=now(), physical_gpu_memory=memory_summary(folder, 2, max_age_seconds=60))
+        if req["arm"] == "probe":
+            result["tau"] = read(folder / "update_2.json")["direct"]["probe_tau"]
+        if req["limit"] == 200:
+            result["selection"] = read(root / "best_validation.json")
+        write(folder / "result.json", result)
+    finally:
+        ray.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["prepare","gpu-node","execute"])
+    for arg in ("root","manifest","upstream","peer","request"):
+        parser.add_argument("--"+arg,type=Path)
+    parser.add_argument("--rank",type=int)
+    a = parser.parse_args()
+    if a.action == "prepare":
+        print(json.dumps(prepare(a.root,a.manifest,a.upstream,a.peer),indent=2))
+        return
+    req = read(a.request)
+    root, folder = Path(req["root"]), Path(req["folder"])
+    plan = read(root / "plan.json")
+    verify_plan(root, plan)
+    need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
+         os.environ["PBS_JOBID"] == read(folder / "owner.json")["id"] and
+         os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
+    if a.action == "gpu-node":
+        from d4_mopd.preflight import gpu_node
+        gpu_node(req["manifest"], folder, a.rank)
+    else:
+        execute(req)
+
+
+if __name__ == "__main__":
+    main()

@@ -57,7 +57,17 @@ def probabilities(scores, tau):
 def _ema(prev, value):
     if prev is None:
         return value.copy()
-    return {d: ALPHA * value[d] + (1 - ALPHA) * prev[d] for d in DOMAINS}
+    # Prevent roundoff in constant windows from creating tiny nonzero scores
+    # when signed window means cancel. B has no weak-signal floor.
+    return {d: value[d] if prev[d] == value[d] else ALPHA * value[d] + (1 - ALPHA) * prev[d]
+            for d in DOMAINS}
+
+
+def _mean(windows, d):
+    try:
+        return math.fsum(w[d] for w in windows) / len(windows)
+    except OverflowError:
+        return math.fsum(w[d] / len(windows) for w in windows)
 
 
 class DirectSampler(D3Sampler):
@@ -138,8 +148,7 @@ class DirectSampler(D3Sampler):
             self._ema = _ema(None if (step - 1) % WINDOW == 0 else self._ema, values)
             if updated:
                 self._windows = (self._windows + [self._ema])[-MAX_WINDOWS:]
-                n = len(self._windows)
-                self._scores = {d: math.fsum(w[d] / n for w in self._windows) for d in DOMAINS}
+                self._scores = {d: _mean(self._windows, d) for d in DOMAINS}
                 self._next_refresh += WINDOW
         else:
             self._ema = _ema(self._ema, values)

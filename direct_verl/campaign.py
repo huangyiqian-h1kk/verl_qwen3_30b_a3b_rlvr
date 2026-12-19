@@ -1,0 +1,150 @@
+"""One server-side handoff from an accepted Direct probe to A and B.
+
+The campaign never submits PBS jobs. Each arm has its own controller, durable
+receipts and writer leases. An operator STOP is never removed here.
+"""
+import argparse
+import datetime as dt
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+from d3_mopd.pbs import active, check, event, lock, now, read, write
+from .control import Guardian, probe_binding
+from .control_worker import RELEASE, command, process
+
+
+def permitted(base, root):
+    return not any(p.exists() for p in (base / "STOP", root / "STOP", root / "SUPERVISOR_STOP",
+                                         root / "guardian" / "SUPERVISOR_STOP"))
+
+
+def spawn(g, log):
+    directory = g.directory
+    with lock(directory / "operator_launch.lock"):
+        check(permitted(g.root.parent, g.root), "Operator halt")
+        if active(directory / "supervisor.lock"):
+            return "supervised"
+        old = read(directory / "supervisor_heartbeat.json")
+        if old:
+            check(old["plan_sha"] == g.plan_sha, "Unbound supervisor heartbeat")
+            if (now() - dt.datetime.fromisoformat(old["utc"])).total_seconds() < 180:
+                return "awaiting_lease"
+        # A restarted Supervisor cannot submit jobs. Its only child is a guardian,
+        # which is separately protected against duplicate launches by run.lock.
+        g.verify()
+        state = g.load()
+        if state["status"] in ("BLOCKED", "DONE"):
+            return state["status"]
+        token = uuid.uuid4().hex
+        output = directory / f"supervisor-{token}.log"
+        argv = command(g.plan, "supervise")
+        event(log, "START_SUPERVISOR", argv=argv, cwd=str(RELEASE), plan_sha=g.plan_sha,
+              checkpoint=state["checkpoint"], job=state.get("job"), output=str(output))
+        with output.open("xb") as stream:
+            child = subprocess.Popen(argv, cwd=RELEASE, stdin=subprocess.DEVNULL, stdout=stream,
+                                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        event(log, "SPAWNED", token=token, pid=child.pid)
+        for _ in range(85):
+            time.sleep(2)
+            if child.poll() is not None:
+                event(log, "SUPERVISOR_EXIT", token=token, rc=child.returncode)
+                check(g.load()["status"] in ("DONE", "BLOCKED"), "Unconfirmed supervisor exit")
+                return g.load()["status"]
+            beat = read(directory / "supervisor_heartbeat.json")
+            if (beat and beat["pid"] == child.pid and beat["host"] == socket.gethostname()
+                    and beat["plan_sha"] == g.plan_sha):
+                event(log, "CONFIRMED", token=token, pid=child.pid, heartbeat=beat)
+                return "started"
+        raise RuntimeError("Inspect supervisor and lock before continuing")
+
+
+def prepare_arm(probe, arm, log):
+    """Produce an independent receipt with the measured scale and original data."""
+    check(arm in ("a", "b"), "Invalid training arm")
+    root = probe.root.parent / arm
+    with lock(root / "prepare.lock"):
+        if (root / "plan.json").exists():
+            return
+        check(permitted(root.parent, root) and not (root / "attempts").exists(), "Existing or stopped arm")
+        probe.verify()
+        probe.load()
+        bound = probe_binding(probe.root)
+        argv = ["bash", "d4_mopd/cpu_replay.sh", probe.plan["python"], "-B", "-s", "-E", "-u",
+                "-m", "direct_verl.runtime", "prepare", "--root", str(root),
+                "--manifest", probe.plan["manifest"], "--upstream", probe.plan["upstream"],
+                "--peer", probe.plan["peer_root"]]
+        output = root / ("prepare-" + uuid.uuid4().hex + ".log")
+        event(log, "PREPARE_START", arm=arm, argv=argv, cwd=str(RELEASE), binding=bound, output=str(output))
+        with output.open("xb") as stream:
+            try:
+                proc = subprocess.run(argv, cwd=RELEASE, stdin=subprocess.DEVNULL, stdout=stream,
+                                      stderr=subprocess.STDOUT, timeout=1200)
+            except Exception as exc:
+                event(log, "PREPARE_ERROR", arm=arm, error=repr(exc))
+                raise
+        event(log, "PREPARE_END", arm=arm, rc=proc.returncode)
+        check(proc.returncode == 0, "CPU preflight failed for " + arm)
+
+
+def run(base, expected):
+    base = Path(base).resolve(strict=True)
+    log = base / "events.jsonl"
+    def heartbeat(**details):
+        write(base / "campaign.json", dict(probe_identity=expected, revision=RELEASE.name, **process(), **details))
+    with lock(base / "campaign.lock"):
+        try:
+            probe = Guardian(base / "probe")
+            check(probe.plan["identity"] == expected and probe.root.parent == base and
+                  probe.plan["arm"] == "probe", "Unexpected probe registration")
+            event(log, "CAMPAIGN_START", argv=sys.argv, probe_identity=expected,
+                  revision=RELEASE.name, plan_sha=probe.plan_sha, host=socket.gethostname(), pid=os.getpid())
+            while permitted(base, probe.root):
+                probe.verify()
+                state = probe.load()
+                summary = {"probe": state["status"]}
+                heartbeat(status="RUNNING", stages=summary)
+                if state["status"] == "BLOCKED":
+                    heartbeat(status="BLOCKED", stages=summary, reason="Inspect probe terminal receipt")
+                    return
+                if state["status"] != "DONE":
+                    spawn(probe, log)
+                else:
+                    bound = probe_binding(probe.root)
+                    for arm in ("a", "b"):
+                        root = base / arm
+                        if not permitted(base, root):
+                            summary[arm] = "STOPPED"
+                            continue
+                        if not (root / "plan.json").is_file():
+                            heartbeat(status="PREPARING", arm=arm, stages=summary)
+                            prepare_arm(probe, arm, log)
+                        g = Guardian(root)
+                        check(all(g.plan[k] == v for k,v in bound.items()), "Calibration mismatch")
+                        item = g.load()
+                        summary[arm] = item["status"]
+                        if item["status"] not in ("BLOCKED", "DONE"):
+                            spawn(g, log)
+                    if all(summary[k] in ("BLOCKED", "DONE", "STOPPED") for k in ("a", "b")):
+                        heartbeat(status="DONE" if set(summary.values()) == {"DONE"} else "HALTED", stages=summary)
+                        return
+                heartbeat(status="RUNNING", stages=summary)
+                time.sleep(60)
+            heartbeat(status="STOPPED")
+        except BaseException as exc:
+            heartbeat(status="ERROR", error=repr(exc))
+            event(log, "CAMPAIGN_ERROR", error=repr(exc))
+            raise
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--probe-identity", required=True)
+    args = parser.parse_args()
+    run(args.base, args.probe_identity)
