@@ -101,12 +101,15 @@ def qualification_segments(config):
     return dict(**qualification_fields(m), qualification_segments=segments)
 
 
-def check_batch(batch, spec, arm, step, expected_ids):
+def check_batch(batch, spec, arm, step, expected_ids, *, expected_counts=None):
     domains = list(batch.non_tensor_batch["data_source"])
     b = spec["train_batch_size"]
     need(len(domains) == b, "Unexpected optimizer batch size")
     counts = Counter(domains)
-    if arm == "domain_mix":
+    if expected_counts is not None:
+        need(arm == "d3_r1" and counts == expected_counts and set(counts) == set(DOMAINS),
+             "D3 batch differs from committed draw")
+    elif arm == "domain_mix":
         need(counts == {d: b//4 for d in DOMAINS}, "Mixed batch changed domain proportions")
     else:
         target = domain_order(spec)[step-1]
@@ -233,11 +236,15 @@ class MOPDTrainer(RayPPOTrainer):
                 profile=c.execution_profile, attempt_id=os.environ["D4_MOPD_ATTEMPT"],
                 loaded_step=self.mopd_loaded_step, completed_step=self.global_steps,
                 execution_identity=c.execution_identity, runtime_identity=c.runtime_identity))
+        self._save_sampler_evidence(folder)
         checkpoints.commit(folder, c.identity, c.arm, self.global_steps, self.train_dataloader.sampler.identity,
                            resumed_from=self.mopd_loaded_step)
         self._prune_checkpoints()
         if c.qualification and self.mopd_loaded_step == 0 and self.global_steps == 4:
             raise QualificationPause("Step 4 committed; restart another PBS process to check native resume")
+
+    def _save_sampler_evidence(self, folder):
+        """Optional additional state committed in the same native inventory."""
 
     def _update_actor(self, batch):
         from .phase_runtime import assert_training_ready

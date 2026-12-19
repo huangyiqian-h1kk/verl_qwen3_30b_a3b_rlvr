@@ -55,7 +55,10 @@ def _get(value, key, default=None):
 
 
 def is_phased_config(config):
-    return _get(_get(config, "mopd"), "execution_profile") == PROFILE
+    mopd = _get(config, "mopd")
+    selected = _get(mopd, "execution_profile")
+    # Ray agent workers receive a serialized config, outside any driver hooks.
+    return selected == PROFILE or (selected == "joint_rollout" and _get(mopd, "d3_joint_rollout") is True)
 
 
 def verify_upstream_contract(root=None):
