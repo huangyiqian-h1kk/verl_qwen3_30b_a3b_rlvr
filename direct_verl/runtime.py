@@ -7,6 +7,7 @@ import time
 
 from d4_teachers.common import file_sha, need, now, read, write
 from . import PROBES, SCALE
+from .control_worker import three_spot
 from .plan import compose, prepare, request_nodes, verify_plan
 from .receipts import latest, verify_pass
 
@@ -95,7 +96,9 @@ def main():
     need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
          os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
-    if req["arm"] not in PROBES:
+    if three_spot(req):
+        need(request_nodes(req) == 3 and req["queue"] == "spot", "Wrong three-node execution")
+    elif req["arm"] not in PROBES:
         from .calibration import eligible
         need(request_nodes(req) in eligible(root.parent), "Requested Direct layout has not passed its GPU probe")
     if a.action == "gpu-node":

@@ -1,5 +1,15 @@
 # Direct Influence on verl
 
+## Three-node SPOT campaign
+
+The active layout for Direct A and B uses three nodes per allocation. Six TP4 student replicas generate responses across all three nodes. Each replica receives the same policy version. After generation, node 1 runs the student optimizer, node 2 hosts four TP2 teachers, and node 3 computes the fixed-macro REINFORCE gradient. The verifier runs on the CPU while teachers score the same responses. The REINFORCE and MOPD backwards overlap. Validation uses 128 batches of eight responses with no influence update.
+
+A fresh direct_three_spot_<revision> directory holds three independent roots. The probe runs two diagnostic steps. The first compares parallel and serial gradients and checks domain-aligned packing. The second uses the same packing for native and extracted gradients, checks Adam and RNG, and measures the signed influence scale from repeated and split samples. It never publishes a training checkpoint. Both arms bind the same successful calibration, but only A uses the scale for normalization.
+
+Each arm starts from the frozen student and commits four real updates per qualification segment. The second allocation restores step 4. Formal training restores step 8 in the same directory and continues to 200. A and B may run concurrently and each requests three SPOT nodes. The controller checks the available point budget and storage before submission, retries verified external terminations, and stops on invalid numerical evidence. Earlier speed and flexible-layout campaigns remain independent.
+
+## Earlier single-node and two-node layouts
+
 Direct A and B each train from the same frozen student, using independent checkpoints. On one node the eight GPUs alternate between two TP4 rollout replicas, four TP2 teachers and training. The two-node generation pool has four student TP4 replicas. Actor updates use eight GPUs on node A. The four frozen TP2 teachers use node B while the other two student replicas sleep. Every update uses 2,048 prompts, one completion per prompt and the original 65,536-token context. The actor trains once per batch with K1/GPG and the original clipping and aggregation settings.
 
 ## Signal and controller

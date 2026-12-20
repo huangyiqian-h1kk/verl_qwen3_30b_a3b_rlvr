@@ -10,6 +10,7 @@ from d4_mopd import DOMAINS, checkpoints
 from d4_mopd.metrics import SELECTION_KEY
 from d4_teachers.common import digest, need, read
 from . import PROBES, SCALE
+from .control_worker import three_spot
 from .plan import request_nodes
 
 
@@ -74,6 +75,23 @@ def handoff_ready(req, step):
     return True
 
 
+def verify_calibration(actor):
+    """Require the aligned replay on the second, intentionally uneven draw."""
+    from .probe_checks import check_gradient_noise
+    metrics = actor["metrics"]
+    required = dict(step=2, probe=1, aligned_probe=1, adam_verified=1, rng_verified=1, world_size=8,
+                    optimizer_steps=1, scheduler_steps=1, verified=1)
+    need(all(metrics.get(k) == v for k, v in required.items())
+         and all(math.isfinite(x) for x in metrics.values()) and metrics["aligned_microbatches"] >= 4
+         and math.isclose(metrics["gradient_tolerance"], check_gradient_noise(metrics), rel_tol=1e-6),
+         "Missing matched native gradient, RNG or Adam check")
+    tau = actor["probe_tau"]
+    need(tau == metrics["probe_tau"] and tau > 0 and metrics["signal_abs_max"] > 0
+         and 0 <= metrics["repeat_relative"] <= .2 and math.isclose(
+             tau, max(10 * metrics["repeat_abs_max"], .5 * metrics["split_abs_max"]), rel_tol=1e-6),
+         "Invalid calibration scale")
+
+
 def check_update(folder, req, step, previous):
     folder = Path(folder)
     record = read(folder / f"update_{step}.json")
@@ -93,22 +111,35 @@ def check_update(folder, req, step, previous):
         need(obs["ratios"] == previous, "Wrong effective curriculum step")
     arm = req["arm"]
     diag = obs["diagnostic"]
-    if arm in SCALE:
+    three = three_spot(req)
+    if arm in SCALE or three:
         from . import scale_scoring, scale_engine
         scale_scoring.verify_receipt(folder, step)
         metrics = actor["metrics"]
-        scale_engine.verify_metrics(metrics, step)
-        if step == 1:
+        if three:
+            need(all(metrics["prompts_" + d] == obs["counts"][d]
+                     and metrics["influence_" + d] == obs["influence"][d] for d in DOMAINS),
+                 "Actor and curriculum domains diverged")
+        if three and arm == "probe" and step == 2:
+            verify_calibration(actor)
+        elif arm in PROBES:
+            scale_engine.verify_metrics(metrics, step)
+        else:
+            scale_engine.verify_metrics(metrics, step, training=True)
+            need(actor.get("probe_tau") is None, "Training recomputed the probe scale")
+        if step == 1 and arm in PROBES:
             repeat = metrics["packing_mixed_repeat"]
             need(0 <= repeat <= .035 and metrics["packing_mixed_to_aligned"] >= 0
                  and metrics["packing_microbatches"] >= 4 and math.isclose(
                      metrics["packing_tolerance"], min(.10, max(.025, repeat * 5)), rel_tol=1e-6)
                  and 0 <= metrics["packing_merged_relative"] <= metrics["packing_tolerance"],
                  "Invalid packing control or merge error")
-        replay = read(Path(req["root"]) / "cpu_preflight.json")["replay"]
-        need(obs["ordered_ids"] == replay["ordered_draws"][step-1] and actor.get("probe_tau") is None,
-             "Incorrect scale draw or unexpected calibration")
-    if arm in PROBES and arm not in SCALE and step == 1:
+        if arm in PROBES or step == 1:
+            replay = read(Path(req["root"]) / "cpu_preflight.json")["replay"]
+            need(obs["ordered_ids"] == replay["ordered_draws"][step-1]
+                 and (actor.get("probe_tau") is not None) == (three and arm == "probe" and step == 2),
+                 "Incorrect scale draw or unexpected calibration")
+    if arm in PROBES and arm not in SCALE and not three and step == 1:
         need(actor["status"] == "PRIMED" and actor["influence"] is None,
              "Probe must prime Adam with a native update")
     else:
@@ -172,7 +203,13 @@ def _verify_single_generation(folder, req, sync_end):
 
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    if req["arm"] in SCALE:
+    if three_spot(req):
+        from . import scale_topology
+        training = req["arm"] in ("a", "b")
+        need(training or (start, end, sync_end) == (0, 2, None), "Invalid three-node calibration")
+        scale_topology.verify_trace(folder, req["identity"], start, end, nodes=request_nodes(req),
+                                    sync_end=sync_end, training=training)
+    elif req["arm"] in SCALE:
         from . import scale_topology
         need((start, end, sync_end) == (0, 2, None), "Invalid scale diagnostic segment")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=request_nodes(req))

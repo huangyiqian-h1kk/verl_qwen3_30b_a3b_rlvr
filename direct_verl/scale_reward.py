@@ -1,4 +1,4 @@
-"""Independent REINFORCE replica for the isolated 3/4-node Direct diagnostic.
+"""Independent REINFORCE replica for Direct scaling probes and 3-node A/B.
 
 Node 1 alone owns the student optimizer. Node 3 is synchronized from the live
 student before each backward. Both use the same verl dispatch and Megatron
@@ -90,27 +90,29 @@ def merge(shards, counts, lr, saved, h, baseline_h=None):
 
 class Student(engine.ActorUpdate):
     """Override grouped backward only. The native Direct optimizer remains in charge."""
-    def __init__(self, actor, step, sock):
+    def __init__(self, actor, step, sock, *, training=False):
         super().__init__(actor, step, False)
+        self.reference = not training and step == 1
+        self.details["scale_training"] = int(training)
         self.sock = sock
         self.reference_h = None
 
     def _macro(self, data):
         # Called only by the serial baseline on the very first step.
-        require(self.step == 1 and self.reference_h is None, "unexpected reference calculation")
+        require(self.reference and self.reference_h is None, "unexpected reference calculation")
         self.reference_h = super()._macro(data)
         return self.reference_h
 
     def _grouped(self, data, counts, tag, *, reward=True):
         require(tag == "direct" and reward, "unexpected scale mode")
-        _reserve(self, 6 if self.step == 1 else 4)
+        _reserve(self, 6 if self.reference else 4)
         sock = self.sock
-        self.details.update(scale_weight_step=self.step - 1, scale_baseline=int(self.step == 1),
+        self.details.update(scale_weight_step=self.step - 1, scale_baseline=int(self.reference),
                             scale_reward_world=8, scale_reward_optimizer_steps=0,
                             scale_reward_scheduler_steps=0)
         with self.clock.phase("scale_sync"):
             self.details["scale_weight_bytes"] = _sync(self, data, sock, True)
-        if self.step == 1:
+        if self.reference:
             initial = RNG(self.tracker)
             from . import scale_packing
             packing, packed = scale_packing.compare(self, data, counts)
@@ -160,7 +162,7 @@ class Student(engine.ActorUpdate):
             self.details.update(metrics)
             del saved, h
             self.reference_h = None
-        if self.step == 1:
+        if self.reference:
             require(serial_end.same(), "parallel execution changed training RNG")
             self.details["scale_merged_relative"] = squared_norm(self.shards, reference_merged)[1]
             peak = max(abs(x) for x in serial.values())
@@ -235,12 +237,46 @@ class Reward(engine.ActorUpdate):
                     weight_bytes=self.weight_bytes, reward_bytes=self.reward_bytes)
 
 
+def _schedule(c):
+    """Freeze the run mode and resume boundary in both worker groups."""
+    three = c.get("three_spot", False)
+    arm, start, stop = c.direct_arm, c.segment_start, c.segment_limit
+    require(type(three) is bool and c.scale_nodes in ((3,) if three else (3, 4))
+            and type(start) is int and type(stop) is int, "invalid scale configuration")
+    if arm == "probe":
+        require((start, stop) == (0, 2), "unexpected scale probe segment")
+        return ("calibration" if three else "speed", start, stop)
+    require(three and arm in ("a", "b") and 0 <= start <= stop <= 200 and stop > 0,
+            "training only supported on three-node Direct A/B")
+    return arm, start, stop
+
+
+def _begin(worker, schedule, step):
+    mode, start, stop = schedule
+    require(getattr(worker, "scale_schedule", schedule) == schedule
+            and step == getattr(worker, "scale_done", start) + 1 and start < step <= stop
+            and (mode != "calibration" or step == 1)
+            and not hasattr(worker, "scale_endpoint"), "stale, out-of-order or overlapping reward RPC")
+    worker.scale_schedule = schedule
+
+
 def _step(data, worker):
     step = int(data["di_step"][0])
-    require(step in (1, 2) and (data["di_step"] == step).all().item()
+    require(step == worker.scale_endpoint[0] and (data["di_step"] == step).all().item()
+            and "di_aligned_probe" not in data
             and not data["di_probe"].any().item() and not worker.enable_routing_replay,
             "incorrect Direct scale update")
     return step
+
+
+def _aligned_step(data, worker):
+    require(getattr(worker, "scale_schedule", None) == ("calibration", 0, 2)
+            and getattr(worker, "scale_done", None) == 1
+            and not hasattr(worker, "scale_endpoint") and not hasattr(worker, "scale_listener")
+            and (data["di_step"] == 2).all().item() and data["di_probe"].all().item()
+            and data["di_aligned_probe"].all().item() and not worker.enable_routing_replay,
+            "aligned calibration requires a completed parallel first step")
+    return 2
 
 
 def install_worker(runner):
@@ -251,20 +287,27 @@ def install_worker(runner):
 
     class StudentWorker(ActorRolloutRefWorker):
         @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-        def open_replica_channel(self, step):
-            require(step == getattr(self, "scale_done", 0) + 1
-                    and not hasattr(self, "scale_listener"), "overlapping reward RPC")
+        def open_replica_channel(self, step, schedule):
+            _begin(self, schedule, step)
             self.scale_listener, self.scale_endpoint = wire.listen(
                 ray.util.get_node_ip_address(), step, dist.get_rank())
             return self.scale_endpoint
 
         @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
         def update_actor(self, data):
+            if "di_aligned_probe" in data:
+                step = _aligned_step(data, self)
+                result = engine.ActorUpdate(self.actor.engine, step, True, aligned_probe=True).run(
+                    super().update_actor, data)
+                self.scale_done = step
+                return result
             step = _step(data, self)
             with self.scale_listener as listener:
                 del self.scale_listener
                 with wire.channel(self.scale_endpoint, step, dist.get_rank(), listener) as sock:
-                    result = Student(self.actor.engine, step, sock).run(super().update_actor, data)
+                    result = Student(self.actor.engine, step, sock,
+                                     training=self.scale_schedule[0] in ("a", "b")).run(
+                                         super().update_actor, data)
             self.scale_done = step
             del self.scale_endpoint
             return result
@@ -285,11 +328,10 @@ def _reward_class():
 
     class RewardWorker(ActorRolloutRefWorker):
         @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-        def pair_replica(self, endpoints):
-            step = getattr(self, "scale_done", 0) + 1
+        def pair_replica(self, endpoints, schedule):
             rank = dist.get_rank()
-            require(len(endpoints) == 8 and endpoints[rank][:2] == (step, rank)
-                    and not hasattr(self, "scale_endpoint"), "incorrect reward peer")
+            require(len(endpoints) == 8 and endpoints[rank][1] == rank, "incorrect reward peer")
+            _begin(self, schedule, endpoints[rank][0])
             self.scale_endpoint = endpoints[rank]
 
         @register(dispatch_mode=dispatch, blocking=False)
@@ -312,9 +354,8 @@ def init_replica(trainer):
     c = trainer.config
     pool = trainer.resource_pool_manager.resource_pool_dict["reward_pool"]
     manager = trainer.checkpoint_manager
-    require(c.mopd.scale_nodes in (3, 4) and c.mopd.direct_arm == "probe"
-            and c.mopd.segment_start == 0 and c.mopd.segment_limit == 2
-            and pool.world_size == 8 and pool.pgs and manager.student_asleep
+    _schedule(c.mopd)
+    require(pool.world_size == 8 and pool.pgs and manager.student_asleep
             and len(manager.replicas) == c.mopd.scale_nodes * 2,
             "expected sleeping student and dedicated scale pool")
     cls = RayClassWithInitArgs(cls=_reward_class(), config=c.actor_rollout_ref,
@@ -356,12 +397,15 @@ def update(trainer, batch):
 
     actor, replica = trainer.actor_rollout_wg, trainer.reward_replica_wg
     step = trainer.global_steps
-    require(trainer.checkpoint_manager.student_asleep and step in (1, 2),
+    schedule = _schedule(trainer.config.mopd)
+    mode, start, stop = schedule
+    require(trainer.checkpoint_manager.student_asleep and start < step <= stop
+            and (mode != "calibration" or step == 1),
             "unexpected active rollout or update version")
-    endpoints = actor.open_replica_channel(step)
+    endpoints = actor.open_replica_channel(step, schedule)
     require(len(endpoints) == 8 and [e[:2] for e in endpoints] == [(step, i) for i in range(8)],
             "invalid rank pairing")
-    replica.pair_replica(tuple(endpoints))
+    replica.pair_replica(tuple(endpoints), schedule)
 
     class Both:
         def update_actor(self, data):
@@ -375,5 +419,8 @@ def update(trainer, batch):
     finally:
         trainer.actor_rollout_wg = actor
     rows = ray.get(proxy.pending, timeout=300)
-    confirm(rows, engine.read_result(result)["metrics"], step)
+    metrics = engine.read_result(result)["metrics"]
+    confirm(rows, metrics, step)
+    if mode != "speed":
+        wire.verify_metrics(metrics, step, training=mode in ("a", "b"))
     return result

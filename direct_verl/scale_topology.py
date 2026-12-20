@@ -1,4 +1,4 @@
-"""Three/four-node Direct probes only. Eight ranks own the sole trainable actor.
+"""Direct probes and three-node training. Eight ranks own the sole trainable actor.
 
 Every node hosts two TP4 student engines. The teacher and reward pools reuse
 those exact GPUs, only after all rollout engines have acknowledged sleep.
@@ -15,7 +15,7 @@ from d3_verl import topology as joint
 from d4_mopd import DOMAINS, phase_runtime as phase
 from d4_mopd.phase_runtime import _need
 from d4_teachers.common import read
-from .scale_rollout import BATCH, CONCURRENCY, WINDOW, SlotRouter
+from .scale_rollout import BATCH, CONCURRENCY, VALIDATION_BATCH, VALIDATION_BATCHES, WINDOW, SlotRouter
 
 POOLS = ("global_pool", "teacher_pool", "reward_pool", "extra_pool")
 AGENT = __name__ + ".ScaleAgentLoopManager"
@@ -34,13 +34,25 @@ def configure(config, nodes):
 
 
 def validate_config(config):
-    nodes = config.mopd.scale_nodes
+    c = config.mopd
+    nodes = c.scale_nodes
     roll = config.actor_rollout_ref.rollout
     _need(type(nodes) is int and nodes in (3, 4) and roll.agent.agent_loop_manager_class == AGENT
-          and roll.checkpoint_manager_class == CHECKPOINT and config.mopd.direct_arm == "probe"
-          and (config.mopd.segment_start, config.mopd.segment_limit) == (0, 2)
-          and config.trainer.save_freq == config.trainer.test_freq == -1 and not config.trainer.val_before_train,
-          "Scale layout is only available to independent two-step diagnostics")
+          and roll.checkpoint_manager_class == CHECKPOINT, "Invalid scale managers")
+    start, limit = c.segment_start, c.segment_limit
+    if c.direct_arm == "probe":
+        _need((start, limit) == (0, 2) and config.trainer.save_freq == config.trainer.test_freq == -1
+              and not config.trainer.val_before_train, "Unexpected scale diagnostic")
+    else:
+        _need(nodes == 3 and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
+              and 0 <= start <= limit and limit in (4, 8, 200)
+              and config.trainer.total_training_steps == 200 and config.trainer.test_freq == 10
+              and config.trainer.save_freq == (4 if limit <= 8 else 5)
+              and (start % 10 != 0 or config.trainer.val_before_train)
+              and config.data.val_batch_size == VALIDATION_BATCH and roll.agent.num_workers == VALIDATION_BATCH
+              and c.effective_spec.validation_per_domain * len(DOMAINS) == VALIDATION_BATCH * VALIDATION_BATCHES
+              and roll.val_kwargs.n == 1 and not roll.val_kwargs.do_sample,
+              "Unexpected three-node training segment or validation recipe")
     # Apply the original pinned budgets and Megatron layout to a copy without
     # depending on any mutable global change to existing joint adapters.
     baseline = deepcopy(config)
@@ -48,6 +60,28 @@ def validate_config(config):
     baseline.actor_rollout_ref.rollout.checkpoint_manager_class = joint.__name__ + ".JointCheckpointEngineManager"
     joint.validate_config(baseline)
     return nodes
+
+
+def _means(update, identity, step):
+    domains = update["domains"]
+    _need(update["identity"] == identity and update["step"] == step and set(domains) == set(DOMAINS)
+          and sum(r["prompts"] for r in domains.values()) == BATCH
+          and all(0 < r["prompts"] <= r["response_tokens"] < 65536*r["prompts"]
+                  for r in domains.values()), "Invalid training lengths in rollout history")
+    return {d: round(r["response_tokens"] / r["prompts"]) for d, r in domains.items()}
+
+
+def _resume_means(c):
+    """Restore scheduling estimates from the update that produced the selected checkpoint."""
+    step = c.segment_start
+    if not step:
+        return {}
+    root = Path(c.run_dir)
+    proof = read(root / "checkpoints" / f"global_step_{step}" / "direct.json")
+    folder = root / "attempts" / proof["source_attempt"]
+    _need(proof["step"] == step and proof["identity"] == c.identity
+          and folder.resolve().parent == (root / "attempts").resolve(), "Wrong rollout history source")
+    return _means(read(folder / f"update_{step}.json"), c.identity, step)
 
 
 def check_replicas(actor, replicas, nodes):
@@ -136,8 +170,8 @@ async def _publish(manager, step):
     actor, fleet, runtime = manager.actor_wg, manager.replicas, manager.phase_runtime
     runtime.assert_training_ready()
     nodes = manager.nodes
-    _need(type(step) is int and step == (0 if manager.published_step is None else manager.published_step + 1)
-          and 0 <= step <= 2 and manager.backend == "nccl", "Nonsequential scale policy")
+    _need(type(step) is int and step == (manager.start if manager.published_step is None else manager.published_step + 1)
+          and manager.start <= step <= manager.limit and manager.backend == "nccl", "Nonsequential scale policy")
     check_replicas(actor, fleet, nodes)
     handles = [w for r in fleet[2:] for w in r.workers]
     _need(len(set(handles)) == (nodes-1)*8, "Duplicate or missing remote NCCL receivers")
@@ -200,8 +234,9 @@ def _load_adapters():
             await _launch(self, self.parked_teachers, self.pools)
 
         async def _init_global_load_balancer(self):
+            c = self.config.mopd
             self.global_load_balancer = ray.remote(num_cpus=0, max_concurrency=CONCURRENCY)(
-                SlotRouter).remote(self.server_handles)
+                SlotRouter).remote(self.server_handles, c.segment_start, _resume_means(c))
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -235,19 +270,31 @@ def _load_adapters():
             domains = [str(x) for x in prompts.non_tensor_batch["data_source"]]
             step = int(prompts.meta_info["global_steps"])
             version = runtime.checkpoint.published_step
-            _need(len(prompts) == BATCH == len(set(uids)) and not prompts.meta_info.get("validate", False)
-                  and version == step-1, "Wrong draw or stale student")
+            validation = bool(prompts.meta_info.get("validate", False))
+            size = VALIDATION_BATCH if validation else BATCH
+            _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
+                  and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
+                  and (not validation or (runtime.checkpoint.nodes == 3 and runtime.checkpoint.limit != 2
+                                          and step % 10 == 0)), "Wrong draw or stale student")
             if "priority" in prompts.non_tensor_batch:
-                _need(list(prompts.non_tensor_batch["priority"]) == list(range(BATCH)), "Unexpected priority")
+                _need(list(prompts.non_tensor_batch["priority"]) == list(range(size)), "Unexpected priority")
 
             async def generation():
-                await self.router.begin.remote(step, version, domains)
+                await self.router.begin.remote(step, version, domains, validation)
                 batch = await AgentLoopManager.generate_sequences(self, prompts)
                 joint.check_response_versions(batch, version)
+                rows, report = await self.router.finish.remote(step)
+                if validation:
+                    # The native validation path skips teacher metadata entirely.
+                    width = batch.batch["prompts"].shape[1]
+                    mask = batch.batch["attention_mask"]
+                    lengths = zip(mask[:, :width].sum(-1).tolist(), mask[:, width:].sum(-1).tolist(), strict=True)
+                    _need([(p, r) for p, r, _ in rows] == list(lengths), "Wrong validation response lengths")
+                    runtime.recorder.event("joint_dispatch", "VERIFIED", validation=True, **report)
+                    return batch
                 fields = batch.non_tensor_batch
                 phase.require_same_order(uids, fields[phase.FIELDS[0]])
                 phase.require_same_order(domains, fields[phase.FIELDS[1]])
-                rows, report = await self.router.finish.remote(step)
                 _need(len(rows) == BATCH and all((p, r) == (pl, rl) for (p, r, _), pl, rl in zip(
                     rows, fields[phase.FIELDS[3]], fields[phase.FIELDS[4]], strict=True)),
                     "Router and measured generation lengths disagree")
@@ -257,7 +304,7 @@ def _load_adapters():
             async def scoring(batch):
                 return await scale_scoring.parallel_score(self, prompts, batch)
 
-            return await runtime.generate(generation, scoring, validate=False, expected_count=BATCH)
+            return await runtime.generate(generation, scoring, validate=validation, expected_count=size)
 
     for cls in (ScaleClient, ScaleAgentLoopManager, ScaleLLMServerManager, ScaleCheckpointEngineManager):
         cls.__qualname__ = cls.__name__
@@ -281,6 +328,8 @@ def _bind(trainer, observer=None):
           and isinstance(checkpoint, ScaleCheckpointEngineManager) and checkpoint.student_asleep
           and checkpoint.nodes == nodes and checkpoint.replicas is manager.get_replicas(), "Bad scale binding")
     check_replicas(trainer.actor_rollout_wg, checkpoint.replicas, nodes)
+    checkpoint.start = trainer.config.mopd.segment_start
+    checkpoint.limit = trainer.config.mopd.segment_limit
     agent.router = manager.global_load_balancer
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
@@ -341,14 +390,20 @@ def install():
             yield
 
 
-def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None):
+def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
         nodes = read(folder / "request.json")["nodes"]
-    _need((start, end, sync_end) == (0, 2, None) and nodes in (3, 4), "Unexpected scale segment")
+    last = end if sync_end is None else sync_end
+    if training:
+        _need(nodes == 3 and 0 <= start <= last <= end <= 200 and last in (end, end-1),
+              "Unexpected training segment")
+    else:
+        _need((start, end, sync_end) == (0, 2, None) and nodes in (3, 4), "Unexpected scale segment")
     events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
-    _need(all(e["event"] != "ERROR" for e in events), "Failed scale phase")
+    _need(all(e["event"] != "ERROR" or (last < end and e["stage"] == "student_weight_sync"
+              and e.get("step") == end) for e in events), "Failed scale phase")
     verified = [e for e in events if e["event"] == "VERIFIED"]
     placement, = [e for e in verified if e["stage"] == "joint_placement"]
     fields = check_placement([tuple(i) for i in placement["student_devices"]],
@@ -360,17 +415,55 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None):
     reward, = [e for e in verified if e["stage"] == "reward_replica"]
     _need(len(reward["devices"]) == 8 and {tuple(d) for d in reward["devices"]} ==
           set(fields["student_devices"][16:24]), "Reward group did not reuse the third rollout pool")
-    expected = ["joint_placement", "joint_versions"] + ["joint_dispatch", "joint_versions"] * end
-    _need([e["stage"] for e in verified if e["stage"].startswith("joint_")] == expected,
-          "Missing, duplicated or misplaced rollout evidence")
-    versions = [e for e in verified if e["stage"] == "joint_versions"]
-    dispatches = [e for e in verified if e["stage"] == "joint_dispatch"]
-    for step, v in enumerate(versions):
-        sync = read(folder / f"sync_{step}.json")
-        _need(v["step"] == step and v["versions"] == [[i, step] for i in range(nodes*2)]
-              and sync["status"] == "PASS" and sync["step"] == step and sync["identity"] == identity
-              and sync["replicas"] == nodes * 2, "Missing active replica weight receipt")
-    for step, d in enumerate(dispatches, start=1):
+    stream = [e for e in verified if e["stage"].startswith("joint_")]
+    _need(stream and stream[0] == placement, "Missing initial scale placement")
+    cursor = 1
+    history = {} if start == 0 else None
+    for version in range(start, end + 1):
+        # A segment may have saved its checkpoint immediately before a lost
+        # publication. Only a new attempt can supply that last sync receipt.
+        if version > last and cursor == len(stream):
+            break
+        _need(cursor < len(stream) and stream[cursor]["stage"] == "joint_versions",
+              "Missing or misplaced weight publication")
+        v = stream[cursor]
+        cursor += 1
+        _need(v["step"] == version and v["versions"] == [[i, version] for i in range(nodes*2)],
+              "Missing active replica version")
+        if version <= last:
+            sync = read(folder / f"sync_{version}.json")
+            _need(sync["status"] == "PASS" and sync["step"] == version and sync["identity"] == identity
+                  and sync["replicas"] == nodes * 2, "Missing active replica weight receipt")
+        batches = 0
+        while cursor < len(stream) and stream[cursor].get("validation") is True:
+            d = stream[cursor]
+            counts = d["prompts_by_replica"]
+            batches += 1
+            cursor += 1
+            _need(training and version <= last and version % 10 == 0 and d["stage"] == "joint_dispatch"
+                  and d["step"] == d["weight_step"] == version and d["batch"] == batches
+                  and len(counts) == nodes*2 and all(type(n) is int and n >= 0 for n in counts)
+                  and sum(counts) == VALIDATION_BATCH and d["response_tokens"] >= VALIDATION_BATCH,
+                  "Stale or misplaced evaluation batch")
+        if training and version % 10 == 0 and version <= last:
+            # A verified canonical validation can be reused on restart. Such a
+            # cache hit produces no local generation or validation receipt.
+            if not batches:
+                cached = folder.parent.parent / "validation" / f"step_{version}.json"
+                _need(version == start and cached.is_file() and not (folder / f"validation_{version}.json").exists(),
+                      "Missing validation draws")
+                row = read(cached)
+                _need(row["identity"] == identity and row["step"] == version and row["status"] == "PASS"
+                      and row["split"] == "validation", "Foreign validation cache")
+            else:
+                _need(batches == VALIDATION_BATCHES, "Incomplete or duplicated validation")
+        if version == end:
+            break
+        _need(cursor < len(stream) and stream[cursor]["stage"] == "joint_dispatch",
+              "Missing training draw")
+        d = stream[cursor]
+        cursor += 1
+        step = version + 1
         u = read(folder / f"update_{step}.json")
         replicas = d["by_replica"]
         _need(d["step"] == step and d["weight_step"] == step - 1 and d["validation"] is False
@@ -381,8 +474,15 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None):
         _need(all(0 < r["peak"] <= WINDOW and r["active"] == r["work"] == 0 and
                   min(r["prompt_tokens"], r["response_tokens"]) >= r["prompts"] > 0
                   and 0 <= r["first_s"] <= r["last_s"] < math.inf for r in replicas), "Bad server telemetry")
-        last = [r["last_s"] for r in replicas]
+        finish = [r["last_s"] for r in replicas]
         _need(u["identity"] == identity and u["step"] == step and set(u["domains"]) == set(DOMAINS)
               and d["response_tokens"] == sum(r["response_tokens"] for r in replicas)
               == sum(r["response_tokens"] for r in u["domains"].values())
-              and math.isclose(max(last)-min(last), d["finish_gap_s"]), "Generated workload mismatch")
+              and math.isclose(max(finish)-min(finish), d["finish_gap_s"]), "Generated workload mismatch")
+        if training:
+            prior = d["prior_mean_response"]
+            _need((prior == history if history is not None else set(prior) == set(DOMAINS)
+                   and all(type(v) is int and 0 < v < 65536 for v in prior.values())),
+                  "Changed rollout cost estimates")
+            history = _means(u, identity, step)
+    _need(cursor == len(stream), "Extraneous rollout evidence")

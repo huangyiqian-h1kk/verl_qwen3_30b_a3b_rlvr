@@ -56,8 +56,10 @@ def dp_order(codes, lengths, step):
     return rows[0] + rows[1], folds
 
 
-def prepare_batch(batch, rewards, *, step, probe):
+def prepare_batch(batch, rewards, *, step, probe, aligned_probe=False):
     """Attach aligned verifier scores to the actor only, after rollout and old LP."""
+    require(type(aligned_probe) is bool and (not aligned_probe or (probe is True and step == 2))
+            and "di_aligned_probe" not in batch.batch, "invalid or stale aligned probe")
     domains = batch.non_tensor_batch["data_source"]
     scores = torch.as_tensor(rewards, dtype=torch.float32).detach()
     require(len(domains) == BATCH and scores.shape == (BATCH,) and type(step) is int
@@ -75,6 +77,8 @@ def prepare_batch(batch, rewards, *, step, probe):
     batch.batch["di_fold"] = torch.tensor(folds, dtype=torch.long)
     batch.batch["di_step"] = torch.full((BATCH,), step, dtype=torch.long)
     batch.batch["di_probe"] = torch.full((BATCH,), bool(probe), dtype=torch.bool)
+    if aligned_probe:
+        batch.batch["di_aligned_probe"] = torch.ones(BATCH, dtype=torch.bool)
     batch.reorder(torch.tensor(order, dtype=torch.long))
 
 
@@ -214,7 +218,8 @@ def _reference_guard(native, delayed_peak_gib):
 
 
 class ActorUpdate:
-    def __init__(self, engine, step, probe):
+    def __init__(self, engine, step, probe, *, aligned_probe=False):
+        require(not aligned_probe or (probe and step == 2), "aligned reference outside calibration")
         self.engine, self.step, self.probe = engine, step, probe
         self.priming = probe and step == 1
         self.move = engine.to
@@ -224,6 +229,8 @@ class ActorUpdate:
         self.clock = Timings()
         self.details = dict(step=step, probe=int(probe), optimizer_steps=0, scheduler_steps=0,
                             world_size=dist.get_world_size())
+        if aligned_probe:
+            self.details["aligned_probe"] = 1
         self.entered = False
 
     def move_tensors(self, device, model=True, optimizer=True, grad=True):
@@ -292,23 +299,34 @@ class ActorUpdate:
             self.details.update(merged.metrics)
         return out, merged.influence
 
+    def _native_reference(self, data):
+        """Run ONE native backward. Only the calibration reference uses a domain-first packer."""
+        if not self.details.get("aligned_probe"):
+            self._backward(data, self.loss)
+            return
+        from .scale_packing import aligned
+        with aligned(self.engine.forward_backward_batch) as calls:
+            self._backward(data, self.loss)
+        require(self.details.setdefault("aligned_microbatches", calls[0]) == calls[0],
+                "native reference packing changed during calibration")
+
     def _full_probe(self, data, counts):
         initial = RNG(self.tracker)
         with self.clock.phase("native"):
-            self._backward(data, self.loss)
+            self._native_reference(data)
             native = snapshot(self.shards)
             native_norm = math.sqrt(squared_norm(self.shards)[0])
         native_state = RNG(self.tracker)
         initial.restore()
         with self.clock.phase("native_repeat"):
-            self._backward(data, self.loss)
+            self._native_reference(data)
             self.details["native_repeat_relative"] = squared_norm(self.shards, native)[1]
         require(native_state.same(), "native repeat RNG drift")
         initial.restore()
         with self.clock.phase("park_optimizer"):
             self.move("cpu", model=False, optimizer=True, grad=False)
         with self.clock.phase("delayed"):
-            self._backward(data, self.loss)
+            self._native_reference(data)
             self.details["delayed_relative"] = squared_norm(self.shards, native)[1]
         require(native_state.same(), "Adam movement changed RNG")
         refs_on_gpu = self.details["probe_gpu_references"]
@@ -428,7 +446,8 @@ def install_worker(runner):
         def update_actor(self, data):
             step = int(data["di_step"][0])
             probe = bool(data["di_probe"][0])
-            require((data["di_step"] == step).all().item() and (data["di_probe"] == probe).all().item()
+            require("di_aligned_probe" not in data and (data["di_step"] == step).all().item()
+                    and (data["di_probe"] == probe).all().item()
                     and not self.enable_routing_replay, "mixed steps or unsupported routing mode")
             return ActorUpdate(self.actor.engine, step, probe).run(super().update_actor, data)
 

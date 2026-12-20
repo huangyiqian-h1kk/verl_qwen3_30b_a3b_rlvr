@@ -15,7 +15,7 @@ import uuid
 
 from d3_mopd.pbs import active, check, event, lock, now, read, write
 from .control import Guardian, probe_binding
-from .control_worker import RELEASE, command, process
+from .control_worker import RELEASE, THREE_PREFIX, command, process, three_spot
 from . import calibration
 
 
@@ -74,6 +74,10 @@ def prepare_arm(probe, arm, log):
 def prepare(base, source, arm, log, bound):
     """Produce an independent receipt with the measured scale and original data."""
     check(arm in ("a", "b"), "Invalid training arm")
+    if base.name.startswith(THREE_PREFIX):
+        check(three_spot(source) and source["root"] == str(base / "probe")
+              and source["release"] == str(RELEASE) and source["revision"] == RELEASE.name
+              and probe_binding(base / "probe") == bound, "unbound three-node SPOT preparation")
     root = base / arm
     with lock(root / "prepare.lock"):
         if (root / "plan.json").exists():
@@ -147,6 +151,7 @@ def run(base, expected):
 
 
 def flex_cycle(base, log):
+    check(not base.name.startswith(THREE_PREFIX), "use --probe-identity for three-node SPOT")
     states = {}
     for source in calibration.SOURCES:
         root = base / source
@@ -185,6 +190,7 @@ def flex_cycle(base, log):
 
 def flexible(base):
     base=Path(base).resolve(strict=True)
+    check(not base.name.startswith(THREE_PREFIX), "use --probe-identity for three-node SPOT")
     log=base/"events.jsonl"
     with lock(base/"campaign.lock"):
         event(log,"FLEX_START",argv=sys.argv,revision=RELEASE.name,host=socket.gethostname(),pid=os.getpid())

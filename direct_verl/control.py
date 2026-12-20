@@ -22,8 +22,8 @@ from d3_verl.control import (Guardian as _PBSProtocol, classify, peer_usage,
                              require_save_headroom as require_save_headroom, status as _pbs_status,
                              valid_start as _valid_training_start)
 from . import JOINT_ARMS, PROBES, SCALE
-from .control_worker import (NAMES, RELEASE, ROUTES, SPOT_NAMES, hours_for_arm, nodes_for_arm,
-                             render, worker)
+from .control_worker import (NAMES, RELEASE, ROUTES, SPOT_NAMES, THREE_HOURS, THREE_NAMES,
+                             THREE_PREFIX, hours_for_arm, nodes_for_arm, render, three_spot, worker)
 
 STAGES = {"qualify4": (0, 4), "qualify8": (4, 8), "train": (8, 200)}
 NEXT = {"qualify4": "qualify8", "qualify8": "train"}
@@ -75,6 +75,7 @@ def probe_binding(probe_root):
     """Return only the accepted scale and hash, never a warm-up checkpoint."""
     root = Path(probe_root).resolve()
     if (root.parent / "flex_calibration.json").is_file():
+        check(not root.parent.name.startswith(THREE_PREFIX), "three-node SPOT cannot import flex calibration")
         from .calibration import binding
         result = binding(root)
         check(result, "missing immutable calibration")
@@ -89,6 +90,11 @@ def probe_binding(probe_root):
     proof = state["passed"]["probe"]
     check(proof["start"] == 0 and proof["limit"] == 2, "wrong diagnostic stage")
     result = _proof(root, plan, state["plan_sha"], "probe", proof)
+    if three_spot(plan):
+        check(root.name == "probe" and proof["job"]["queue"] == "spot"
+              and proof["job"]["name"] == THREE_NAMES["probe"]["probe"]
+              and plan["revision"] == RELEASE.name and proof["checkpoint"] == 0,
+              "unbound three-node SPOT calibration")
     return dict(tau=_tau(result), probe_result_sha=proof["result_sha"])
 
 
@@ -98,11 +104,11 @@ def valid_start(stage, step):
     return _valid_training_start(stage, step)
 
 
-def spot_projection(client, live, arm="a", nodes=None):
+def spot_projection(client, live, arm="a", nodes=None, *, hours=None):
     pending = sum((pbs.RATE * pbs.nodes_for(row) * wall_hours(row) for row in live.values()
                    if row["job_state"] not in pbs.TERMINAL and row["queue"] == pbs.QUEUES["spot"]),
                   Decimal(0))
-    cost = pbs.RATE * (nodes or nodes_for_arm(arm)) * hours_for_arm(arm)
+    cost = pbs.RATE * (nodes or nodes_for_arm(arm)) * (hours or hours_for_arm(arm))
     used, group = client.points()
     room = min(pbs.POINT_LIMIT - used, group)
     return dict(used=str(used), group_remaining=str(group), remaining=str(room), rate=str(pbs.RATE),
@@ -125,17 +131,25 @@ class Guardian(_PBSProtocol):
     def verify(self):
         super().verify()
         self.arm = self.plan["arm"]
+        self.three = three_spot(self.plan)
         self.shadow = self.arm in PROBES and self.root.parent.name == "spot"
-        self.routes = ("spot",) if self.shadow else ROUTES[self.arm]
-        self.names = {"probe":SPOT_NAMES[self.arm]} if self.shadow else NAMES[self.arm]
+        self.routes = ("spot",) if self.shadow or self.three else ROUTES[self.arm]
+        self.names = THREE_NAMES[self.arm] if self.three else NAMES[self.arm]
+        if self.shadow:
+            self.names = {"probe": SPOT_NAMES[self.arm]}
         self.flexible = self.plan.get("schema") == "direct-verl-flex-r1-v2"
         if self.flexible:
             check(self.arm in ("a","b"), "bad flex arm")
         # Independent probes do not consume or confer the joint qualification.
         keys = (self.arm,) if self.arm == "single_probe" or self.arm in SCALE else JOINT_ARMS
         self.roots = {k: Path(self.plan[k + "_root"]).resolve() for k in keys}
-        self.nodes = nodes_for_arm(self.arm)
-        self.hours = hours_for_arm(self.arm)
+        self.nodes = 3 if self.three else nodes_for_arm(self.arm)
+        self.hours = THREE_HOURS[self.arm] if self.three else hours_for_arm(self.arm)
+        if self.three:
+            check(self.plan["revision"] == RELEASE.name and not self.flexible and not self.shadow
+                  and not (self.root.parent / "flex_calibration.json").exists()
+                  and all(path == self.root.parent / k for k, path in self.roots.items()),
+                  "invalid three-node SPOT campaign")
         check(self.arm in ROUTES and self.roots[self.arm] == self.root and
               len(set(self.roots.values())) == len(keys) and all(str(p) == self.plan[k + "_root"]
               for k, p in self.roots.items()), "invalid Direct campaign roots")
@@ -150,6 +164,10 @@ class Guardian(_PBSProtocol):
             check(all(self.plan[k] == probe[k] for k in
                       ("release", "a_root", "b_root", "probe_root", "peer_root", "manifest_sha")),
                   "foreign Direct probe")
+            if self.three:
+                check(three_spot(probe) and all(self.plan[k] == probe[k] for k in
+                      ("revision", "sources", "upstream", "python", "verl_src")),
+                      "different three-node SPOT probe release or inputs")
             binding = probe_binding(self.roots["probe"])
             check(all(self.plan[k] == v for k, v in binding.items()), "changed Direct probe binding")
 
@@ -181,7 +199,7 @@ class Guardian(_PBSProtocol):
                   and len({j["folder"] for j in items}) == len(items)
                   and len({j["id"] for j in items if j.get("id")}) == sum(bool(j.get("id")) for j in items),
                   "duplicate or unbound Direct allocation")
-        stages = list(NAMES[self.arm])
+        stages = list(self.names)
         stage = state["stage"]
         check(stage in stages and valid_start(stage, state["checkpoint"]), "invalid recovery stage")
         expected = set(stages[:stages.index(stage)])
@@ -257,6 +275,9 @@ class Guardian(_PBSProtocol):
               all(plan[k] == self.plan[k] for k in ("release", "peer_root", "a_root", "b_root",
                                                     "probe_root", "probe_result_sha")),
               "inconsistent sibling plan")
+        if self.three:
+            check(three_spot(plan) and all(self.plan[k] == plan[k] for k in
+                  ("revision", "sources", "tau", "manifest_sha")), "unbound SPOT sibling")
         if not state:
             return 0, "a_priority" if key == "a" else None
         check(state["plan_sha"] == sha(root / "plan.json") and state["identity"] == plan["identity"]
@@ -323,7 +344,7 @@ class Guardian(_PBSProtocol):
                 for name in (NAMES[companion]["probe"],SPOT_NAMES[companion]):
                     if name not in self.names.values() and any(row["Job_Name"] == name for row in jobs.values()):
                         sibling += RESERVE[companion]
-            if self.shadow or self.arm in SCALE or self.root.parent.name == "repair_v1":
+            if self.shadow or self.arm in SCALE or self.root.parent.name == "repair_v1" or self.three:
                 for key in ("a", "b"):
                     if any(row["Job_Name"].startswith("0390_di_"+key+"1") for row in jobs.values()):
                         sibling += RESERVE[key]
@@ -339,7 +360,7 @@ class Guardian(_PBSProtocol):
             for queue in ready:
                 if queue == "spot":
                     try:
-                        budget = spot_projection(self.client, live, self.arm)
+                        budget = spot_projection(self.client, live, self.arm, self.nodes, hours=self.hours)
                     except Exception as exc:
                         choices[queue] = "points_unknown"
                         event(self.log, "SPOT_UNKNOWN", error=repr(exc))

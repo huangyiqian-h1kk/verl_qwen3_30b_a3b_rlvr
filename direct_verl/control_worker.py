@@ -34,6 +34,50 @@ SPOT_HEARTBEAT_GRACE = 300
 ROUTES = {**dict.fromkeys(SCALE, ("reserved",)), "single_probe": ("reserved",), "probe": ("reserved", "spot"),
           "a": ("spot", "reserved"), "b": ("reserved",)}
 
+# This is a standalone campaign. None of its allocations compete with a
+# Reserved copy, nor do they consume the older speed or flex receipts.
+THREE_SCHEMA = "direct-verl-three-spot-v1"
+THREE_PREFIX = "direct_three_spot_"
+THREE_NAMES = {
+    "probe": {"probe": "0390_di_3probe"},
+    "a": {"qualify4": "0390_di_a3q1", "qualify8": "0390_di_a3q2", "train": "0390_di_a3"},
+    "b": {"qualify4": "0390_di_b3q1", "qualify8": "0390_di_b3q2", "train": "0390_di_b3"},
+}
+THREE_HOURS = {"probe": 6, "a": 24, "b": 24}
+
+
+def three_spot(plan):
+    root = plan.get("root")
+    tagged = plan.get("schema") == THREE_SCHEMA
+    directory = isinstance(root, str) and Path(root).parent.name.startswith(THREE_PREFIX)
+    check(tagged == directory, "three-node SPOT schema and campaign path disagree")
+    if tagged:
+        path = Path(root)
+        check(path.is_absolute() and ".." not in path.parts and path.name == plan.get("arm")
+              and path.name in THREE_NAMES, "invalid three-node SPOT root")
+    return tagged
+
+
+def _three_allocation(request):
+    arm = request["arm"]
+    stage = request["stage"]
+    start, limit = request.get("start"), request.get("limit")
+    first, last = {"probe": (0, 2), "qualify4": (0, 4), "qualify8": (4, 8), "train": (8, 200)}[stage]
+    # A restart at the qualification limit finishes its outstanding sync.
+    check(type(start) is int and type(limit) is int and limit == last and
+          (start == first or (stage != "probe" and start == last) or
+           (stage == "train" and first < start < last and start % 5 == 0)),
+          "invalid three-node SPOT segment")
+    check(request["queue"] == "spot" and not request.get("flex") and not request.get("preflight_race")
+          and request.get("job_name") == THREE_NAMES[arm][stage]
+          and type(request.get("nodes")) is int and request["nodes"] == 3
+          and type(request.get("hours")) is int and request["hours"] == THREE_HOURS[arm]
+          and isinstance(request.get("folder"), str)
+          and ".." not in Path(request["folder"]).parts
+          and Path(request["folder"]).parent == Path(request["root"]) / "attempts",
+          "unbound three-node SPOT request")
+    return 3, THREE_HOURS[arm]
+
 
 def nodes_for_arm(arm):
     check(arm in NAMES, "unknown Direct arm")
@@ -62,6 +106,8 @@ def allocation(request):
           and isinstance(stage, str) and stage in NAMES[arm], "forbidden Direct arm, stage or queue")
     flex = request.get("flex", False)
     check(type(flex) is bool and (not flex or arm in ("a", "b")), "invalid Direct standby request")
+    if three_spot(request):
+        return _three_allocation(request)
     root = request.get("root")
     shadow = arm in SPOT_NAMES and isinstance(root, str) and Path(root).parent.name == "spot"
     if arm in SCALE:
@@ -207,15 +253,15 @@ def _worker_inputs(controller, folder, jid, shadow):
     check(controller.latest() == request["start"], "checkpoint changed while queued")
     hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
     check(len(hosts) == nodes, f"expected {nodes} unique PBS hosts, got {len(hosts)}")
-    if shadow:
+    if shadow or three_spot(request):
         check(request["root"] == str(controller.root) and request["arm"] == controller.root.name
               and job["request_sha"] == sha(folder / "request.json")
-              and read(folder / "submitted.json")["id"] == jid, "foreign SPOT probe request")
+              and read(folder / "submitted.json")["id"] == jid, "foreign SPOT request")
         check(pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
               and os.environ.get("PBS_O_LOGNAME", pbs.ACCOUNT) == pbs.ACCOUNT, "wrong PBS job owner")
         physical = {host.split(".")[0] for host in hosts}
         check(len(physical) == nodes and socket.gethostname().split(".")[0] in physical,
-              "unexpected SPOT probe hosts")
+              "unexpected SPOT hosts")
     return job, request, hosts
 
 

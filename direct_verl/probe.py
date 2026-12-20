@@ -11,6 +11,7 @@ import random
 import numpy as np
 import torch
 
+from .probe_checks import check_gradient_noise
 from .gradients import DOMAINS, bank, blocks, require, sum_world
 
 
@@ -57,23 +58,6 @@ def calibration(first, second, left, right):
                 signal_abs_max=peak, repeat_relative=repeat / peak,
                 **{f"half_{name}_{d}": x[d] for name, x in (("left", left), ("right", right))
                    for d in DOMAINS})
-
-
-def check_gradient_noise(diagnostic):
-    # Absolute bounds on relative L2 error backstop a tolerance informed
-    # by the native repeat. Regrouping changes BF16 order and MoE routing.
-    repeat = diagnostic["native_repeat_relative"]
-    tolerance = min(0.10, max(0.025, repeat * 5))
-    for key, bound in (("native_repeat_relative", 0.035),
-                       ("delayed_relative", tolerance),
-                       ("merged_relative", tolerance),
-                       ("direct_relative", tolerance),
-                       ("direct_vs_merged_relative", tolerance),
-                       ("direct_repeat_relative", tolerance)):
-        value = diagnostic[key]
-        require(math.isfinite(value) and 0 <= value <= bound,
-                f"gradient mismatch {key}={value} exceeds {bound}")
-    return tolerance
 
 
 def _iteration(shard):

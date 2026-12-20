@@ -1,4 +1,4 @@
-"""One asynchronous, bounded dispatch queue for the single-turn Direct probe.
+"""One asynchronous, bounded dispatch queue for single-turn Direct generation.
 
 A native vLLM engine can run up to 16 sequences. Keep four additional requests
 ready at each engine and leave the rest unassigned until a slot frees up.
@@ -13,6 +13,8 @@ from d4_mopd import DOMAINS
 from d4_mopd.phase_runtime import _need
 
 BATCH = 2048
+VALIDATION_BATCH = 8
+VALIDATION_BATCHES = 1024 // VALIDATION_BATCH
 WINDOW = 16 + 4
 # Even if all 2048 acquire RPCs arrive first, their release RPCs must run.
 CONCURRENCY = 2 * BATCH + 16
@@ -21,17 +23,28 @@ CONCURRENCY = 2 * BATCH + 16
 class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
-    def __init__(self, servers):
+    def __init__(self, servers, start=0, means=None):
         self.servers = list(servers)
         _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
+        _need(type(start) is int and 0 <= start <= 200 and
+              (not means if not start else set(means or {}) == set(DOMAINS) and
+               all(type(v) is int and 0 < v < 65536 for v in means.values())),
+              "Missing or stale rollout history")
         self.step = None
-        self.last = 0
-        self.means = {}
+        self.last = start
+        self.means = dict(means or {})
+        self.validation_batches = 0
 
-    def begin(self, step, version, domains):
-        _need(self.step is None and step == self.last + 1 and version == step - 1,
+    def begin(self, step, version, domains, validation=False):
+        _need(self.step is None and version == self.last and step == version + int(not validation),
               "Unfinished draw or stale policy")
-        _need(len(domains) == BATCH and set(domains) == set(DOMAINS), "Incomplete Direct draw")
+        if validation:
+            _need(step % 10 == 0 and len(domains) == VALIDATION_BATCH and set(domains) <= set(DOMAINS)
+                  and self.validation_batches < VALIDATION_BATCHES, "Unexpected validation draw")
+        else:
+            _need(step <= 200 and len(domains) == BATCH and set(domains) == set(DOMAINS)
+                  and self.validation_batches in (0, VALIDATION_BATCHES), "Incomplete Direct draw or validation")
+        self.validation = validation
         self.step, self.version, self.domains = step, version, domains
         self.waiting, self.running = [], {}
         self.unique, self.request_ids, self.finished = set(), set(), {}
@@ -58,13 +71,13 @@ class SlotRouter:
 
     async def acquire(self, request_id, index, prompt, limit):
         _need(self.step is not None and request_id and request_id not in self.request_ids
-              and type(index) is int and 0 <= index < BATCH and index not in self.unique
+              and type(index) is int and 0 <= index < len(self.domains) and index not in self.unique
               and 0 < prompt < prompt + limit <= 65536, "Missing, duplicate or invalid Direct request")
         self.request_ids.add(request_id)
         self.unique.add(index)
         # Start expensive work early. Initially use the per-record budget.
         # Later use the previous draw's observed decode lengths by domain.
-        estimate = prompt + min(limit, self.means.get(self.domains[index], limit))
+        estimate = prompt + (limit if self.validation else min(limit, self.means.get(self.domains[index], limit)))
         ready = asyncio.get_running_loop().create_future()
         heapq.heappush(self.waiting, (-estimate, index, request_id, prompt, limit, ready))
         self._dispatch()
@@ -91,15 +104,23 @@ class SlotRouter:
 
     def finish(self, step):
         _need(self.step == step and not self.waiting and not self.running
-              and len(self.finished) == BATCH and all(s["prompts"] > 0 and s["work"] == s["active"] == 0
-                                                     for s in self.slots), "Undrained or idle rollout server")
-        rows = [self.finished[i] for i in range(BATCH)]
+              and len(self.finished) == len(self.domains)
+              and all((s["prompts"] > 0 or self.validation) and s["work"] == s["active"] == 0
+                      for s in self.slots), "Undrained or idle rollout server")
+        rows = [self.finished[i] for i in range(len(self.domains))]
+        self.step = None
+        if self.validation:
+            # Validation never changes the training cursor or its predictors.
+            self.validation_batches += 1
+            return rows, dict(step=step, weight_step=self.version, batch=self.validation_batches,
+                              prompts_by_replica=[s["prompts"] for s in self.slots],
+                              response_tokens=sum(s["response_tokens"] for s in self.slots))
         counts, totals = Counter(self.domains), Counter()
         for d, (_, r, _) in zip(self.domains, rows, strict=True):
             totals[d] += r
         prediction = self.means
         self.means = {d: round(totals[d] / counts[d]) for d in DOMAINS}
-        self.last, self.step = step, None
+        self.last, self.validation_batches = step, 0
         times = [s["last_s"] for s in self.slots]
         report = dict(step=step, weight_step=self.version, window=WINDOW, deferred=self.deferred,
                       queue_peak=self.high_water, prior_mean_response=prediction,

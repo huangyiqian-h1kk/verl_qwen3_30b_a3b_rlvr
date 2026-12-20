@@ -9,6 +9,7 @@ from d4_teachers.common import digest, file_sha, need, now, read, write
 from d4_mopd import DOMAINS, assets, phase_runtime, spec
 from d3_verl import plan as joint, topology
 from . import ARMS, JOINT_ARMS, PROBES, SCALE
+from .control_worker import THREE_SCHEMA, THREE_PREFIX, three_spot
 
 RELEASE = Path(__file__).resolve().parents[1]
 RESERVE = {**dict.fromkeys(SCALE, 150_000_000_000), "single_probe": 150_000_000_000, "probe": 150_000_000_000,
@@ -43,6 +44,13 @@ def schema(arm):
     return "direct-verl-single-probe-r1-v1" if arm == "single_probe" else "direct-verl-joint-r1-v1"
 
 
+def campaign_schema(base, arm):
+    if Path(base).name.startswith(THREE_PREFIX):
+        need(arm in JOINT_ARMS, "Only probe, A and B belong to the three-node campaign")
+        return THREE_SCHEMA
+    return schema(arm)
+
+
 def layouts(arm):
     need(arm in ARMS, "Unknown Direct arm")
     if arm in SCALE:
@@ -51,6 +59,11 @@ def layouts(arm):
 
 
 def request_nodes(req):
+    if three_spot(req):
+        nodes = req.get("nodes")
+        need(type(nodes) is int and nodes == 3 and req.get("queue", "spot") == "spot",
+             "Expected exactly three SPOT nodes")
+        return nodes
     allowed = layouts(req["arm"])
     # Legacy CPU config callers and probe traces may omit the allocation.
     # Actual flexible PBS attempts always pin it in the immutable request.
@@ -116,7 +129,16 @@ def compose(m, req):
     need(actor.loss_agg_mode == "seq-mean-token-mean" and actor.optim.lr == 1e-6
          and actor.use_dynamic_bsz and not actor.shuffle and loss.loss_mode == "k1"
          and not loss.use_task_rewards and loss.loss_max_clamp == 5.0, "Changed actor recipe")
-    if req["arm"] in SCALE:
+    if three_spot(req):
+        from . import scale_topology
+        c.mopd.three_spot = True
+        if arm == "probe":
+            need((req["start"], req["limit"], req["tau"]) == (0, 2, None), "Invalid calibration segment")
+        else:
+            need(math.isfinite(req["tau"]) and req["tau"] > 0 and req.get("probe_result_sha"),
+                 "The training layout requires the measured probe binding")
+        scale_topology.configure(c, 3)
+    elif req["arm"] in SCALE:
         from . import scale_topology
         need((req["start"], req["limit"], req["tau"]) == (0, 2, None), "Scale diagnostics require two fresh steps")
         scale_topology.configure(c, request_nodes(req))
@@ -149,7 +171,7 @@ def verify_plan(root, plan):
          (RELEASE / "RELEASE_SHA").read_text().strip() and plan["sources"] == sources(),
          "Release drift")
     arm = plan["arm"]
-    need(plan["schema"] == schema(arm) and root.name == arm and arm in ARMS
+    need(plan["schema"] == campaign_schema(root.parent, arm) and root.name == arm and arm in ARMS
          and all(plan[k] == v for k,v in roots(root.parent, arm).items())
          and plan["manifest_id"] == joint.MANIFEST_ID and file_sha(plan["manifest"]) == plan["manifest_sha"]
          and plan["reserve_bytes"] == RESERVE[arm] and (root / "agent.yaml").read_text() == joint.AGENT,
@@ -166,7 +188,13 @@ def verify_plan(root, plan):
              and cfg["reward_gpus"] == cfg["student_gpus"] == cfg["teacher_gpus"] == 8
              and receipt["replay"]["arm"] == "probe" and receipt["replay"]["steps"] == 2,
              "Wrong scale CPU evidence")
-    if arm not in PROBES:
+    if three_spot(plan):
+        validate_three_configs(receipt["configs"], arm)
+        replay = receipt["replay"]
+        need(replay["arm"] == arm and replay["steps"] == (2 if arm == "probe" else 41)
+             and all(plan[k] == v for k, v in binding(root, arm).items()),
+             "Wrong three-node replay or calibration")
+    elif arm not in PROBES:
         from .calibration import validate_training
         validate_layouts(receipt["configs"])
         validate_training(plan)
@@ -181,13 +209,24 @@ def validate_layouts(configs):
                  for c in configs.values()), "Single and joint native actor/optimizer configurations diverged")
 
 
+def validate_three_configs(configs, arm):
+    need(arm in JOINT_ARMS and set(configs) == ({"2"} if arm == "probe" else {"3n_4", "3n_8", "3n_200"})
+         and all(c["physical_nodes"] == 3 and c["student_replicas"] == 6
+                 and c["reward_gpus"] == c["student_gpus"] == c["teacher_gpus"] == 8
+                 and c["optimizer_updates_per_rollout_batch"] == 1 for c in configs.values()),
+         "Incomplete three-node configuration proof")
+    if arm != "probe":
+        need(len({c["recipe"] for c in configs.values()}) == 1, "Training recipe changed between segments")
+
+
 def validate_configs(m, registration, root):
     from d4_mopd.preflight import validate_native_config
     from omegaconf import OmegaConf
     arm = registration["arm"]
     configs = {}
-    for nodes in layouts(arm):
-        if arm in SCALE:
+    three = three_spot(registration)
+    for nodes in ((3,) if three else layouts(arm)):
+        if three or arm in SCALE:
             from . import scale_topology
             context = scale_topology.install()
         else:
@@ -198,7 +237,11 @@ def validate_configs(m, registration, root):
                 r = dict(registration, nodes=nodes, start=start, limit=limit, folder=str(root / f"cpu_config_{key}"))
                 c = compose(m, r)
                 configs[key] = validate_native_config(c)
-                if arm in SCALE:
+                if three:
+                    need(c.mopd.scale_nodes == 3 and c.mopd.direct_arm == arm and c.mopd.three_spot,
+                         "Three-node arm changed")
+                    configs[key].update(physical_nodes=nodes, student_replicas=2*nodes, reward_gpus=8)
+                elif arm in SCALE:
                     need(c.mopd.scale_nodes == nodes and c.mopd.direct_arm == "probe"
                          and c.trainer.save_freq == c.trainer.test_freq == -1, "Scale isolation lost")
                     configs[key].update(physical_nodes=nodes, student_replicas=2*nodes, reward_gpus=8)
@@ -209,7 +252,9 @@ def validate_configs(m, registration, root):
                             ("actor", c.actor_rollout_ref.actor), ("model", c.actor_rollout_ref.model),
                             ("data", c.data), ("distillation", c.distillation))})
                 OmegaConf.save(c, root / f"cpu_config_{key}.yaml")
-    if arm not in PROBES:
+    if three:
+        validate_three_configs(configs, arm)
+    elif arm not in PROBES:
         validate_layouts(configs)
     return configs
 
@@ -226,6 +271,7 @@ def prepare(root, manifest, upstream, peer):
     if arm in SCALE:
         base = root.parents[1] if root.parent.name == "spot" else root.parent
         need(base.name == "speed_check", "Only the isolated speed campaign can register scale probes")
+    version = campaign_schema(root.parent, arm)
     cfg = binding(root, arm)
     root.mkdir(parents=True, exist_ok=True)
     write(root / "cpu_preflight.json", dict(status="RUNNING", at_utc=now()))
@@ -247,7 +293,7 @@ def prepare(root, manifest, upstream, peer):
         for name, scale in (("a",1e-7),("b",0.0)):
             dry_run[name] = replay(m, upstream, name, scale)
     print("Direct verifier and recovery checks", reward, checks["restart_draws"], flush=True)
-    registration = dict(schema=schema(arm), root=str(root), release=str(RELEASE),
+    registration = dict(schema=version, root=str(root), release=str(RELEASE),
                         revision=RELEASE.name, sources=sources(), manifest=m["manifest_path"],
                         manifest_sha=file_sha(manifest), manifest_id=m["identity"], arm=arm,
                         python=m["python"], verl_src=m["verl_src"], upstream=str(upstream.resolve()),
@@ -258,10 +304,10 @@ def prepare(root, manifest, upstream, peer):
     from verl.checkpoint_engine import CheckpointEngineRegistry
     from d4_mopd.batch_contract import probe
     from .trainer import Runner
-    if 1 in layouts(arm):
+    if version != THREE_SCHEMA and 1 in layouts(arm):
         need(CheckpointEngineRegistry.get("naive") is not None, "Missing native checkpoint engine")
         phase_runtime._load_adapters()
-    if arm in SCALE:
+    if version == THREE_SCHEMA or arm in SCALE:
         from . import scale_engine, scale_reward, scale_scoring, scale_topology
         need(all(callable(fn) for fn in (scale_engine.verify_metrics, scale_reward.init_replica,
              scale_reward.install_worker, scale_reward.update, scale_scoring.verify_receipt,
