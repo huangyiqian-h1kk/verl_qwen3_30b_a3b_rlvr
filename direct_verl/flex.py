@@ -29,6 +29,10 @@ def race_enabled(g, s):
 
 def slot_key(job):
     n, queue = job["nodes"], job["queue"]
+    if "three_race" in job:
+        check(job["three_race"] is True and type(n) is int and n == 3 and queue in RACE_QUEUES
+              and "preflight_race" not in job, "invalid three-node queue slot")
+        return f"3:{queue}"
     check(type(n) is int and n in (1, 2) and queue in RACE_QUEUES, "invalid Direct slot")
     if "preflight_race" in job:
         check(job["preflight_race"] is True, "invalid qualification marker")
@@ -37,6 +41,11 @@ def slot_key(job):
 
 
 def slot(g, folder, queue, n, *, preflight_race=False):
+    if getattr(g, "dual_queue", False) is True:
+        from .control_worker import queue_name
+        check(not preflight_race and n == 3, "wrong three-node candidate")
+        return dict(g.plan, queue=queue, nodes=3, hours=24, stage="train", folder=str(folder),
+                    flex=True, three_race=True, job_name=queue_name(g.arm, queue), plan_sha=g.plan_sha)
     data = dict(g.plan, queue=queue, nodes=n, hours=24, stage="train", folder=str(folder),
                 flex=True, job_name=job_name(g.arm, "train", n), plan_sha=g.plan_sha)
     if preflight_race:
@@ -156,7 +165,13 @@ def grant(g,s,key):
           "unapproved Direct grant")
     f = Path(j["folder"])
     g.verify()
-    check(j["nodes"] in calibration.eligible(g.root.parent), "unproven layout")
+    if getattr(g, "dual_queue", False) is True:
+        from .overlap import check_grant
+        check_grant(g, request(g,s,j))
+        check(j["nodes"] == 3 and j.get("three_race") is True and
+              (not s.get("spot_started") or j["queue"] == "spot"), "invalid new writer")
+    else:
+        check(j["nodes"] in calibration.eligible(g.root.parent), "unproven layout")
     check(not g.stopped() and s["status"] == "READY" and not s.get("job") and not g.writing()
           and g.latest() == s["checkpoint"], "outstanding writer or stale checkpoint")
     check(g.client.observe(j)["job_state"] == "R", "slot no longer running")
@@ -169,6 +184,8 @@ def grant(g,s,key):
             write(f/"request.json",req)
         j["request_sha"] = sha(f/"request.json")
         s["job"] = s["slots"].pop(key)
+        if j.get("three_race") and j["queue"] == "spot":
+            s["spot_started"] = True
         s["status"] = "OPEN"
         g.save(s)
         event(g.log,"GRANT", job=j, stage=req["stage"], start=req["start"], limit=req["limit"])
@@ -412,10 +429,19 @@ def tick(g):
         if not g.state.exists() and not summary["stopped"]:
             g.save(s)
         if not summary["stopped"]:
-            summary["admission"] = advance(g,s)
+            if getattr(g, "dual_queue", False) is True:
+                from .three_race import advance as advance_three
+                summary["admission"] = advance_three(g, s)
+            else:
+                summary["admission"] = advance(g,s)
         summary.update(status=s["status"],stage=s["stage"],checkpoint=s["checkpoint"],
                        job_id=(s.get("job") or {}).get("id"),slots=s.get("slots",{}),
                        failed_layouts=s.get("failed_layouts",{}))
+        if s.get("legacy_won") and getattr(g, "dual_queue", False) is True:
+            from .three_race import original_terminal
+            result=original_terminal(g,s)
+            if result:
+                summary.update(status=result,original_spot=True)
         if s["status"] in END and s.get("slots"):
             summary["status"]="DRAINING"
     except BlockingIOError:

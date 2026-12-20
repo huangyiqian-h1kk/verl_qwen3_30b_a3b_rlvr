@@ -59,14 +59,23 @@ def latest(root, plan):
 
 
 def handoff_ready(req, step):
-    """Only the current single-node writer can relinquish a fresh native save."""
-    if not (req["arm"] in ("a", "b") and req.get("stage") == "train" and request_nodes(req) == 1
+    """Relinquish only a fresh native save made by the current training writer."""
+    if not (req["arm"] in ("a", "b") and req.get("stage") == "train"
             and type(step) is int and 8 <= req["start"] < step < req["limit"] == 200 and step % 5 == 0):
         return False
     folder, root = Path(req["folder"]), Path(req["root"])
+    expected = dict(identity=req["identity"], attempt=folder.name)
+    if three_spot(req):
+        from .three_binding import is_race
+        if not is_race(req) or req.get("queue") != "reserved" or request_nodes(req) != 3:
+            return False
+        expected.update(from_nodes=3, to_nodes=3, from_queue="reserved", to_queue="spot")
+    elif request_nodes(req) == 1:
+        expected.update(from_nodes=1, to_nodes=2)
+    else:
+        return False
     signal = folder / "handoff.json"
-    if not signal.is_file() or read(signal) != dict(identity=req["identity"], attempt=folder.name,
-                                                    from_nodes=1, to_nodes=2):
+    if not signal.is_file() or read(signal) != expected:
         return False
     need(folder.parent == root / "attempts" and latest(root, req) == step, "Missing handoff checkpoint")
     proof = boundary(root, req, step)
@@ -201,14 +210,14 @@ def _verify_single_generation(folder, req, sync_end):
              "Missing or stale single-node weight sync")
 
 
-def verify_trace(folder, req, *, sync_end=None):
+def verify_trace(folder, req, *, sync_end=None, handoff=False):
     start, end = req["start"], req["limit"]
     if three_spot(req):
         from . import scale_topology
         training = req["arm"] in ("a", "b")
         need(training or (start, end, sync_end) == (0, 2, None), "Invalid three-node calibration")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=request_nodes(req),
-                                    sync_end=sync_end, training=training)
+                                    sync_end=sync_end, training=training, handoff=handoff)
     elif req["arm"] in SCALE:
         from . import scale_topology
         need((start, end, sync_end) == (0, 2, None), "Invalid scale diagnostic segment")
@@ -228,10 +237,13 @@ def verify_pass(req):
     root, folder = Path(req["root"]), Path(req["folder"])
     identity, start, end = req["identity"], req["start"], req["limit"]
     result, driver = read(folder / "result.json"), read(folder / "driver_done.json")
-    handoff = "handoff_to_nodes" in result or "handoff_to_nodes" in driver
+    fields = ("handoff_to_nodes", "handoff_to_queue")
+    handoff = any(k in record for record in (result, driver) for k in fields)
     if handoff:
-        need(result.get("handoff_to_nodes") == driver.get("handoff_to_nodes") == 2 and
-             handoff_ready(req, result["step"]), "Unverified single-node handoff")
+        expected = (dict(handoff_to_nodes=3, handoff_to_queue="spot") if three_spot(req)
+                    else dict(handoff_to_nodes=2))
+        need(all({k: record[k] for k in fields if k in record} == expected for record in (result, driver))
+             and handoff_ready(req, result["step"]), "Unverified training handoff")
         end = result["step"]
     resume, replay = read(folder / "resume.json"), read(folder / "curriculum_resume.json")
     need(result["status"] == "PASS" and result["step"] == driver["step"] == end
@@ -241,7 +253,10 @@ def verify_pass(req):
     nodes = result["physical_gpu_memory"]["nodes"]
     need(len(nodes) == request_nodes(req) and all(len(n["devices"]) == 8 for n in nodes),
          "Missing GPU telemetry")
-    verify_trace(folder, dict(req, limit=end))
+    if handoff and three_spot(req):
+        verify_trace(folder, dict(req, limit=end), handoff=True)
+    else:
+        verify_trace(folder, dict(req, limit=end))
     if req["arm"] in SCALE:
         need(result["scale_nodes"] == request_nodes(req) and latest(root, req) == 0 and
              "tau" not in result and not handoff and not (root / "best_validation.json").exists(),

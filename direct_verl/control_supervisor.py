@@ -85,7 +85,12 @@ class Supervisor:
             self.reap()
             state = self.guardian.load()
             summary["status"] = state["status"]
-            if not summary["stopped"] and (state["status"] not in ("DONE", "BLOCKED") or state.get("slots")):
+            if state.get("legacy_won") and getattr(self.guardian, "dual_queue", False) is True:
+                from .three_race import original_terminal
+                result=original_terminal(self.guardian,state)
+                if result:
+                    summary.update(status=result,original_spot=True)
+            if not summary["stopped"] and (summary["status"] not in ("DONE", "BLOCKED") or state.get("slots")):
                 if state["status"] in ("DONE", "BLOCKED"):
                     summary["status"]="DRAINING"
                 snapshot = self.snapshot()

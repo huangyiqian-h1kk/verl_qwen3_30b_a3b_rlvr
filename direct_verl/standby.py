@@ -78,6 +78,12 @@ def standby(controller, folder):
                 if job.get("id") == jid:
                     check(job["folder"] == str(folder), "foreign standby assignment")
                     req = controller.request(state)
+                    if slot.get("three_race"):
+                        from .overlap import check_grant
+                        if not check_grant(controller, req, assigned=True):
+                            return _retire(folder, jid, "original_started")
+                        check(slot_key(job) == slot_key(slot) and job["slot_sha"] == slot_sha,
+                              "foreign three-node assignment")
                     if slot.get("preflight_race"):
                         check(slot_key(job) == slot_key(slot) and job["slot_sha"] == slot_sha
                               and req["stage"] == state["stage"] and req["stage"] in QUALIFICATION,

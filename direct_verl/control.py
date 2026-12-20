@@ -22,6 +22,7 @@ from d3_verl.control import (Guardian as _PBSProtocol, classify, peer_usage,
                              require_save_headroom as require_save_headroom, status as _pbs_status,
                              valid_start as _valid_training_start)
 from . import JOINT_ARMS, PROBES, SCALE
+from .three_binding import is_race
 from .control_worker import (NAMES, RELEASE, ROUTES, SPOT_NAMES, THREE_HOURS, THREE_NAMES,
                              THREE_PREFIX, hours_for_arm, nodes_for_arm, render, three_spot, worker)
 
@@ -104,6 +105,75 @@ def valid_start(stage, step):
     return _valid_training_start(stage, step)
 
 
+def _signal_exit(result):
+    """Only the two documented Ray SIGTERM paths can explain a FAIL on yield."""
+    from d4_mopd.job_exit import RAY_DRIVER_SIGTERM, ray_exit_trace
+    from d4_mopd.job_exit_v2 import EXIT_SCHEMA
+    details = result.get("exit_details")
+    trace = result.get("traceback", "")
+    if (result.get("status") != "FAIL" or "termination_evidence" in result
+            or not isinstance(details, dict) or type(details.get("code")) is not int):
+        return False
+    if ray_exit_trace(result):
+        return details == dict(schema=EXIT_SCHEMA, type="SystemExit", code=1,
+                               ray_terminate_msg=RAY_DRIVER_SIGTERM)
+    return (result.get("error") == "15" and isinstance(trace, str)
+            and trace.count("Traceback (most recent call last):") == 1
+            and trace.rstrip().endswith("SystemExit: 15")
+            and "in sigterm_handler" in trace and "sys.exit(signum)" in trace
+            and details == dict(schema=EXIT_SCHEMA, type="SystemExit", code=15, ray_terminate_msg=None))
+
+
+def _verified_yield(job, row, req, step, result):
+    """A controller-initiated rollback is neither an application PASS nor an external retry."""
+    folder = Path(job["folder"])
+    outcome = read(folder / "outcome.json") or {}
+    if not outcome.get("yield_sha"):
+        return
+    path = folder / "yield_intent.json"
+    proof = read(path)
+    marker = dict(identity=req["identity"], attempt=folder.name, from_nodes=3,
+                  to_nodes=3, from_queue="reserved", to_queue="spot")
+    owner = read(folder / "owner.json")
+    target = proof["successor"]
+    standby = Path(target["folder"])
+    check(is_race(req) and req["three_race"] is True and req["nodes"] == 3
+          and req["queue"] == job["queue"] == "reserved" and row["job_state"] in pbs.TERMINAL
+          and proof["id"] == job["id"] == owner["id"] == outcome["id"]
+          and proof["request_sha"] == job["request_sha"] == owner["request_sha"] == sha(folder/"request.json")
+          and outcome["yield_sha"] == sha(path) and not outcome["signals"]
+          and proof["marker"] == marker == read(folder / "early_handoff.json")
+          and proof["checkpoint"] == step and step <= proof["completed"] < proof["next_save"] - 2
+          and standby != folder and standby.parent == folder.parent
+          and target["slot_sha"] == proof["standby"]["slot_sha"] == sha(standby/"slot.json")
+          and target["id"] == proof["standby"]["id"] == read(standby/"submitted.json")["id"] != job["id"]
+          and not any((folder / p).exists() for p in ("worker_error.json", "driver_done.json")),
+          "Unverified early handoff")
+    rc, code = outcome["rc"], str(row.get("Exit_status"))
+    if proof["mpi_pid"] is None:
+        check(rc is None and code == "0" and not result and outcome["result_sha"] is None
+              and not (folder/"finished").exists(), "Unexpected payload before MPI handoff")
+    else:
+        finished = folder / "finished"
+        exit_status = finished.read_text().strip() if finished.is_file() else None
+        signal_failure = _signal_exit(result)
+        phases = [json.loads(line) for line in (folder/"phase_events.jsonl").read_text().splitlines()]
+        check(all(e["event"] != "ERROR" or (e["stage"] == "student_generation"
+                  and (e.get("error_type"), e.get("error")) in (("SystemExit", "15"), ("CancelledError", "")))
+                  for e in phases), "Independent training failure during handoff")
+        check(type(proof["mpi_pid"]) is int and proof["mpi_pid"] > 0
+              and read(folder/"worker_heartbeat.json")["mpi_pid"] == proof["mpi_pid"]
+              and result.get("identity") == req["identity"] and outcome["result_sha"] == sha(folder/"result.json")
+              and (result.get("status") == "RUNNING" or signal_failure)
+              and rc in (-15, 15, 143, 1) and code == str(128 - rc if rc < 0 else rc)
+              and (rc != 1 or signal_failure or exit_status == "143")
+              and (exit_status in (None, "143", "15") or (signal_failure and exit_status == "1"))
+              and all((read(folder/f"{name}_{i}.json") or {}).get("status") != "FAIL"
+                      for i in range(3) for name in ("cuda_runtime", "gpu_node")),
+              "Unconfirmed MPI shutdown or conflicting application failure")
+    return proof
+
+
 def spot_projection(client, live, arm="a", nodes=None, *, hours=None):
     pending = sum((pbs.RATE * pbs.nodes_for(row) * wall_hours(row) for row in live.values()
                    if row["job_state"] not in pbs.TERMINAL and row["queue"] == pbs.QUEUES["spot"]),
@@ -132,6 +202,7 @@ class Guardian(_PBSProtocol):
         super().verify()
         self.arm = self.plan["arm"]
         self.three = three_spot(self.plan)
+        self.dual_queue = is_race(self.plan)
         self.shadow = self.arm in PROBES and self.root.parent.name == "spot"
         self.routes = ("spot",) if self.shadow or self.three else ROUTES[self.arm]
         self.names = THREE_NAMES[self.arm] if self.three else NAMES[self.arm]
@@ -153,7 +224,11 @@ class Guardian(_PBSProtocol):
         check(self.arm in ROUTES and self.roots[self.arm] == self.root and
               len(set(self.roots.values())) == len(keys) and all(str(p) == self.plan[k + "_root"]
               for k, p in self.roots.items()), "invalid Direct campaign roots")
-        if self.arm in PROBES:
+        if self.dual_queue:
+            # runtime.verify_plan authenticated the previous calibration and both input contracts.
+            check(self.three and self.arm in ("a", "b"), "invalid three-node queue race")
+            self.routes = ("spot", "reserved")
+        elif self.arm in PROBES:
             check(self.plan["tau"] is None and self.plan["probe_result_sha"] is None,
                   "diagnostic cannot import another scale")
         elif self.flexible:
@@ -184,16 +259,17 @@ class Guardian(_PBSProtocol):
         check(state["status"] in {"READY", "OPEN", *END} and
               (state["status"] == "BLOCKED" or (state["status"] == "OPEN") == bool(state.get("job"))),
               "inconsistent job registration")
-        if self.flexible:
+        if self.flexible or self.dual_queue:
             slots = state.get("slots",{})
             pending = list(slots.values())
             assigned = state.get("job")
             items = pending + ([assigned] if assigned else [])
             from .flex import slot_key
-            check(all(key == slot_key(job) for key,job in slots.items())
+            check(all((j.get("three_race") is True) == self.dual_queue for j in items)
+                  and all(key == slot_key(job) for key,job in slots.items())
                   and (not assigned or not assigned.get("preflight_race") or state["stage"] in ("qualify4","qualify8"))
                   and len({(j["nodes"],j["queue"]) for j in items}) == len(items)
-                  and all(x["nodes"] != y["nodes"] or (x.get("preflight_race") is True
+                  and all(self.dual_queue or x["nodes"] != y["nodes"] or (x.get("preflight_race") is True
                           and y.get("preflight_race") is True)
                           for i,x in enumerate(items) for y in items[i+1:])
                   and len({j["folder"] for j in items}) == len(items)
@@ -223,7 +299,7 @@ class Guardian(_PBSProtocol):
     def request(self, state):
         job = state["job"]
         folder = Path(job["folder"])
-        if self.flexible:
+        if self.flexible or self.dual_queue:
             from .flex import request
             expected = request(self, state, job)
         else:
@@ -378,7 +454,7 @@ class Guardian(_PBSProtocol):
             return dict(reason="no_eligible_queue", **info)
 
     def tick(self):
-        if not self.flexible:
+        if not self.flexible and not self.dual_queue:
             return super().tick()
         from .flex import tick
         return tick(self)
@@ -401,11 +477,23 @@ class Guardian(_PBSProtocol):
                       and req["start"] < result["step"] < req["limit"]
                       and read(folder/"handoff.json") == dict(identity=req["identity"],
                           attempt=folder.name, from_nodes=1, to_nodes=2), "unbound handoff")
+            if self.dual_queue and result.get("handoff_to_nodes") == 3:
+                check(stage == "train" and req["queue"] == "reserved"
+                      and result.get("handoff_to_queue") == "spot"
+                      and req["start"] < result["step"] < req["limit"]
+                      and result["step"] % 5 == 0, "wrong three-node queue handoff")
+                handoff = True
             limit = result["step"] if handoff else req["limit"]
             reason = classify(job, row, dict(req, limit=limit))
             step = self.latest()
             check(valid_start(stage, step) and req["start"] <= step,
                   "checkpoint rollback or unapproved recovery step")
+            if self.dual_queue and job["queue"] == "reserved" and not reason.startswith("EXTERNAL_"):
+                yielded = _verified_yield(job, row, req, step, result)
+                if yielded:
+                    check(not self.writing(), "Writer leases still held at handoff")
+                    reason = "HANDOFF"
+                    report.update(early_handoff=yielded, result_sha=sha(folder/"result.json") if result else None)
             if reason == "PASS":
                 check(step == (0 if stage == "probe" else limit), "missing terminal checkpoint")
                 self.runtime.verify_pass(req)

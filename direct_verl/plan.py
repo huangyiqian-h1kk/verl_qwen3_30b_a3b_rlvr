@@ -22,10 +22,11 @@ PINS = {
 }
 
 
-def sources():
-    return digest(dict(joint=joint.sources(RELEASE),
-                       direct={str(p.relative_to(RELEASE)): file_sha(p)
-                               for p in sorted((RELEASE / "direct_verl").rglob("*"))
+def sources(release=None):
+    release = release or RELEASE
+    return digest(dict(joint=joint.sources(release),
+                       direct={str(p.relative_to(release)): file_sha(p)
+                               for p in sorted((release / "direct_verl").rglob("*"))
                                if p.is_file() and "__pycache__" not in p.parts}))
 
 
@@ -46,6 +47,9 @@ def schema(arm):
 
 def campaign_schema(base, arm):
     if Path(base).name.startswith(THREE_PREFIX):
+        from .three_binding import PREFIX
+        if Path(base).name.startswith(PREFIX):
+            need(arm in ("a", "b"), "The three-node queue race takes only Direct A and B")
         need(arm in JOINT_ARMS, "Only probe, A and B belong to the three-node campaign")
         return THREE_SCHEMA
     return schema(arm)
@@ -60,9 +64,11 @@ def layouts(arm):
 
 def request_nodes(req):
     if three_spot(req):
+        from .three_binding import is_race
         nodes = req.get("nodes")
-        need(type(nodes) is int and nodes == 3 and req.get("queue", "spot") == "spot",
-             "Expected exactly three SPOT nodes")
+        queues = ("spot", "reserved") if is_race(req) else ("spot",)
+        need(type(nodes) is int and nodes == 3 and req.get("queue", "spot") in queues,
+             "Unexpected three-node allocation or queue")
         return nodes
     allowed = layouts(req["arm"])
     # Legacy CPU config callers and probe traces may omit the allocation.
@@ -153,6 +159,10 @@ def roots(base, arm="probe"):
 
 
 def binding(root, arm):
+    from . import three_binding
+    if root.parent.name.startswith(three_binding.PREFIX):
+        need(root.name == arm, "Wrong Direct arm")
+        return three_binding.binding(root)
     if arm in PROBES:
         return dict(tau=None, probe_result_sha=None)
     from .control import probe_binding
@@ -189,11 +199,15 @@ def verify_plan(root, plan):
              and receipt["replay"]["arm"] == "probe" and receipt["replay"]["steps"] == 2,
              "Wrong scale CPU evidence")
     if three_spot(plan):
+        from . import three_binding
         validate_three_configs(receipt["configs"], arm)
         replay = receipt["replay"]
-        need(replay["arm"] == arm and replay["steps"] == (2 if arm == "probe" else 41)
-             and all(plan[k] == v for k, v in binding(root, arm).items()),
-             "Wrong three-node replay or calibration")
+        need(replay["arm"] == arm and replay["steps"] == (2 if arm == "probe" else 41),
+             "Wrong three-node replay")
+        if three_binding.is_race(plan):
+            three_binding.validate_source(plan)
+        else:
+            need(all(plan[k] == v for k, v in binding(root, arm).items()), "Wrong three-node calibration")
     elif arm not in PROBES:
         from .calibration import validate_training
         validate_layouts(receipt["configs"])

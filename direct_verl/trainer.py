@@ -16,7 +16,7 @@ from verl.trainer.ppo.utils import create_rl_dataset
 from verl.utils.config import omega_conf_to_dataclass, validate_config
 from verl.utils.dataset.rl_dataset import collate_fn
 
-from d4_teachers.common import need, now, read, write
+from d4_teachers.common import file_sha, need, now, read, write
 from d4_mopd.integration import MOPDTrainer, check_batch, plain
 from d4_mopd import phase_runtime
 from d3_verl import topology
@@ -32,16 +32,24 @@ class Boundary(Exception):
 
 
 class Handoff(Exception):
-    """The single-node writer finished an update, native save and weight sync."""
+    """The outgoing writer finished an update, native save and weight sync."""
 
 
-def _live_successor(folder):
+def _live_successor(folder, *, race_request=None):
     """A queued, stale or withdrawn successor cannot stop the current writer."""
     try:
         proof = read(folder / "successor.json")
         target = Path(proof["folder"])
         if target == folder or target.parent != folder.parent or target.resolve(strict=True) != target:
             return False
+        if race_request is not None:
+            slot = read(target / "slot.json")
+            if not (slot["queue"] == "spot" and slot["nodes"] == 3 and slot["folder"] == str(target)
+                    and all(slot[k] == race_request[k] for k in ("arm", "identity", "root"))
+                    and file_sha(target / "slot.json") == proof["slot_sha"]
+                    and read(target / "submitted.json")["id"] == proof["id"]
+                    and not (target / "owner.json").exists()):
+                return False
         beat = read(target / "standby.json")
         current = datetime.now(timezone.utc)
         return (all(isinstance(proof[k], str) and proof[k] and proof[k] == beat[k] for k in ("id", "slot_sha"))
@@ -91,14 +99,16 @@ class Trainer(MOPDTrainer):
                        replicas=len(self.checkpoint_manager.replicas), **evidence))
             if global_steps == c.segment_limit and global_steps in (2, 4, 8):
                 raise Boundary()
-            if (c.execution_profile == phase_runtime.PROFILE and c.segment_limit == 200
+            three = c.get("three_spot") and c.get("scale_nodes") == 3
+            if ((c.execution_profile == phase_runtime.PROFILE or three) and c.segment_limit == 200
                     and c.segment_start < global_steps < 200 and global_steps % 5 == 0
                     and (self.folder / "handoff.json").is_file()):
                 req = read(self.folder / "request.json")
                 need(req["identity"] == c.identity and req["folder"] == str(self.folder)
                      and req["start"] == c.segment_start and req["arm"] == c.direct_arm,
                      "Changed handoff request")
-                if handoff_ready(req, global_steps) and _live_successor(self.folder):
+                if handoff_ready(req, global_steps) and _live_successor(
+                        self.folder, race_request=req if three else None):
                     raise Handoff()
             return metrics
         self.checkpoint_manager.update_weights = record_sync
@@ -123,6 +133,9 @@ class Trainer(MOPDTrainer):
 
     def _save_checkpoint(self):
         need(self.config.mopd.direct_arm != "probe", "Diagnostics may never save a training checkpoint")
+        if self.config.mopd.get("three_spot") and self.config.mopd.segment_limit == 4:
+            from .overlap import confirm_before_save
+            confirm_before_save(self.folder)
         require_save_headroom(self.folder)
         return super()._save_checkpoint()
 
@@ -237,9 +250,14 @@ class Runner(BaseTaskRunner):
                      "Unexpected qualification interrupt")
             except Handoff:
                 end = trainer.global_steps
-                need(single and c.segment_limit == 200 and c.segment_start < end < 200 and end % 5 == 0,
+                need(c.segment_limit == 200 and c.segment_start < end < 200 and end % 5 == 0,
                      "Unexpected checkpoint handoff")
-                evidence["handoff_to_nodes"] = 2
+                if single:
+                    evidence["handoff_to_nodes"] = 2
+                else:
+                    need(c.get("three_spot") and c.get("scale_nodes") == 3,
+                         "Unexpected queue handoff")
+                    evidence.update(handoff_to_nodes=3, handoff_to_queue="spot")
             need((folder / f"sync_{end}.json").exists(), "Missing final weight sync")
             write(folder / "driver_done.json", dict(identity=c.identity, start=trainer.mopd_loaded_step,
                   step=end, sampler=sampler.state_dict()["sha256"], **evidence))

@@ -1,6 +1,7 @@
 """Bind PBS, the allocated hosts and MPI ranks to one immutable Direct request."""
 from contextlib import ExitStack, nullcontext
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import pwd
@@ -11,6 +12,7 @@ import subprocess
 import time
 
 from . import SCALE
+from .three_binding import is_race
 from d3_mopd import pbs
 from d3_mopd.pbs import check, event, read, sha, stamp, write
 
@@ -58,18 +60,31 @@ def three_spot(plan):
     return tagged
 
 
+def queue_name(arm, queue):
+    check(arm in ("a", "b") and queue in ("reserved", "spot"), "unknown queue candidate")
+    return f"0390_di_{arm}3_{queue[0]}"
+
+
 def _three_allocation(request):
     arm = request["arm"]
     stage = request["stage"]
     start, limit = request.get("start"), request.get("limit")
     first, last = {"probe": (0, 2), "qualify4": (0, 4), "qualify8": (4, 8), "train": (8, 200)}[stage]
     # A restart at the qualification limit finishes its outstanding sync.
-    check(type(start) is int and type(limit) is int and limit == last and
+    race = is_race(request)
+    placeholder = race and stage == "train" and "start" not in request and "limit" not in request
+    check(placeholder or (type(start) is int and type(limit) is int and limit == last and
           (start == first or (stage != "probe" and start == last) or
-           (stage == "train" and first < start < last and start % 5 == 0)),
+           (stage == "train" and first < start < last and start % 5 == 0))),
           "invalid three-node SPOT segment")
-    check(request["queue"] == "spot" and not request.get("flex") and not request.get("preflight_race")
-          and request.get("job_name") == THREE_NAMES[arm][stage]
+    if race:
+        check(request.get("flex") is True and request.get("three_race") is True
+              and request.get("job_name") == queue_name(arm, request["queue"]),
+              "unbound three-node standby")
+    else:
+        check(request["queue"] == "spot" and not request.get("flex") and not request.get("three_race")
+              and request.get("job_name") == THREE_NAMES[arm][stage], "unbound three-node SPOT request")
+    check(not request.get("preflight_race")
           and type(request.get("nodes")) is int and request["nodes"] == 3
           and type(request.get("hours")) is int and request["hours"] == THREE_HOURS[arm]
           and isinstance(request.get("folder"), str)
@@ -179,12 +194,117 @@ def render(request):
         "exec " + shlex.join(argv), ""])
 
 
+def _adaptive_progress(folder, req, launching):
+    """Use only a quiet native save or a training rollout after a complete publication."""
+    from .receipts import latest
+    root = Path(req["root"])
+    step = req["start"]
+    if launching:
+        if (folder / "result.json").exists() or (folder / "phase_events.jsonl").exists():
+            return
+    else:
+        events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
+        if (not events or (events[-1]["stage"], events[-1]["event"]) != ("student_generation", "START")
+                or any(e["event"] == "ERROR" for e in events)):
+            return
+        publications = [e["step"] for e in events if e["stage"] == "student_weight_sync"
+                        and e["event"] == "FINISH"]
+        if not publications or publications != list(range(step, publications[-1]+1)):
+            return
+        step = publications[-1]
+        sync = read(folder / f"sync_{step}.json")
+        validation = read(root / "validation" / f"step_{step//10*10}.json")
+        if (not sync or sync["status"] != "PASS" or sync["identity"] != req["identity"]
+                or sync["step"] != step or sync["replicas"] != 6 or not validation
+                or validation["identity"] != req["identity"] or validation["status"] != "PASS"
+                or validation["step"] != step//10*10 or validation["split"] != "validation"
+                or validation["arm"] != "direct_" + req["arm"]):
+            return
+    save = req["limit"] if req["stage"] != "train" else min(200, (step//5+1)*5)
+    if save - step <= 2:
+        return
+    checkpoint = latest(root, req)
+    if checkpoint != max(req["start"], step//5*5 if req["stage"] == "train" else 0):
+        return
+    if any(not (d / "mopd_complete.json").is_file()
+           for d in (root / "checkpoints").glob("global_step_*")):
+        return
+    return dict(checkpoint=checkpoint, completed=step, next_save=save)
+
+
+def _early_yield(folder, req, proc=None):
+    """Stop only this worker's own child, under the same gate as SPOT withdrawal."""
+    if req.get("three_race") and (folder / "old_spot_won.json").is_file():
+        from .overlap import yield_to_original
+        return yield_to_original(folder, req, proc)
+    if (req.get("three_race") is not True or req["queue"] != "reserved" or not is_race(req)
+            or not (folder / "early_handoff.json").is_file()):
+        return
+    root, jid = Path(req["root"]), os.environ["PBS_JOBID"]
+    intent = folder / "yield_intent.json"
+    try:
+        progress = _adaptive_progress(folder, req, proc is None)
+        if not progress:
+            return
+        with pbs.lock(folder.parent / "gate.lock"):
+            state = read(root / "guardian/state.json")
+            target = state["slots"]["3:spot"]
+            standby = Path(target["folder"])
+            proof = read(folder / "successor.json")
+            beat = read(standby / "standby.json")
+            slot = read(standby / "slot.json")
+            owner = read(folder / "owner.json")
+            policy = read(root.parent / "queue_policy.json")
+            marker = dict(identity=req["identity"], attempt=folder.name, from_nodes=3,
+                          to_nodes=3, from_queue="reserved", to_queue="spot")
+            if not (policy["handover"] == "adaptive" and policy["plans"][req["arm"]] == req["plan_sha"]
+                    and read(folder / "early_handoff.json") == marker and read(folder / "request.json") == req
+                    and state["status"] == "OPEN" and state["job"]["folder"] == str(folder)
+                    and state["job"]["id"] == owner["id"] == jid and owner["pid"] == os.getpid()
+                    and state["job"]["request_sha"] == owner["request_sha"] == sha(folder / "request.json")
+                    and standby != folder and standby.resolve(strict=True) == standby
+                    and standby.parent == folder.parent and proof["folder"] == slot["folder"] == str(standby)
+                    and target["pbs"] == "R" and slot["nodes"] == 3 and slot["queue"] == "spot"
+                    and all(slot[k] == req[k] for k in ("identity", "root", "plan_sha", "arm", "three_race"))
+                    and target["id"] == proof["id"] == beat["id"] == read(standby/"submitted.json")["id"] != jid
+                    and target["slot_sha"] == proof["slot_sha"] == beat["slot_sha"] == sha(standby / "slot.json")
+                    and all(0 <= (pbs.now()-datetime.fromisoformat(d["utc"])).total_seconds() <= age
+                            for d, age in ((proof, 180), (beat, 100)))
+                    and not any(p.exists() for p in (intent, root/"STOP", root.parent/"STOP",
+                            standby/"owner.json", standby/"revoked.json", standby/"standby_exit.json",
+                            folder/"worker_error.json", folder/"finished", folder/"driver_done.json"))):
+                return
+            if proc is not None:
+                result = read(folder / "result.json")
+                if (result["status"] != "RUNNING" or result["identity"] != req["identity"]
+                        or proc.poll() is not None or progress != _adaptive_progress(folder, req, False)):
+                    return
+            write(intent, dict(id=jid, request_sha=owner["request_sha"], marker=marker,
+                               successor=proof, standby=beat, mpi_pid=proc.pid if proc else None,
+                               **progress, **stamp()))
+            digest = sha(intent)
+            if proc is not None:
+                if proc.poll() is not None:
+                    return
+                os.kill(proc.pid, signal.SIGTERM)
+            return digest
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        # Incomplete observations never authorize an interruption.
+        return
+
+
 def run_mpi(folder, request, lease, client):
     nodes, _ = allocation(request)
     log = folder / "commands.jsonl"
     storage = client.storage()
     write(folder / "storage_start.json", dict(storage, **stamp()))
     check(storage["headroom"] >= request["reserve_bytes"], "storage reserve lost while queued")
+    yielded = _early_yield(folder, request)
+    if yielded:
+        write(folder / "outcome.json", dict(id=os.environ["PBS_JOBID"], rc=None, signals=[],
+              result_sha=None, yield_sha=yielded, **stamp()))
+        event(log, "YIELD_BEFORE_MPI", yield_sha=yielded)
+        return 0
     argv = ["mpirun", "-np", str(nodes), "--map-by", "ppr:1:node", "--bind-to", "none", "-x", "PBS_JOBID",
             "--hostfile", str(folder / "hosts"), "bash", str(RELEASE / "direct_verl/node.sh"),
             str(folder / "request.json")]
@@ -220,6 +340,11 @@ def run_mpi(folder, request, lease, client):
                         continue
                     raise
                 check(storage["headroom"] >= 0, "storage safety margin exhausted")
+                yielded = _early_yield(folder, request, proc)
+                if yielded:
+                    event(log, "YIELD_SIGTERM", pid=proc.pid, yield_sha=yielded)
+                    proc.wait(timeout=120)
+                    break
     finally:
         if proc.poll() is None:
             relay(signal.SIGTERM)
@@ -233,7 +358,8 @@ def run_mpi(folder, request, lease, client):
         event(log, "MPI_END", argv=argv, rc=proc.returncode, signals=signals)
     result = folder / "result.json"
     write(folder / "outcome.json", dict(id=os.environ["PBS_JOBID"], rc=proc.returncode,
-          signals=signals, result_sha=sha(result) if result.is_file() else None, **stamp()))
+          signals=signals, result_sha=sha(result) if result.is_file() else None,
+          **({"yield_sha": yielded} if yielded else {}), **stamp()))
     if signals:
         return 128 + signals[0]
     return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode

@@ -390,12 +390,15 @@ def install():
             yield
 
 
-def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False):
+def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, handoff=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
         nodes = read(folder / "request.json")["nodes"]
     last = end if sync_end is None else sync_end
+    if handoff:
+        _need(training and sync_end is None and 8 <= start < end < 200 and end % 5 == 0,
+              "Unexpected queue handoff boundary")
     if training:
         _need(nodes == 3 and 0 <= start <= last <= end <= 200 and last in (end, end-1),
               "Unexpected training segment")
@@ -445,7 +448,12 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
                   and len(counts) == nodes*2 and all(type(n) is int and n >= 0 for n in counts)
                   and sum(counts) == VALIDATION_BATCH and d["response_tokens"] >= VALIDATION_BATCH,
                   "Stale or misplaced evaluation batch")
-        if training and version % 10 == 0 and version <= last:
+        if handoff and version == end:
+            # The outgoing writer stops after the complete native save and
+            # final publication. The new writer validates 10n before drawing.
+            _need(not batches and not (folder / f"validation_{version}.json").exists(),
+                  "Unexpected evaluation after queue handoff")
+        elif training and version % 10 == 0 and version <= last:
             # A verified canonical validation can be reused on restart. Such a
             # cache hit produces no local generation or validation receipt.
             if not batches:

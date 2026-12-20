@@ -65,8 +65,9 @@ def _execute(req, root, folder):
         driver = read(folder / "driver_done.json")
         result = dict(status="PASS", identity=req["identity"], step=driver["step"], start=req["start"],
                       at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
-        if "handoff_to_nodes" in driver:
-            result["handoff_to_nodes"] = driver["handoff_to_nodes"]
+        for key in ("handoff_to_nodes", "handoff_to_queue"):
+            if key in driver:
+                result[key] = driver[key]
         if req["arm"] in SCALE:
             result["scale_nodes"] = expected_nodes
         elif req["arm"] in PROBES:
@@ -97,7 +98,10 @@ def main():
          os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
     if three_spot(req):
-        need(request_nodes(req) == 3 and req["queue"] == "spot", "Wrong three-node execution")
+        from .three_binding import is_race
+        need(request_nodes(req) == 3 and (req["queue"] == "spot" or
+             (req["queue"] == "reserved" and req["arm"] in ("a", "b") and is_race(req))),
+             "Wrong three-node execution")
     elif req["arm"] not in PROBES:
         from .calibration import eligible
         need(request_nodes(req) in eligible(root.parent), "Requested Direct layout has not passed its GPU probe")
