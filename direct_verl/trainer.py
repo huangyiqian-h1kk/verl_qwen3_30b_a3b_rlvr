@@ -1,5 +1,6 @@
 """Eight-rank actor with training-only reward scoring and signed Direct influence."""
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import random
@@ -22,11 +23,33 @@ from d3_verl import topology
 from d4_mopd import DOMAINS
 from . import engine, reward
 from .control import require_save_headroom
+from .receipts import handoff_ready
 from .sampler import DirectSampler, domain_kl
 
 
 class Boundary(Exception):
     """All active student replicas have installed the final segment version."""
+
+
+class Handoff(Exception):
+    """The single-node writer finished an update, native save and weight sync."""
+
+
+def _live_successor(folder):
+    """A queued, stale or withdrawn successor cannot stop the current writer."""
+    try:
+        proof = read(folder / "successor.json")
+        target = Path(proof["folder"])
+        if target == folder or target.parent != folder.parent or target.resolve(strict=True) != target:
+            return False
+        beat = read(target / "standby.json")
+        current = datetime.now(timezone.utc)
+        return (all(isinstance(proof[k], str) and proof[k] and proof[k] == beat[k] for k in ("id", "slot_sha"))
+                and 0 <= (current - datetime.fromisoformat(proof["utc"])).total_seconds() <= 180
+                and 0 <= (current - datetime.fromisoformat(beat["utc"])).total_seconds() <= 100
+                and not (target / "revoked.json").exists() and not (target / "standby_exit.json").exists())
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
 
 
 def _single_versions(manager, step):
@@ -65,6 +88,15 @@ class Trainer(MOPDTrainer):
                        replicas=len(self.checkpoint_manager.replicas), **evidence))
             if global_steps == c.segment_limit and global_steps in (2, 4, 8):
                 raise Boundary()
+            if (c.execution_profile == phase_runtime.PROFILE and c.segment_limit == 200
+                    and c.segment_start < global_steps < 200 and global_steps % 5 == 0
+                    and (self.folder / "handoff.json").is_file()):
+                req = read(self.folder / "request.json")
+                need(req["identity"] == c.identity and req["folder"] == str(self.folder)
+                     and req["start"] == c.segment_start and req["arm"] == c.direct_arm,
+                     "Changed handoff request")
+                if handoff_ready(req, global_steps) and _live_successor(self.folder):
+                    raise Handoff()
             return metrics
         self.checkpoint_manager.update_weights = record_sync
 
@@ -79,6 +111,9 @@ class Trainer(MOPDTrainer):
             # the exact committed state immediately, even for a validation-only retry.
             self.sampler.load_state_dict(proof["sampler"])
             need(self.sampler.cursor == self.global_steps * 2048, "Direct cursor not aligned")
+            if self.global_steps % 10 == 0:
+                need(self.config.trainer.val_before_train and self.config.trainer.test_freq == 10,
+                     "Required validation disabled at checkpoint restart")
         self.expected_cursor = self.sampler.cursor
         write(self.folder / "curriculum_resume.json",
               dict(step=self.global_steps, identity=c.identity, ratios=self.sampler.ratios, sampler=self.sampler.state_dict()["sha256"]))
@@ -154,8 +189,10 @@ class Runner(BaseTaskRunner):
         np.random.seed(seed)
         torch.manual_seed(seed)
         single = c.execution_profile == phase_runtime.PROFILE
-        need((single and c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)
-             or c.execution_profile == topology.PROFILE, "Unregistered Direct execution layout")
+        need((single or c.execution_profile == topology.PROFILE)
+             and (c.direct_arm in ("a", "b")
+                  or (c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)),
+             "Unregistered Direct execution layout")
         with nullcontext() if single else topology.install():
             _, group = self.add_actor_rollout_worker(config)
             engine.install_worker(self)
@@ -173,11 +210,17 @@ class Runner(BaseTaskRunner):
                               ray_worker_group_cls=group, train_dataset=train, val_dataset=val,
                               collate_fn=collate_fn, train_sampler=sampler)
             trainer.init_workers()
+            end, evidence = c.segment_limit, {}
             try:
                 trainer.fit()
             except Boundary:
                 need(c.segment_limit == trainer.global_steps and c.segment_limit in (2, 4, 8),
                      "Unexpected qualification interrupt")
-            need((folder / f"sync_{c.segment_limit}.json").exists(), "Missing final weight sync")
+            except Handoff:
+                end = trainer.global_steps
+                need(single and c.segment_limit == 200 and c.segment_start < end < 200 and end % 5 == 0,
+                     "Unexpected checkpoint handoff")
+                evidence["handoff_to_nodes"] = 2
+            need((folder / f"sync_{end}.json").exists(), "Missing final weight sync")
             write(folder / "driver_done.json", dict(identity=c.identity, start=trainer.mopd_loaded_step,
-                  step=c.segment_limit, sampler=sampler.state_dict()["sha256"]))
+                  step=end, sampler=sampler.state_dict()["sha256"], **evidence))

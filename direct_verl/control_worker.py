@@ -36,15 +36,29 @@ def hours_for_arm(arm):
     return RESOURCES[LAYOUT[arm]][1]
 
 
+def job_name(arm, stage, nodes):
+    """Keep PBS identities distinct across single and joint allocations."""
+    check(isinstance(arm, str) and arm in NAMES and isinstance(stage, str) and stage in NAMES[arm],
+          "unknown Direct arm or stage")
+    training = arm in ("a", "b")
+    check(type(nodes) is int and nodes in (1, 2) and (training or nodes == nodes_for_arm(arm)),
+          "invalid Direct node count")
+    return NAMES[arm][stage] + ("s" if training and nodes == 1 else "")
+
+
 def allocation(request):
-    """The original dual-node requests omit both resource fields."""
-    arm, stage, queue = request["arm"], request["stage"], request["queue"]
-    check(arm in ROUTES and queue in ROUTES[arm] and stage in NAMES[arm]
-          and request["job_name"] == NAMES[arm][stage], "forbidden Direct arm, stage or queue")
-    nodes, hours = nodes_for_arm(arm), hours_for_arm(arm)
-    if arm == "single_probe" or "nodes" in request or "hours" in request:
-        check(type(request.get("nodes")) is int and request["nodes"] == nodes
-              and type(request.get("hours")) is int and request["hours"] == hours,
+    """Standby candidates bind the arm and resources before the stage is known."""
+    arm, stage, queue = request.get("arm"), request.get("stage"), request.get("queue")
+    check(isinstance(arm, str) and arm in ROUTES and queue in ROUTES[arm]
+          and isinstance(stage, str) and stage in NAMES[arm], "forbidden Direct arm, stage or queue")
+    flex = request.get("flex", False)
+    check(type(flex) is bool and (not flex or arm in ("a", "b")), "invalid Direct standby request")
+    nodes, hours = request.get("nodes", nodes_for_arm(arm)), hours_for_arm(arm)
+    name = job_name(arm, "train" if flex else stage, nodes)
+    check(request.get("job_name") == name, "wrong Direct job name")
+    # The original dual-node requests omit both resource fields.
+    if flex or arm == "single_probe" or "nodes" in request or "hours" in request:
+        check("nodes" in request and type(request.get("hours")) is int and request["hours"] == hours,
               "unexpected Direct allocation size or duration")
     return nodes, hours
 
@@ -58,11 +72,24 @@ def command(plan, action):
             action, "--root", plan["root"]]
 
 
+def _standby_command(request):
+    for key in ("python", "release", "root", "folder"):
+        path = request.get(key)
+        check(isinstance(path, str) and Path(path).is_absolute()
+              and not any(c in path for c in ("\n", "\r", "\x00")), "invalid Direct standby path")
+    folder = Path(request["folder"])
+    check(".." not in folder.parts and folder.parent == Path(request["root"]) / "attempts",
+          "foreign Direct standby attempt")
+    return [request["python"], "-B", "-E", "-s", "-m", "direct_verl.flex", "standby",
+            "--root", request["root"]]
+
+
 def render(request):
     nodes, hours = allocation(request)
     queue = request["queue"]
+    argv = _standby_command(request) if request.get("flex") else command(request, "worker")
     folder = Path(request["folder"])
-    argv = command(request, "worker") + ["--attempt", str(folder)]
+    argv += ["--attempt", str(folder)]
     return "\n".join([
         "#!/bin/bash", "#PBS -P " + pbs.PROJECT, "#PBS -q " + pbs.QUEUES[queue],
         *(["#PBS -v RTYPE=rt_HF"] if queue == "reserved" else []),

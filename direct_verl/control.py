@@ -70,7 +70,12 @@ def _proof(root, plan, plan_sha, stage, proof):
 
 def probe_binding(probe_root):
     """Return only the accepted scale and hash, never a warm-up checkpoint."""
-    root = Path(probe_root).resolve(strict=True)
+    root = Path(probe_root).resolve()
+    if (root.parent / "flex_calibration.json").is_file():
+        from .calibration import binding
+        result = binding(root)
+        check(result, "missing immutable calibration")
+        return result
     plan = read(root / "plan.json")
     state = read(root / "guardian" / "state.json")
     check(plan["arm"] == "probe" and plan["probe_root"] == plan["root"] == str(root)
@@ -90,11 +95,11 @@ def valid_start(stage, step):
     return _valid_training_start(stage, step)
 
 
-def spot_projection(client, live, arm="a"):
+def spot_projection(client, live, arm="a", nodes=None):
     pending = sum((pbs.RATE * pbs.nodes_for(row) * wall_hours(row) for row in live.values()
                    if row["job_state"] not in pbs.TERMINAL and row["queue"] == pbs.QUEUES["spot"]),
                   Decimal(0))
-    cost = pbs.RATE * nodes_for_arm(arm) * hours_for_arm(arm)
+    cost = pbs.RATE * (nodes or nodes_for_arm(arm)) * hours_for_arm(arm)
     used, group = client.points()
     room = min(pbs.POINT_LIMIT - used, group)
     return dict(used=str(used), group_remaining=str(group), remaining=str(room), rate=str(pbs.RATE),
@@ -117,6 +122,9 @@ class Guardian(_PBSProtocol):
     def verify(self):
         super().verify()
         self.arm = self.plan["arm"]
+        self.flexible = self.plan.get("schema") == "direct-verl-flex-r1-v2"
+        if self.flexible:
+            check(self.arm in ("a","b"), "bad flex arm")
         # Independent probes do not consume or confer the joint qualification.
         keys = ("single_probe",) if self.arm == "single_probe" else JOINT_ARMS
         self.roots = {k: Path(self.plan[k + "_root"]).resolve() for k in keys}
@@ -128,6 +136,9 @@ class Guardian(_PBSProtocol):
         if self.arm in PROBES:
             check(self.plan["tau"] is None and self.plan["probe_result_sha"] is None,
                   "diagnostic cannot import another scale")
+        elif self.flexible:
+            from .calibration import validate_training
+            validate_training(self.plan)
         else:
             probe = read(self.roots["probe"] / "plan.json")
             check(all(self.plan[k] == probe[k] for k in
@@ -149,6 +160,16 @@ class Guardian(_PBSProtocol):
         check(state["status"] in {"READY", "OPEN", *END} and
               (state["status"] == "BLOCKED" or (state["status"] == "OPEN") == bool(state.get("job"))),
               "inconsistent job registration")
+        if self.flexible:
+            slots = state.get("slots",{})
+            pending = list(slots.values())
+            assigned = state.get("job")
+            items = pending + ([assigned] if assigned else [])
+            check(all(key in ("1","2") and str(job["nodes"]) == key for key,job in slots.items())
+                  and len({j["nodes"] for j in items}) == len(items)
+                  and len({j["folder"] for j in items}) == len(items)
+                  and len({j["id"] for j in items if j.get("id")}) == sum(bool(j.get("id")) for j in items),
+                  "duplicate or unbound Direct allocation")
         stages = list(NAMES[self.arm])
         stage = state["stage"]
         check(stage in stages and valid_start(stage, state["checkpoint"]), "invalid recovery stage")
@@ -173,7 +194,11 @@ class Guardian(_PBSProtocol):
     def request(self, state):
         job = state["job"]
         folder = Path(job["folder"])
-        expected = self.payload(state, folder, job["queue"])
+        if self.flexible:
+            from .flex import request
+            expected = request(self, state, job)
+        else:
+            expected = self.payload(state, folder, job["queue"])
         check(state["status"] == "OPEN" and job["name"] == expected["job_name"]
               and folder.resolve().parent == self.root / "attempts"
               and sha(folder / "request.json") == job["request_sha"]
@@ -225,6 +250,13 @@ class Guardian(_PBSProtocol):
             return 0, "a_priority" if key == "a" else None
         check(state["plan_sha"] == sha(root / "plan.json") and state["identity"] == plan["identity"]
               and state["status"] in {"OPEN", "READY", *END}, "unbound sibling status")
+        if state.get("slots"):
+            for candidate in state["slots"].values():
+                if not candidate.get("id") or candidate["id"] not in live:
+                    return 0, "sibling_submission_unresolved"
+                pbs.validate(candidate, live[candidate["id"]])
+            if state["status"] == "READY":
+                return plan["reserve_bytes"], None
         if key == "a" and state["status"] in ("READY", "BLOCKED"):
             return 0, "a_priority"
         if state["status"] == "OPEN":
@@ -308,24 +340,40 @@ class Guardian(_PBSProtocol):
                 return dict(reason="submitted", queue=queue, **info)
             return dict(reason="no_eligible_queue", **info)
 
+    def tick(self):
+        if not self.flexible:
+            return super().tick()
+        from .flex import tick
+        return tick(self)
+
     def terminal(self, state, row, req):
         job = state["job"]
         folder = Path(job["folder"])
         stage = state["stage"]
         if job["queue"] == "spot":
             event(self.log, "SPOT_TERMINAL", job_id=job["id"], arm=self.arm, stage=stage,
-                  nodes=self.nodes, walltime=(row.get("resources_used") or {}).get("walltime"),
-                  requested_ceiling=str(pbs.RATE * self.nodes * self.hours))
+                  nodes=req.get("nodes", self.nodes), walltime=(row.get("resources_used") or {}).get("walltime"),
+                  requested_ceiling=str(pbs.RATE * req.get("nodes", self.nodes) * self.hours))
         report = dict(stage=stage, folder=str(folder), job=job, plan_sha=self.plan_sha,
                       start=req["start"], limit=req["limit"], pbs=job["observation"], **stamp())
         try:
-            reason = classify(job, row, req)
+            result = read(folder / "result.json") or {}
+            handoff = self.flexible and result.get("handoff_to_nodes") == 2
+            if handoff:
+                check(stage == "train" and req["nodes"] == 1
+                      and req["start"] < result["step"] < req["limit"]
+                      and read(folder/"handoff.json") == dict(identity=req["identity"],
+                          attempt=folder.name, from_nodes=1, to_nodes=2), "unbound handoff")
+            limit = result["step"] if handoff else req["limit"]
+            reason = classify(job, row, dict(req, limit=limit))
             step = self.latest()
             check(valid_start(stage, step) and req["start"] <= step,
                   "checkpoint rollback or unapproved recovery step")
             if reason == "PASS":
-                check(step == (0 if stage == "probe" else req["limit"]), "missing terminal checkpoint")
+                check(step == (0 if stage == "probe" else limit), "missing terminal checkpoint")
                 self.runtime.verify_pass(req)
+                if handoff:
+                    reason = "HANDOFF"
                 if stage == "probe":
                     _tau(read(folder / "result.json"))
                 report["result_sha"] = sha(folder / "result.json")
@@ -346,6 +394,9 @@ class Guardian(_PBSProtocol):
                 state["status"] = "DONE"
             else:
                 state.update(status="READY", stage=NEXT[stage])
+        elif report["reason"] == "HANDOFF":
+            state.pop("job")
+            state.update(status="READY", consecutive=0)
         elif report["reason"].startswith("EXTERNAL_"):
             if state["checkpoint"] > req["start"]:
                 state["consecutive"] = 0

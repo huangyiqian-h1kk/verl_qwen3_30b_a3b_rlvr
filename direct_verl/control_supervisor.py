@@ -85,7 +85,9 @@ class Supervisor:
             self.reap()
             state = self.guardian.load()
             summary["status"] = state["status"]
-            if not summary["stopped"] and state["status"] not in ("DONE", "BLOCKED"):
+            if not summary["stopped"] and (state["status"] not in ("DONE", "BLOCKED") or state.get("slots")):
+                if state["status"] in ("DONE", "BLOCKED"):
+                    summary["status"]="DRAINING"
                 snapshot = self.snapshot()
                 if (snapshot["recoverable"] and not self.child and
                         (self.recent_launch is None or time.monotonic() - self.recent_launch > 180)):

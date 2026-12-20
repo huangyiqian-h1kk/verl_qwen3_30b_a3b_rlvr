@@ -36,21 +36,43 @@ def pins(verl_src):
 
 
 def schema(arm):
+    if arm in ("a", "b"):
+        return "direct-verl-flex-r1-v2"
     return "direct-verl-single-probe-r1-v1" if arm == "single_probe" else "direct-verl-joint-r1-v1"
 
 
-def _single_probe(m, req):
+def layouts(arm):
+    need(arm in ARMS, "Unknown Direct arm")
+    return {"single_probe": (1,), "probe": (2,)}.get(arm, (1, 2))
+
+
+def request_nodes(req):
+    allowed = layouts(req["arm"])
+    # Legacy CPU config callers and probe traces may omit the allocation.
+    # Actual flexible PBS attempts always pin it in the immutable request.
+    nodes = req.get("nodes", None if "stage" in req and req["arm"] not in PROBES else allowed[-1])
+    need(type(nodes) is int and nodes in allowed, "Invalid Direct node count")
+    return nodes
+
+
+def _single(m, req):
     from d4_mopd.config import compose as base
-    need((req["start"], req["limit"], req["tau"]) == (0, 2, None),
-         "The isolated single-node probe must start from base and stop after two updates")
-    c = base(m, "direct_probe", req["root"], qualification=False, execution_profile=phase_runtime.PROFILE)
+    arm = req["arm"]
+    if arm == "single_probe":
+        need((req["start"], req["limit"], req["tau"]) == (0, 2, None),
+             "The isolated single-node probe must start from base and stop after two updates")
+        arm = "probe"
+    c = base(m, "direct_" + arm, req["root"], qualification=False, execution_profile=phase_runtime.PROFILE)
+    c.trainer.save_freq = 4 if req["limit"] <= 8 else 5
     c.trainer.validation_data_dir = str(Path(req["folder"]) / "validation_generations")
     c.mopd.update(dict(identity=req["identity"], control_root=req["root"], upstream=req["upstream"],
-                       sampler_identity=req["sampler_identity"], segment_start=0, segment_limit=2))
+                       sampler_identity=req["sampler_identity"], segment_start=req["start"],
+                       segment_limit=req["limit"]))
     actor, roll = c.actor_rollout_ref.actor, c.actor_rollout_ref.rollout
     mg = actor.megatron
     need(phase_runtime.is_phased_config(c) and c.trainer.nnodes == 1 and c.trainer.n_gpus_per_node == 8
-         and c.trainer.total_training_steps == 200 and not c.data.mopd_qualification
+         and c.trainer.total_training_steps == 200 and c.trainer.test_freq == 10
+         and not c.data.mopd_qualification
          and c.data.dataloader_num_workers == 0 and c.distillation.enabled
          and c.distillation.teacher_key == "data_source"
          and all(c.distillation.teacher_models[d].inference.tensor_model_parallel_size == 2
@@ -74,9 +96,8 @@ def _single_probe(m, req):
 def compose(m, req):
     # The single-node diagnostic replays the very same probe draws. Its PBS
     # identity, run directory and receipts remain independent of the joint run.
-    single = req["arm"] == "single_probe"
-    c = _single_probe(m, req) if single else joint.compose(m, req)
-    arm = "probe" if single else req["arm"]
+    c = _single(m, req) if request_nodes(req) == 1 else joint.compose(m, req)
+    arm = "probe" if req["arm"] in PROBES else req["arm"]
     c.mopd.arm = "direct_" + arm
     c.trainer.experiment_name = "direct_" + req["arm"]
     c.trainer.project_name = "0390_direct_influence"
@@ -95,7 +116,7 @@ def compose(m, req):
 
 
 def roots(base, arm="probe"):
-    names = ("single_probe",) if arm == "single_probe" else JOINT_ARMS
+    names = {"single_probe": ("single_probe",), "probe": JOINT_ARMS}.get(arm, ARMS)
     return {a + "_root": str(base / a) for a in names}
 
 
@@ -104,7 +125,6 @@ def binding(root, arm):
         return dict(tau=None, probe_result_sha=None)
     from .control import probe_binding
     p = root.parent / "probe"
-    need(read(p / "plan.json")["release"] == str(RELEASE), "Foreign diagnostic release")
     b = probe_binding(p)
     need(math.isfinite(b["tau"]) and b["tau"] > 0, "Missing measured scale")
     return b
@@ -130,11 +150,47 @@ def verify_plan(root, plan):
          receipt["replay"]["sampler_identity"] == plan["sampler_identity"] and
          receipt["reward"]["status"] == "PASS" and receipt["pins"] == pins(plan["verl_src"]),
          "Missing bound preflight")
-    need(all(plan[k] == v for k,v in binding(root,arm).items()), "Calibration changed")
+    if arm not in PROBES:
+        from .calibration import validate_training
+        validate_layouts(receipt["configs"])
+        validate_training(plan)
+    else:
+        need(all(plan[k] == v for k,v in binding(root,arm).items()), "Calibration changed")
+
+
+def validate_layouts(configs):
+    expected = {f"{n}n_{limit}" for n in (1, 2) for limit in (4, 8, 200)}
+    need(set(configs) == expected and len({c["recipe"] for c in configs.values()}) == 1
+         and all(c["student_gpus"] == c["teacher_gpus"] == 8 and c["optimizer_updates_per_rollout_batch"] == 1
+                 for c in configs.values()), "Single and joint native actor/optimizer configurations diverged")
+
+
+def validate_configs(m, registration, root):
+    from d4_mopd.preflight import validate_native_config
+    from omegaconf import OmegaConf
+    arm = registration["arm"]
+    configs = {}
+    for nodes in layouts(arm):
+        with nullcontext() if nodes == 1 else topology.install():
+            for start, limit in (((0,2),) if arm in PROBES else ((0,4),(4,8),(8,200))):
+                key = str(limit) if arm in PROBES else f"{nodes}n_{limit}"
+                r = dict(registration, nodes=nodes, start=start, limit=limit, folder=str(root / f"cpu_config_{key}"))
+                c = compose(m, r)
+                configs[key] = validate_native_config(c)
+                if arm not in PROBES:
+                    # Only rollout placement, orchestration and the sync backend may vary.
+                    configs[key]["recipe"] = digest({
+                        k: OmegaConf.to_container(v, resolve=True) for k, v in (
+                            ("actor", c.actor_rollout_ref.actor), ("model", c.actor_rollout_ref.model),
+                            ("data", c.data), ("distillation", c.distillation))})
+                OmegaConf.save(c, root / f"cpu_config_{key}.yaml")
+    if arm not in PROBES:
+        validate_layouts(configs)
+    return configs
 
 
 def prepare(root, manifest, upstream, peer):
-    from d4_mopd.preflight import environment, native_abi, require_native_abi, validate_native_config
+    from d4_mopd.preflight import environment, native_abi, require_native_abi
     from d4_mopd.cpu_replay import compiler_runtime
     from .preflight import replay
     from .reward import preflight
@@ -175,22 +231,15 @@ def prepare(root, manifest, upstream, peer):
     from verl.checkpoint_engine import CheckpointEngineRegistry
     from d4_mopd.batch_contract import probe
     from .trainer import Runner
-    from omegaconf import OmegaConf
-    if single:
+    if 1 in layouts(arm):
         need(CheckpointEngineRegistry.get("naive") is not None, "Missing native checkpoint engine")
         phase_runtime._load_adapters()
-    else:
+    if 2 in layouts(arm):
         from d3_verl.weight_sync import _remote_group
         from verl.checkpoint_engine.base import RayWorkerGroup, RayClassWithInitArgs, _worker_cls
         need(CheckpointEngineRegistry.get("nccl") is not None, "Missing NCCL checkpoint engine")
     contract = probe()
-    configs = {}
-    with nullcontext() if single else topology.install():
-        for start, limit in (((0,2),) if arm in PROBES else ((0,4),(4,8),(8,200))):
-            r = dict(registration, start=start, limit=limit, folder=str(root / f"cpu_config_{limit}"))
-            c = compose(m, r)
-            configs[str(limit)] = validate_native_config(c)
-            OmegaConf.save(c, root / f"cpu_config_{limit}.yaml")
+    configs = validate_configs(m, registration, root)
     need(compiler_runtime()[1] == runtime, "Compiler runtime changed during replay")
     write(root / "cpu_preflight.json", dict(status="PASS", identity=registration["identity"],
           at_utc=now(), versions=versions, runtime=runtime, abi=abi, configs=configs,

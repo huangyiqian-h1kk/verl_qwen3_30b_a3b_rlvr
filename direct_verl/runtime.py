@@ -5,10 +5,9 @@ import os
 from pathlib import Path
 import time
 
-from d4_teachers.common import need, now, read, write
+from d4_teachers.common import file_sha, need, now, read, write
 from . import PROBES
-from .control_worker import nodes_for_arm
-from .plan import compose, prepare, verify_plan
+from .plan import compose, prepare, request_nodes, verify_plan
 from .receipts import latest, verify_pass
 
 
@@ -48,7 +47,7 @@ def _execute(req, root, folder):
                                       "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
     ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars":env})
     try:
-        expected_nodes = nodes_for_arm(req["arm"])
+        expected_nodes = request_nodes(req)
         deadline = time.monotonic()+900
         while time.monotonic()<deadline:
             nodes = [n for n in ray.nodes() if n["Alive"]]
@@ -62,11 +61,14 @@ def _execute(req, root, folder):
             need(proof["status"] == "PASS" and proof["identity"] == m["identity"] and
                  proof["versions"] == read(root / "cpu_preflight.json")["versions"], "GPU preflight missing")
         run_ppo(cfg, Runner)
-        result = dict(status="PASS", identity=req["identity"], step=req["limit"], start=req["start"],
+        driver = read(folder / "driver_done.json")
+        result = dict(status="PASS", identity=req["identity"], step=driver["step"], start=req["start"],
                       at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
+        if "handoff_to_nodes" in driver:
+            result["handoff_to_nodes"] = driver["handoff_to_nodes"]
         if req["arm"] in PROBES:
             result["tau"] = read(folder / "update_2.json")["direct"]["probe_tau"]
-        if req["limit"] == 200:
+        if result["step"] == 200:
             result["selection"] = read(root / "best_validation.json")
         write(folder / "result.json", result)
     finally:
@@ -87,12 +89,16 @@ def main():
     root, folder = Path(req["root"]), Path(req["folder"])
     plan = read(root / "plan.json")
     verify_plan(root, plan)
+    owner = read(folder / "owner.json")
     need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
-         os.environ["PBS_JOBID"] == read(folder / "owner.json")["id"] and
+         os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
+    if req["arm"] not in PROBES:
+        from .calibration import eligible
+        need(request_nodes(req) in eligible(root.parent), "Requested Direct layout has not passed its GPU probe")
     if a.action == "gpu-node":
         from d4_mopd.preflight import gpu_node
-        need(a.rank in range(nodes_for_arm(req["arm"])), "GPU rank outside allocation")
+        need(a.rank in range(request_nodes(req)), "GPU rank outside allocation")
         gpu_node(req["manifest"], folder, a.rank)
     else:
         execute(req)

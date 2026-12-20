@@ -1,6 +1,6 @@
 # Direct Influence on verl
 
-Direct A and B each train from the same frozen student, using independent checkpoints. The two-node generation pool has four student TP4 replicas. Actor updates use eight GPUs on node A. The four frozen TP2 teachers use node B while the other two student replicas sleep. Every update uses 2,048 prompts, one completion per prompt and the original 65,536-token context. The actor trains once per batch with K1/GPG and the original clipping and aggregation settings.
+Direct A and B each train from the same frozen student, using independent checkpoints. On one node the eight GPUs alternate between two TP4 rollout replicas, four TP2 teachers and training. The two-node generation pool has four student TP4 replicas. Actor updates use eight GPUs on node A. The four frozen TP2 teachers use node B while the other two student replicas sleep. Every update uses 2,048 prompts, one completion per prompt and the original 65,536-token context. The actor trains once per batch with K1/GPG and the original clipping and aggregation settings.
 
 ## Signal and controller
 
@@ -13,11 +13,12 @@ The eight actor ranks compute h as the gradient of this negative reward objectiv
 
 ## Qualification and recovery
 
-Register only the isolated probe first. Run the campaign process from the immutable release with the absolute parent directory and the exact probe identity. The control process records decisions and commands in events.jsonl and below each arm's guardian and attempts directories.
+Launch single_probe and probe under separate guardians. Each diagnostic checks one GPU layout. Run direct_verl.campaign --flex with the absolute parent directory and the verified training release. The first accepted diagnostic fixes the A scale for this campaign. A later PASS adds a verified layout without changing the scale. The control process records decisions and commands in events.jsonl and below each arm's guardian and attempts directories.
 
 1. The probe creates nonempty Adam state with one ordinary update. Its second draw uses 939/475/369/265. Compare native, repeated, delayed-Adam, grouped and full Direct gradients on the same inputs. Measure repeat and split variation. The denominator floor equals max(10 × repeat max error, 0.5 × max split difference). This is a calibration heuristic from training samples. No diagnostic checkpoint is eligible for training.
 2. After a verified terminal probe, register A and B with their own real-data CPU checks. Each arm independently runs full updates 1–4, reloads in a fresh job for 5–8, then continues in place through 200 after passing both stages. Check validation at 0 and every 10 steps. Save every 5 during long training, keeping the latest two and best. No automatic held-out evaluation.
 3. Automatic retries require verified external termination. Unknown PBS responses stay bound to their original intent. Check failures and GPU logs before recovery. A STOP file at campaign or arm level prevents new submissions. It does not issue qdel.
-4. Request two nodes per job. Probe prefers Reserved, A prefers SPOT, and B uses Reserved. Recheck account slots, point ceiling and storage before submission, including other running and queued work. Do not submit an untracked second copy or import checkpoints from another method.
+4. Queue a single-node slot first and the joint two-node slot alongside it as each layout qualifies. Let PBS manage capacity. A prefers SPOT for the single and Reserved for the pair. B uses Reserved. Check the point ceiling and storage across all work. Preserve each submission intent until its exact PBS ID is confirmed.
+5. A slot's script fixes its layout and arm. Only the guardian can assign the current stage and latest complete checkpoint. A ready pair takes priority. Cancel only a verified unused single candidate after fencing startup under the same lock. An existing single writer finishes its 4/8 segment or the next scheduled training save and weight sync. The pair waits for terminal evidence and release of both locks, which can use allocation time. A stale successor cannot request a handoff. Resume pending validation before the next draw.
 
 CPU preflight uses real training rows and known verifier answers but simulated signed signals. Only a valid terminal GPU diagnostic and fresh 4+4 qualification establish training eligibility. Measure actual throughput, memory and curriculum behavior from accepted attempt records.

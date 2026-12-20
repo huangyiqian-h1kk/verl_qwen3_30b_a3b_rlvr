@@ -10,7 +10,7 @@ from d4_mopd import DOMAINS, checkpoints
 from d4_mopd.metrics import SELECTION_KEY
 from d4_teachers.common import digest, need, read
 from . import PROBES
-from .control_worker import nodes_for_arm
+from .plan import request_nodes
 
 
 def _finite(values):
@@ -57,6 +57,23 @@ def latest(root, plan):
     return step
 
 
+def handoff_ready(req, step):
+    """Only the current single-node writer can relinquish a fresh native save."""
+    if not (req["arm"] in ("a", "b") and req.get("stage") == "train" and request_nodes(req) == 1
+            and type(step) is int and 8 <= req["start"] < step < req["limit"] == 200 and step % 5 == 0):
+        return False
+    folder, root = Path(req["folder"]), Path(req["root"])
+    signal = folder / "handoff.json"
+    if not signal.is_file() or read(signal) != dict(identity=req["identity"], attempt=folder.name,
+                                                    from_nodes=1, to_nodes=2):
+        return False
+    need(folder.parent == root / "attempts" and latest(root, req) == step, "Missing handoff checkpoint")
+    proof = boundary(root, req, step)
+    need(proof["source_attempt"] == folder.name and proof["loaded_step"] == req["start"],
+         "Foreign handoff checkpoint")
+    return True
+
+
 def check_update(folder, req, step, previous):
     folder = Path(folder)
     record = read(folder / f"update_{step}.json")
@@ -98,24 +115,40 @@ def check_update(folder, req, step, previous):
     return obs["next_ratios"]
 
 
-def _verify_single_generation(folder, identity):
-    """Check the two native phase cycles and all three version handoffs."""
+def _verify_single_generation(folder, req, sync_end):
+    """Check the native phase order and all student versions on one node."""
+    identity, start, end = req["identity"], req["start"], req["limit"]
+    last = end if sync_end is None else sync_end
+    need(last == end or (last == end - 1 and end in (4, 8) and start == end - 4),
+         "Invalid single-node sync boundary")
     events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
-    need(not any(e["event"] == "ERROR" or e["stage"].startswith("joint_") for e in events),
-         "Failed or foreign single-node trace")
+    for e in events:
+        # An interrupted allocation may have saved the final update, then lost
+        # just its final sync. A fresh allocation must prove that version.
+        lost_sync = last < end and e["stage"] == "student_weight_sync" and e.get("step") == end
+        need(not e["stage"].startswith("joint_") and (lost_sync or e["event"] != "ERROR"),
+             "Failed or foreign single-node trace")
     finished = [e for e in events if e["event"] == "FINISH"]
     for phase in ("teacher_init", "teacher_initial_sleep"):
         need(Counter(e["teacher"] for e in finished if e["stage"] == phase) == Counter(DOMAINS),
              "Incomplete single-node teacher initialization")
-    expected = [("student_weight_sync", 0)]
-    for step in (1, 2):
+    expected = [("student_weight_sync", start)]
+    for step in range(start + 1, end + 1):
         expected.extend((name, None) for name in ("student_generation", "student_sleep", "teachers_wake",
                                                  "teacher_scoring", "teachers_sleep"))
         expected.extend((name, step) for name in ("training_verifier", "student_update", "student_weight_sync"))
-    actual = [(e["stage"], e.get("step")) for e in finished
-              if e["stage"] not in ("teacher_init", "teacher_initial_sleep")]
+    actual = []
+    for e in finished:
+        stage = e["stage"]
+        if stage == "validation_generation":
+            need(req["arm"] not in PROBES and actual and actual[-1][0] == "student_weight_sync"
+                 and actual[-1][1] % 10 == 0, "Unexpected single-node validation")
+        elif stage not in ("teacher_init", "teacher_initial_sleep"):
+            actual.append((stage, e.get("step")))
+    if last < end and actual == expected[:-1]:
+        expected.pop()
     need(actual == expected, "Missing or out-of-order single-node phases")
-    for step in range(3):
+    for step in range(start, last + 1):
         sync = read(folder / f"sync_{step}.json")
         need(sync["status"] == "PASS" and sync["identity"] == identity and sync["step"] == step
              and sync["replicas"] == 2 and sync["versions"] == [[0, step], [1, step]],
@@ -124,9 +157,10 @@ def _verify_single_generation(folder, identity):
 
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    if req["arm"] == "single_probe":
-        need((start, end, sync_end) == (0, 2, None), "Invalid single-node diagnostic segment")
-        _verify_single_generation(folder, req["identity"])
+    if request_nodes(req) == 1:
+        if req["arm"] == "single_probe":
+            need((start, end, sync_end) == (0, 2, None), "Invalid single-node diagnostic segment")
+        _verify_single_generation(folder, req, sync_end)
     else:
         verify_generation(folder, req["identity"], start, end, sync_end=sync_end)
     previous = dict.fromkeys(DOMAINS, .25) if start == 0 else read(folder / "curriculum_resume.json")["ratios"]
@@ -138,15 +172,20 @@ def verify_pass(req):
     root, folder = Path(req["root"]), Path(req["folder"])
     identity, start, end = req["identity"], req["start"], req["limit"]
     result, driver = read(folder / "result.json"), read(folder / "driver_done.json")
+    handoff = "handoff_to_nodes" in result or "handoff_to_nodes" in driver
+    if handoff:
+        need(result.get("handoff_to_nodes") == driver.get("handoff_to_nodes") == 2 and
+             handoff_ready(req, result["step"]), "Unverified single-node handoff")
+        end = result["step"]
     resume, replay = read(folder / "resume.json"), read(folder / "curriculum_resume.json")
     need(result["status"] == "PASS" and result["step"] == driver["step"] == end
          and identity == result["identity"] == resume["identity"] == replay["identity"] == driver["identity"]
          and resume["step"] == replay["step"] == driver["start"] == start
          and resume["model_optimizer_scheduler_rng_and_loader"] is bool(start), "Incomplete restore evidence")
     nodes = result["physical_gpu_memory"]["nodes"]
-    need(len(nodes) == nodes_for_arm(req["arm"]) and all(len(n["devices"]) == 8 for n in nodes),
+    need(len(nodes) == request_nodes(req) and all(len(n["devices"]) == 8 for n in nodes),
          "Missing GPU telemetry")
-    verify_trace(folder, req)
+    verify_trace(folder, dict(req, limit=end))
     if req["arm"] in PROBES:
         measured = read(folder / "update_2.json")["direct"]
         need(start == 0 and end == 2 and latest(root,req) == 0 and
@@ -173,7 +212,9 @@ def verify_pass(req):
             need(prior["source_attempt"] != proof["source_attempt"] and
                  read(original / "curriculum_resume.json")["sampler"] == prior["sampler"]["sha256"],
                  "Fourth-step restart did not restore the original sampler")
-    for step in range(0, end+1, 10):
+    # The pinned trainer saves and syncs before validation. On handoff, the
+    # incoming process must validate a 10n boundary before its first draw.
+    for step in range(0, end if handoff else end+1, 10):
         evaluation = read(root / "validation" / f"step_{step}.json")
         need(evaluation["identity"] == identity and evaluation["status"] == "PASS" and
              evaluation["step"] == step and evaluation["arm"] == "direct_" + req["arm"] and

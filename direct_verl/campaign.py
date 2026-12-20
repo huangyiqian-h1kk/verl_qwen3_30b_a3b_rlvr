@@ -16,6 +16,7 @@ import uuid
 from d3_mopd.pbs import active, check, event, lock, now, read, write
 from .control import Guardian, probe_binding
 from .control_worker import RELEASE, command, process
+from . import calibration
 
 
 def permitted(base, root):
@@ -38,7 +39,7 @@ def spawn(g, log):
         # which is separately protected against duplicate launches by run.lock.
         g.verify()
         state = g.load()
-        if state["status"] in ("BLOCKED", "DONE"):
+        if state["status"] in ("BLOCKED", "DONE") and not state.get("slots"):
             return state["status"]
         token = uuid.uuid4().hex
         output = directory / f"supervisor-{token}.log"
@@ -64,20 +65,24 @@ def spawn(g, log):
 
 
 def prepare_arm(probe, arm, log):
+    probe.verify()
+    probe.load()
+    bound = probe_binding(probe.root)
+    prepare(probe.root.parent, probe.plan, arm, log, bound)
+
+
+def prepare(base, source, arm, log, bound):
     """Produce an independent receipt with the measured scale and original data."""
     check(arm in ("a", "b"), "Invalid training arm")
-    root = probe.root.parent / arm
+    root = base / arm
     with lock(root / "prepare.lock"):
         if (root / "plan.json").exists():
             return
         check(permitted(root.parent, root) and not (root / "attempts").exists(), "Existing or stopped arm")
-        probe.verify()
-        probe.load()
-        bound = probe_binding(probe.root)
-        argv = ["bash", "d4_mopd/cpu_replay.sh", probe.plan["python"], "-B", "-s", "-E", "-u",
+        argv = ["bash", "d4_mopd/cpu_replay.sh", source["python"], "-B", "-s", "-E", "-u",
                 "-m", "direct_verl.runtime", "prepare", "--root", str(root),
-                "--manifest", probe.plan["manifest"], "--upstream", probe.plan["upstream"],
-                "--peer", probe.plan["peer_root"]]
+                "--manifest", source["manifest"], "--upstream", source["upstream"],
+                "--peer", source["peer_root"]]
         output = root / ("prepare-" + uuid.uuid4().hex + ".log")
         event(log, "PREPARE_START", arm=arm, argv=argv, cwd=str(RELEASE), binding=bound, output=str(output))
         with output.open("xb") as stream:
@@ -141,10 +146,67 @@ def run(base, expected):
             raise
 
 
+def flex_cycle(base, log):
+    states = {}
+    for arm in calibration.LAYOUTS:
+        status = read(base/arm/"guardian"/"state.json") or {}
+        states[arm] = status.get("status","PENDING")
+    bound = calibration.choose(base)
+    if not bound:
+        return ("BLOCKED" if set(states.values()) == {"BLOCKED"} else "DIAGNOSTICS"), states
+    frozen = read(base/calibration.FILE)
+    source = read(base/frozen["arm"]/"plan.json")
+    for arm in ("a","b"):
+        root = base/arm
+        if not permitted(base,root):
+            states[arm]="STOPPED"
+            continue
+        if not (root/"plan.json").exists():
+            write(base/"campaign.json",dict(status="PREPARING",arm=arm,stages=states,
+                                           revision=RELEASE.name,**process()))
+            prepare(base,source,arm,log,bound)
+        g=Guardian(root)
+        check(g.flexible and all(g.plan[k]==v for k,v in bound.items()),"Unbound flex arm")
+        item=g.load()
+        states[arm]=item["status"]
+        if item["status"] not in ("BLOCKED","DONE") or item.get("slots"):
+            spawn(g,log)
+            if item.get("slots") and item["status"] in ("BLOCKED","DONE"):
+                states[arm]="DRAINING"
+    if all(states[a] in ("BLOCKED","DONE","STOPPED") for a in ("a","b")):
+        return ("DONE" if states["a"]==states["b"]=="DONE" else "HALTED"),states
+    return "RUNNING", states
+
+
+def flexible(base):
+    base=Path(base).resolve(strict=True)
+    log=base/"events.jsonl"
+    with lock(base/"campaign.lock"):
+        event(log,"FLEX_START",argv=sys.argv,revision=RELEASE.name,host=socket.gethostname(),pid=os.getpid())
+        while not (base/"STOP").exists():
+            try:
+                status,states=flex_cycle(base,log)
+                write(base/"campaign.json",dict(status=status,stages=states,revision=RELEASE.name,**process()))
+                if status in ("HALTED","BLOCKED","DONE"):
+                    return
+            except Exception as exc:
+                event(log,"FLEX_ERROR", error=repr(exc))
+                write(base/"campaign.json",dict(status="ERROR",error=repr(exc),revision=RELEASE.name,**process()))
+                # Preserve the failure and any preflight evidence for inspection.
+                return
+            time.sleep(40)
+        write(base/"campaign.json",dict(status="STOPPED",revision=RELEASE.name,**process()))
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--probe-identity", required=True)
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--probe-identity")
+    mode.add_argument("--flex", action="store_true")
     args = parser.parse_args()
-    run(args.base, args.probe_identity)
+    if args.flex:
+        flexible(args.base)
+    else:
+        run(args.base, args.probe_identity)
