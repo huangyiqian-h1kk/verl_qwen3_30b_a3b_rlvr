@@ -149,8 +149,10 @@ def bank(shards):
 
 
 @torch.no_grad()
-def snapshot(shards):
-    out = bank(shards)
+def snapshot(shards, *, device="cpu"):
+    # Allocate at the destination. CPU staging of the diagnostic GPU reference
+    # would add another full optimizer-sized allocation to host memory.
+    out = torch.empty(sum(s.n for s in shards), device=device, dtype=torch.float32)
     for shard, local, flat in blocks(shards):
         out[flat].copy_(shard.grad[local])
     return out

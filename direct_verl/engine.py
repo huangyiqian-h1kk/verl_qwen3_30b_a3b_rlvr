@@ -183,16 +183,34 @@ def _append_output(target, output):
 
 
 def _memory_guard(shards, probe):
-    # On probe entry Adam is on device. At peak the host simultaneously
-    # holds the three offloaded Adam tensors, native and grouped snapshots,
-    # h and the merged gradient. The moment check later needs just 4 banks.
+    # Three parked Adam tensors + h + merged. Prefer keeping both comparison
+    # snapshots on the host if all seven fit. The Adam check needs four.
     host = torch.tensor(sum(s.n for s in shards)*4, dtype=torch.int64, device="cuda")
     all_ranks = int(sum_world(host).item())
     available = torch.tensor(psutil.virtual_memory().available, dtype=torch.int64, device="cuda")
     dist.all_reduce(available, op=dist.ReduceOp.MIN)
-    reserve = all_ranks * (7 if probe else 2) + 48 * GIB
+    gpu_refs = probe and available.item() < all_ranks * 7 + 48 * GIB
+    banks = (5 if gpu_refs else 7) if probe else 2
+    reserve = all_ranks * banks + 48 * GIB
     require(available.item() >= reserve, f"host RAM {available.item()} below {reserve} bytes")
-    return dict(bank_bytes_per_node=all_ranks, host_available_gib=available.item()/GIB)
+    result = dict(bank_bytes_per_node=all_ranks, host_available_gib=available.item()/GIB)
+    if probe:
+        result.update(probe_gpu_references=int(gpu_refs), probe_host_banks=banks)
+    return result
+
+
+def _reference_guard(native, delayed_peak_gib):
+    # After parking Adam, budget BOTH local FP32 references, another backward
+    # as large as the full delayed pass, plus 8 GiB for scheduling variation.
+    # Shard sizes and competing processes can differ across pipeline ranks.
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    transient = max(0, int(delayed_peak_gib * GIB) - torch.cuda.memory_allocated())
+    required = 2 * native.numel() * native.element_size() + transient + 8 * GIB
+    margin = torch.tensor(free - required, dtype=torch.int64, device="cuda")
+    dist.all_reduce(margin, op=dist.ReduceOp.MIN)
+    require(margin.item() >= 0, f"insufficient GPU space for probe references, margin {margin.item()} bytes")
+    return margin.item() / GIB
 
 
 class ActorUpdate:
@@ -293,10 +311,16 @@ class ActorUpdate:
             self._backward(data, self.loss)
             self.details["delayed_relative"] = squared_norm(self.shards, native)[1]
         require(native_state.same(), "Adam movement changed RNG")
+        refs_on_gpu = self.details["probe_gpu_references"]
+        if refs_on_gpu:
+            with self.clock.phase("probe_refs_in"):
+                self.details["probe_ref_min_margin_gib"] = _reference_guard(
+                    native, self.clock.stats["delayed"][1])
+                native = native.to(self.shards[0].grad.device)
         initial.restore()
         self._grouped(data, counts, "grouped", reward=False)
         self.details["merged_relative"] = squared_norm(self.shards, native)[1]
-        grouped = snapshot(self.shards)
+        grouped = snapshot(self.shards, device=native.device)
         grouped_state = RNG(self.tracker)
         halves = []
         for side in (0, 1):
@@ -310,7 +334,7 @@ class ActorUpdate:
         self.details["direct_vs_merged_relative"] = squared_norm(self.shards, grouped)[1]
         require(grouped_state.same(), "extra reward pass polluted training RNG")
         del grouped
-        repeated = snapshot(self.shards)
+        repeated = snapshot(self.shards, device=native.device)
         initial.restore()
         output, influence = self._grouped(data, counts, "direct")
         self.details["direct_repeat_relative"] = squared_norm(self.shards, repeated)[1]
@@ -321,6 +345,12 @@ class ActorUpdate:
         self.details["rng_verified"] = 1
         self.details["gradient_tolerance"] = check_gradient_noise(self.details)
         self.details.update(calibration(first, influence, *halves))
+        if refs_on_gpu:
+            # Keep both reference lifetimes completely disjoint from Adam
+            # reload. Its comparison later streams the host snapshot in blocks.
+            with self.clock.phase("probe_refs_out"):
+                native = native.cpu()
+                torch.cuda.empty_cache()
         return output, influence, native
 
     def train(self, data, loss_function):

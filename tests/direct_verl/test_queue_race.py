@@ -75,9 +75,10 @@ def pair(tmp_path, monkeypatch):
     recipe = race.calibration.recipe
     monkeypatch.setattr(recipe, "sources", lambda: "shadow-code")
 
-    def setup(arm="single_probe", **spot_changes):
+    def setup(arm="single_probe", *, repair=False, **spot_changes):
+        root_base = base / "repair_v1" if repair else base
         def setup_job(shadow):
-            root = (base / "spot" if shadow else base) / arm
+            root = (root_base / "spot" if shadow else root_base) / arm
             f = root / "attempts" / "candidate"
             jid = "123.pbs1" if shadow else "122.pbs1"
             queue = "spot" if shadow else "reserved"
@@ -86,8 +87,9 @@ def pair(tmp_path, monkeypatch):
             plan = {k: k for k in (*race.calibration.COMMON, "sampler_identity")}
             plan.update(root=str(root), arm=arm, python="/python", identity=queue, revision=revision,
                         release=str(recipe.RELEASE), sources=code)
-            if shadow:
+            if shadow or repair:
                 plan.update(revision=recipe.RELEASE.name, sources=recipe.sources())
+            if shadow:
                 plan.update(spot_changes)
             write(root / "plan.json", plan)
             req = dict(plan, plan_sha=sha(root / "plan.json"), queue=queue, stage="probe", job_name=name,
@@ -107,7 +109,7 @@ def pair(tmp_path, monkeypatch):
 
         r, s = setup_job(False), setup_job(True)
         def step(**policy):
-            return race.step(base, arm, client, policy)
+            return race.step(root_base, arm, client, policy)
 
         return r, s, client, step
     return setup
@@ -116,6 +118,38 @@ def pair(tmp_path, monkeypatch):
 def ready(spot):
     spot.row["job_state"] = "R"
     write(spot.f / "spot_ready.json", dict(spot.binding, **stamp()))
+
+
+def test_repaired_race_is_single_only_with_parent_stop(pair):
+    from direct_verl.control import _stopped
+    r,s,client,step = pair(repair=True)
+    root = r.root.parent
+    assert race.race_arms(root) == ("single_probe",)
+    assert race.bound(r.root, "single_probe", False)[1]["id"] == r.jid
+    assert step(overlap="progress") == "wait"
+    with pytest.raises((pbs.Unknown, RuntimeError)):
+        race.step(root, "probe", client, {})
+    write(root.parent/"STOP", {"operator":True})
+    ready(s)
+    assert step(overlap="progress") == "operator_stop"
+    assert _stopped(r.root) and _stopped(s.root) and not client.cancelled
+
+
+def test_repaired_race_rejects_another_release(pair,monkeypatch):
+    r,s,client,step = pair(repair=True)
+    monkeypatch.setattr(race.calibration.recipe, "sources", lambda: "changed")
+    with pytest.raises((pbs.Unknown, RuntimeError), match="wrong single repair release"):
+        step(overlap="progress")
+    assert not client.cancelled
+
+
+def test_repaired_reserved_can_proceed_without_waiting_for_dual(pair):
+    r,s,client,step = pair(repair=True)
+    r.row["job_state"] = "R"
+    ready(s)
+    assert step(overlap="progress") == "retire_spot"
+    assert client.cancelled == [] and not (r.root/"STOP").exists()
+    assert race.stopped_by_us(s.root, s.job)
 
 
 @pytest.mark.parametrize("arm", ["single_probe", "probe"])

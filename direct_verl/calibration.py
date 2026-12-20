@@ -12,10 +12,16 @@ PROBE_RELEASES = {
     "fc2aebd0aa4d32594a36723f85323cc8f7ecd3f6":
         "5cbe74b3ef753b4dbe37a37a2dc98253a524556a1b8dc808f56fa70fb58214db",
 }
+LEGACY_SPOT_RELEASES = {
+    "b6985b7bea2ca8cd9ea218180907aff19c3e4970":
+        "347ac046b7bbe44627a9b8274db54585481e99be8765bf107a0f0418f205c563",
+}
+REPAIR = "repair_v1"
 LAYOUTS = {"single_probe": 1, "probe": 2}
 # Keys are the only permitted paths relative to the shared campaign. The
 # layout name stays independent of which queue provided its GPU evidence.
-SOURCES = {**{arm: arm for arm in LAYOUTS}, **{"spot/" + arm: arm for arm in LAYOUTS}}
+SOURCES = {**{arm: arm for arm in LAYOUTS}, **{"spot/" + arm: arm for arm in LAYOUTS},
+           REPAIR + "/single_probe": "single_probe", REPAIR + "/spot/single_probe": "single_probe"}
 COMMON = ("manifest", "manifest_sha", "manifest_id", "peer_root", "upstream", "python", "verl_src")
 FILE = "flex_calibration.json"
 
@@ -37,7 +43,8 @@ def _diagnostic(base, source):
 
     check(source in SOURCES, "Unknown diagnostic source")
     arm = SOURCES[source]
-    spot = source != arm
+    spot = Path(source).parent.name == "spot"
+    repaired = source.startswith(REPAIR + "/")
     root = _canonical(base / source)
     state = read(root / "guardian" / "state.json")
     if not state or state["status"] != "DONE":
@@ -45,10 +52,14 @@ def _diagnostic(base, source):
     plan = read(root / "plan.json")
     revision = plan["revision"]
     release = _canonical(plan["release"])
-    if spot:
+    if spot and not repaired and revision in LEGACY_SPOT_RELEASES:
+        check(release == recipe.RELEASE.parent / revision
+              and plan["sources"] == LEGACY_SPOT_RELEASES[revision],
+              "Unapproved legacy SPOT diagnostic release")
+    elif spot or repaired:
         check(plan["release"] == str(recipe.RELEASE) and release == recipe.RELEASE
               and revision == recipe.RELEASE.name and plan["sources"] == recipe.sources(),
-              "Unapproved SPOT diagnostic release")
+              "Unapproved SPOT or repaired diagnostic release")
     else:
         check(revision in PROBE_RELEASES and plan["sources"] == PROBE_RELEASES[revision],
               "Unapproved Direct diagnostic release")
@@ -96,6 +107,9 @@ def _diagnostic(base, source):
     if spot:
         record.update(schema="direct-flex-calibration-v2", source=source, queue="spot",
                       grant_sha=sha(folder / "spot_grant.json"))
+    elif repaired:
+        check(request["queue"] == "reserved", "Wrong repaired diagnostic queue")
+        record.update(schema="direct-flex-calibration-v2", source=source, queue="reserved")
     check(datetime.fromisoformat(record["terminal_utc"]).tzinfo is not None, "Missing terminal timezone")
     return record, plan
 
@@ -162,6 +176,9 @@ def binding(probe_root):
     root = _canonical(probe_root)
     check(root.name in LAYOUTS, "Expected a Direct diagnostic path")
     base = root.parent.parent if root.parent.name == "spot" else root.parent
+    if base.name == REPAIR:
+        check(root.name == "single_probe", "Unknown repaired layout")
+        base = base.parent
     saved = _frozen(base)
     return _payload(saved[0]) if saved else None
 
@@ -179,5 +196,7 @@ def validate_training(plan):
     check(all(plan[k] == probe[k] for k in COMMON) and _payload(plan) == _payload(record),
           "Training inputs or scale differ from approved diagnostic")
     if "source" in record:
-        check(all(plan[k] == probe[k] for k in ("release", "revision", "sources")),
-              "SPOT diagnostic differs from training release")
+        # The old SPOT monitor can still finish its original two-node job.
+        # Its pinned scale can initialize the current reviewed training code.
+        check(plan["release"] == str(recipe.RELEASE) and plan["revision"] == recipe.RELEASE.name
+              and plan["sources"] == recipe.sources(), "Unapproved Direct training release")

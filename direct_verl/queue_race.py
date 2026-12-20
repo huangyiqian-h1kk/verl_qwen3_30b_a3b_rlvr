@@ -21,6 +21,17 @@ RUNNING = ("R","S","B")
 QUEUED = ("Q","H")
 
 
+def race_arms(base):
+    # The repaired pair owns an independent arbiter. It must never arbitrate
+    # the original two-node jobs or reuse the failed single-node attempts.
+    return ("single_probe",) if base.name == "repair_v1" else ("probe", "single_probe")
+
+
+def halted(base):
+    return ((base/"STOP").exists() or (base/"spot"/"STOP").exists()
+            or (base.name == "repair_v1" and (base.parent/"STOP").exists()))
+
+
 def choose_action(primary, secondary, *, ready, halfway, policy):
     """Decide only between two allocations of the very same diagnostic."""
     if primary == "PASS":
@@ -64,7 +75,13 @@ def bound(root,arm,shadow):
           state["identity"]==plan["identity"] and plan["arm"]==arm and plan["root"]==str(root)
           and state["plan_sha"]==sha(root/"plan.json") and state["stage"]=="probe"
           and state["checkpoint"]==0,"unbound diagnostic state")
-    if shadow:
+    base = root.parent.parent if shadow else root.parent
+    if base.name == "repair_v1":
+        check(arm == "single_probe" and (root.parent.name == "spot") == shadow
+              and plan["release"] == str(calibration.recipe.RELEASE)
+              and plan["revision"] == calibration.recipe.RELEASE.name
+              and plan["sources"] == calibration.recipe.sources(), "wrong single repair release")
+    elif shadow:
         check(plan["release"]==str(calibration.recipe.RELEASE) and
               plan["sources"]==calibration.recipe.sources(),"wrong challenger release")
     else:
@@ -139,6 +156,9 @@ def repeated_admin(root):
 
 
 def step(base,arm,client,policy):
+    check(arm in race_arms(base), "wrong layout for arbiter")
+    if halted(base):
+        return "operator_stop"
     root=base/arm
     spot=base/"spot"/arm
     log=base/"queue_race.jsonl"
@@ -193,7 +213,7 @@ def step(base,arm,client,policy):
         return "reconcile"
     if action=="grant":
         with lock(sf.parent/"gate.lock",wait=True):
-            check(stopped_by_us(root,r) and fresh(sf,s) and not writers(root)
+            check(not halted(base) and stopped_by_us(root,r) and fresh(sf,s) and not writers(root)
                   and not (spot/"STOP").exists() and not (base/"STOP").exists()
                   and (rf/"retired.json").is_file() and client.observe(s)["job_state"]=="R" and not writers(root)
                   and fresh(sf,s) and bound(spot,arm,True)[1]["id"]==s["id"],"stale handoff")
@@ -248,6 +268,8 @@ def step(base,arm,client,policy):
 
 def rearm(base,arm,client):
     """Race an externally retried diagnostic once. Never reopen an operator STOP."""
+    if arm not in race_arms(base) or halted(base):
+        return False
     root=base/arm
     spot=base/"spot"/arm
     directory=spot/"guardian"
@@ -310,17 +332,18 @@ def rearm(base,arm,client):
 
 def run(base):
     base=base.resolve(strict=True)
+    arms=race_arms(base)
     log=base/"queue_race.jsonl"
     client=pbs.PBS(log)
     with lock(base/"queue_race.lock"):
         event(log,"START_DIAGNOSTIC_RACE",worker=process(),monitor_sha=sha(Path(__file__)))
-        while not (base/"STOP").exists() and not (base/"spot"/"STOP").exists():
+        while not halted(base):
             summary={}
             policy=read(base/"preflight_race.json") or {}
             if policy.get("enabled") is not True:
                 break
             write(base/"queue_race.json",dict(status="checking",**process()))
-            for arm in ("probe","single_probe"):
+            for arm in arms:
                 try:
                     spot=base/"spot"/arm
                     if not (spot/"plan.json").is_file():
@@ -345,7 +368,7 @@ def run(base):
                 except Exception as exc:
                     summary[arm]=dict(error=repr(exc))
                     event(log,"RACE_ERROR",arm=arm,error=repr(exc))
-            done=all(summary.get(arm) in ("complete","spot_retired","spot_failed") for arm in calibration.LAYOUTS)
+            done=all(summary.get(arm) in ("complete","spot_retired","spot_failed") for arm in arms)
             write(base/"queue_race.json",dict(status="finished" if done else "running",layouts=summary,**process()))
             if done:
                 return

@@ -151,7 +151,7 @@ def flex_cycle(base, log):
     for source in calibration.SOURCES:
         root = base / source
         status = read(root / "guardian" / "state.json") or {}
-        pending = "UNREGISTERED" if source.startswith("spot/") and not root.parent.exists() else "PENDING"
+        pending = "UNREGISTERED" if root.parent != base and not root.parent.exists() else "PENDING"
         state = status.get("status", pending)
         if state not in ("DONE", "BLOCKED") and not permitted(root.parent, root):
             state = "STOPPED"

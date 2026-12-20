@@ -31,8 +31,10 @@ END = {"BLOCKED", "DONE"}
 
 
 def _stopped(root):
+    base = root.parent.parent if root.parent.name == "spot" else root.parent
     return ((root / "STOP").exists() or (root.parent / "STOP").exists()
-            or (root.parent.name == "spot" and (root.parent.parent / "STOP").exists()))
+            or (base / "STOP").exists()
+            or (base.name == "repair_v1" and (base.parent / "STOP").exists()))
 
 
 def status(root):
@@ -321,7 +323,7 @@ class Guardian(_PBSProtocol):
                 for name in (NAMES[companion]["probe"],SPOT_NAMES[companion]):
                     if name not in self.names.values() and any(row["Job_Name"] == name for row in jobs.values()):
                         sibling += RESERVE[companion]
-            if self.shadow:
+            if self.shadow or self.root.parent.name == "repair_v1":
                 for key in ("a", "b"):
                     if any(row["Job_Name"].startswith("0390_di_"+key+"1") for row in jobs.values()):
                         sibling += RESERVE[key]
