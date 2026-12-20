@@ -52,7 +52,7 @@ class PBS(pbs.PBS):
         req = read(Path(args[1]).parent / "request.json")
         self.jobs[jobid] = dict(Job_Owner=pbs.ACCOUNT + "@login2", queue=pbs.QUEUES[req["queue"]],
                                 Submit_arguments=args[1], Job_Name=req["job_name"],
-                                Resource_List=dict(nodect=2, walltime="24:00:00"), job_state="Q")
+                                Resource_List=dict(nodect=req["nodes"], walltime=f'{req["hours"]:02}:00:00'), job_state="Q")
         if self.ambiguous:
             raise pbs.Unknown("qsub timeout")
         return jobid
@@ -150,8 +150,10 @@ class ControllerTest(unittest.TestCase):
         for i, state in enumerate(["Q", "R", "H"]):
             self.pbs.jobs[str(i)] = dict(job_state=state, Resource_List=dict(nodect=1),
                                          Job_Name="other", queue=pbs.QUEUES["reserved"])
+        self.pbs.headroom = 1
         adm = self.g.tick()["admission"]
-        self.assertEqual((adm["reason"], adm["account_nodes"]), ("no_eligible_queue", {"reserved": 3, "spot": 0}))
+        self.assertEqual((adm["reason"], adm["account_nodes"]), ("storage_reserve", {"reserved": 3, "spot": 0}))
+        self.pbs.headroom = 10**13
         self.pbs.jobs["1"]["queue"] = "rt_HF"
         self.pbs.jobs["2"]["job_state"] = "F"
         other = self.peer / "tasks/r4.json"
@@ -468,15 +470,48 @@ class ControllerTest(unittest.TestCase):
             self.assertEqual(self.submit()["queue"], "reserved")
         self.assertEqual(len(self.pbs.calls), 1)
 
-    def test_spot_node_cap_includes_holds_and_all_account_jobs(self):
+    def test_spot_external_hold_counts_towards_points_not_a_private_node_cap(self):
         self.pbs.enabled = ("spot", "reserved")
         self.pbs.jobs["94.pbs1"] = dict(job_state="H", queue="rt_HF", Job_Name="foreign",
                                        Resource_List=dict(nodect=2, walltime="06:00:00"))
         self.pbs.jobs["93.pbs1"] = dict(job_state="Q", queue="R9920261000", Job_Name="another",
                                        Resource_List=dict(nodect=1))
-        with patch.object(self.pbs, "points", side_effect=AssertionError):
-            self.assertEqual(self.submit()["queue"], "reserved")
+        adm = self.g.tick()["admission"]
+        self.assertEqual((adm["queue"], adm["reason"]), ("spot", "submitted"))
+        self.assertEqual(Decimal(adm["spot"]["pending_ceiling"]), 192)
         self.assertEqual(len(self.pbs.calls), 1)
+
+    def test_queue_with_two_or_more_nodes_already_claimed(self):
+        for i, state in enumerate(("R", "Q", "H")):
+            self.pbs.jobs[str(i)] = dict(job_state=state, Resource_List=dict(nodect=2),
+                                         Job_Name="foreign", queue=pbs.QUEUES["reserved"])
+        summary = self.g.tick()
+        self.assertEqual(summary["admission"]["account_nodes"]["reserved"], 6)
+        self.assertEqual((summary["admission"]["reason"], summary["job_id"]), ("submitted", "101.pbs1"))
+        self.assertEqual(self.g.tick()["job_id"], "101.pbs1")
+        self.assertEqual(len(self.pbs.calls), 1)
+
+    def test_single_and_dual_probes_are_independent_no_cross_qualification(self):
+        paths = {"single_probe": self.root.parent / "single_probe", "probe": self.root.parent / "second_probe"}
+        self.pbs.jobs["70.pbs1"] = dict(job_state="R", Job_Name="foreign",
+                                         Resource_List=dict(nodect=2), queue=pbs.QUEUES["reserved"])
+        for arm, nodes in (("single_probe", 1), ("probe", 2)):
+            root = paths[arm]
+            p = dict(self.probe_plan, root=str(root), arm=arm, identity=arm,
+                     single_probe_root=str(paths["single_probe"]), probe_root=str(paths["probe"]))
+            write(root / "plan.json", p)
+            controller = c.Guardian(root, self.pbs, self.runtime)
+            summary = controller.tick()
+            self.assertEqual(summary["status"], "OPEN", summary)
+            req = controller.request(controller.load())
+            self.assertEqual((req["nodes"], req["start"], req["limit"]), (nodes, 0, 2))
+            self.assertEqual(self.pbs.jobs[summary["job_id"]]["Resource_List"]["nodect"], nodes)
+            self.assertEqual(controller.tick()["job_id"],summary["job_id"])
+            if nodes == 2:
+                self.assertEqual(summary["admission"]["sibling_reserve"],p["reserve_bytes"])
+        self.assertEqual(len(self.pbs.calls),2)
+        with self.assertRaisesRegex(pbs.Unknown, "no verified GPU probe"):
+            c.probe_binding(paths["single_probe"])
 
     def test_unrelated_task_cannot_take_existing_direct_name(self):
         self.pbs.enabled = ("spot", "reserved")

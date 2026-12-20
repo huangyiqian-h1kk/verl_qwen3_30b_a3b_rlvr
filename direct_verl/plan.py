@@ -1,16 +1,18 @@
 """Freeze per-arm inputs and require a matching, independently verified probe."""
+from contextlib import nullcontext
 from pathlib import Path
 import math
 import os
 import sys
 
 from d4_teachers.common import digest, file_sha, need, now, read, write
-from d4_mopd import assets, spec
+from d4_mopd import DOMAINS, assets, phase_runtime, spec
 from d3_verl import plan as joint, topology
-from . import ARMS
+from . import ARMS, JOINT_ARMS, PROBES
 
 RELEASE = Path(__file__).resolve().parents[1]
-RESERVE = {"probe": 150_000_000_000, "a": 2_400_000_000_000, "b": 2_400_000_000_000}
+RESERVE = {"single_probe": 150_000_000_000, "probe": 150_000_000_000,
+           "a": 2_400_000_000_000, "b": 2_400_000_000_000}
 PINS = {
     "workers/engine_workers.py":"23c8053c2b3c555de5b37fbe27b7be664cf5b884e6c64ea7be1cd85402b30dfe",
     "workers/engine/megatron/transformer_impl.py":"405dcf1962348a774efa006a08fe13176199fd5fcae1cf4e98b3cfb507b62cff",
@@ -33,11 +35,50 @@ def pins(verl_src):
     return {**topology.verify_upstream_contract(base), **PINS}
 
 
+def schema(arm):
+    return "direct-verl-single-probe-r1-v1" if arm == "single_probe" else "direct-verl-joint-r1-v1"
+
+
+def _single_probe(m, req):
+    from d4_mopd.config import compose as base
+    need((req["start"], req["limit"], req["tau"]) == (0, 2, None),
+         "The isolated single-node probe must start from base and stop after two updates")
+    c = base(m, "direct_probe", req["root"], qualification=False, execution_profile=phase_runtime.PROFILE)
+    c.trainer.validation_data_dir = str(Path(req["folder"]) / "validation_generations")
+    c.mopd.update(dict(identity=req["identity"], control_root=req["root"], upstream=req["upstream"],
+                       sampler_identity=req["sampler_identity"], segment_start=0, segment_limit=2))
+    actor, roll = c.actor_rollout_ref.actor, c.actor_rollout_ref.rollout
+    mg = actor.megatron
+    need(phase_runtime.is_phased_config(c) and c.trainer.nnodes == 1 and c.trainer.n_gpus_per_node == 8
+         and c.trainer.total_training_steps == 200 and not c.data.mopd_qualification
+         and c.data.dataloader_num_workers == 0 and c.distillation.enabled
+         and c.distillation.teacher_key == "data_source"
+         and all(c.distillation.teacher_models[d].inference.tensor_model_parallel_size == 2
+                 and c.distillation.teacher_models[d].num_replicas == 1 for d in DOMAINS)
+         and (mg.tensor_model_parallel_size, mg.pipeline_model_parallel_size, mg.expert_model_parallel_size)
+         == (2, 2, 2) and mg.param_offload and mg.optimizer_offload,
+         "Changed single-node actor or teacher layout")
+    need((c.data.train_batch_size, actor.ppo_mini_batch_size, actor.ppo_epochs, roll.n, roll.max_model_len,
+          actor.ppo_max_token_len_per_gpu, roll.log_prob_max_token_len_per_gpu, roll.max_num_seqs,
+          roll.max_num_batched_tokens) == (2048, 2048, 1, 1, 65536, 65536, 65536, 16, 8192),
+         "Changed single-node scheduling budget")
+    need(roll.name == "vllm" and roll.free_cache_engine and roll.get("enable_sleep_mode", True)
+         and (roll.tensor_model_parallel_size, roll.data_parallel_size, roll.pipeline_model_parallel_size)
+         == (4, 1, 1) and roll.checkpoint_engine.backend == "naive"
+         and roll.agent.agent_loop_manager_class == "d4_mopd.phase_runtime.PhasedAgentLoopManager"
+         and roll.checkpoint_manager_class == "d4_mopd.phase_runtime.PhasedCheckpointEngineManager",
+         "Missing single-node phased rollout and synchronization")
+    return c
+
+
 def compose(m, req):
-    # Reuse only the generation/teacher layout and native K1/GPG recipe.
-    c = joint.compose(m, req)
-    arm = req["arm"]
-    c.mopd.arm = c.trainer.experiment_name = "direct_" + arm
+    # The single-node diagnostic replays the very same probe draws. Its PBS
+    # identity, run directory and receipts remain independent of the joint run.
+    single = req["arm"] == "single_probe"
+    c = _single_probe(m, req) if single else joint.compose(m, req)
+    arm = "probe" if single else req["arm"]
+    c.mopd.arm = "direct_" + arm
+    c.trainer.experiment_name = "direct_" + req["arm"]
     c.trainer.project_name = "0390_direct_influence"
     c.mopd.direct_arm = arm
     c.mopd.direct_tau = req["tau"] if arm == "a" else 0.0
@@ -53,12 +94,13 @@ def compose(m, req):
     return c
 
 
-def roots(base):
-    return {a + "_root": str(base / a) for a in ARMS}
+def roots(base, arm="probe"):
+    names = ("single_probe",) if arm == "single_probe" else JOINT_ARMS
+    return {a + "_root": str(base / a) for a in names}
 
 
 def binding(root, arm):
-    if arm == "probe":
+    if arm in PROBES:
         return dict(tau=None, probe_result_sha=None)
     from .control import probe_binding
     p = root.parent / "probe"
@@ -77,8 +119,8 @@ def verify_plan(root, plan):
          (RELEASE / "RELEASE_SHA").read_text().strip() and plan["sources"] == sources(),
          "Release drift")
     arm = plan["arm"]
-    need(plan["schema"] == "direct-verl-joint-r1-v1" and root.name == arm and arm in ARMS
-         and all(plan[k] == v for k,v in roots(root.parent).items())
+    need(plan["schema"] == schema(arm) and root.name == arm and arm in ARMS
+         and all(plan[k] == v for k,v in roots(root.parent, arm).items())
          and plan["manifest_id"] == joint.MANIFEST_ID and file_sha(plan["manifest"]) == plan["manifest_sha"]
          and plan["reserve_bytes"] == RESERVE[arm] and (root / "agent.yaml").read_text() == joint.AGENT,
          "Changed experiment")
@@ -115,31 +157,36 @@ def prepare(root, manifest, upstream, peer):
     sys.path.insert(1, m["verl_src"])
     reward = preflight(m["manifest_path"], root / "reward_preflight")
     need(reward["status"] == "PASS", "Real verifier regression failed")
-    checks = replay(m, upstream, arm, cfg["tau"] if arm == "a" else 0.0)
+    single = arm == "single_probe"
+    checks = replay(m, upstream, "probe" if single else arm, cfg["tau"] if arm == "a" else 0.0)
     dry_run = {}
     if arm == "probe":
         for name, scale in (("a",1e-7),("b",0.0)):
             dry_run[name] = replay(m, upstream, name, scale)
     print("Direct verifier and recovery checks", reward, checks["restart_draws"], flush=True)
-    registration = dict(schema="direct-verl-joint-r1-v1", root=str(root), release=str(RELEASE),
+    registration = dict(schema=schema(arm), root=str(root), release=str(RELEASE),
                         revision=RELEASE.name, sources=sources(), manifest=m["manifest_path"],
                         manifest_sha=file_sha(manifest), manifest_id=m["identity"], arm=arm,
                         python=m["python"], verl_src=m["verl_src"], upstream=str(upstream.resolve()),
                         peer_root=str(peer.resolve()), reserve_bytes=RESERVE[arm],
-                        sampler_identity=checks["sampler_identity"], **roots(root.parent), **cfg)
+                        sampler_identity=checks["sampler_identity"], **roots(root.parent, arm), **cfg)
     registration["identity"] = digest(registration)
     (root / "agent.yaml").write_text(joint.AGENT)
     from verl.checkpoint_engine import CheckpointEngineRegistry
     from d4_mopd.batch_contract import probe
     from .trainer import Runner
-    from d3_verl.weight_sync import _remote_group
-    from verl.checkpoint_engine.base import RayWorkerGroup, RayClassWithInitArgs, _worker_cls
     from omegaconf import OmegaConf
-    need(CheckpointEngineRegistry.get("nccl") is not None, "Missing NCCL checkpoint engine")
+    if single:
+        need(CheckpointEngineRegistry.get("naive") is not None, "Missing native checkpoint engine")
+        phase_runtime._load_adapters()
+    else:
+        from d3_verl.weight_sync import _remote_group
+        from verl.checkpoint_engine.base import RayWorkerGroup, RayClassWithInitArgs, _worker_cls
+        need(CheckpointEngineRegistry.get("nccl") is not None, "Missing NCCL checkpoint engine")
     contract = probe()
     configs = {}
-    with topology.install():
-        for start, limit in (((0,2),) if arm == "probe" else ((0,4),(4,8),(8,200))):
+    with nullcontext() if single else topology.install():
+        for start, limit in (((0,2),) if arm in PROBES else ((0,4),(4,8),(8,200))):
             r = dict(registration, start=start, limit=limit, folder=str(root / f"cpu_config_{limit}"))
             c = compose(m, r)
             configs[str(limit)] = validate_native_config(c)

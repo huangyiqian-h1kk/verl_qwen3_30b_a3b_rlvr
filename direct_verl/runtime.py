@@ -6,6 +6,8 @@ from pathlib import Path
 import time
 
 from d4_teachers.common import need, now, read, write
+from . import PROBES
+from .control_worker import nodes_for_arm
 from .plan import compose, prepare, verify_plan
 from .receipts import latest, verify_pass
 
@@ -46,22 +48,23 @@ def _execute(req, root, folder):
                                       "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
     ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars":env})
     try:
+        expected_nodes = nodes_for_arm(req["arm"])
         deadline = time.monotonic()+900
         while time.monotonic()<deadline:
             nodes = [n for n in ray.nodes() if n["Alive"]]
-            if len(nodes)==2 and all(n["Resources"].get("GPU")==8 for n in nodes):
+            if len(nodes)==expected_nodes and all(n["Resources"].get("GPU")==8 for n in nodes):
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("Two exclusive 8-GPU Ray nodes did not register")
-        for rank in range(2):
+            raise RuntimeError(f"Expected {expected_nodes} exclusive 8-GPU Ray nodes")
+        for rank in range(expected_nodes):
             proof = read(folder / f"gpu_node_{rank}.json")
             need(proof["status"] == "PASS" and proof["identity"] == m["identity"] and
                  proof["versions"] == read(root / "cpu_preflight.json")["versions"], "GPU preflight missing")
         run_ppo(cfg, Runner)
         result = dict(status="PASS", identity=req["identity"], step=req["limit"], start=req["start"],
-                      at_utc=now(), physical_gpu_memory=memory_summary(folder, 2, max_age_seconds=60))
-        if req["arm"] == "probe":
+                      at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
+        if req["arm"] in PROBES:
             result["tau"] = read(folder / "update_2.json")["direct"]["probe_tau"]
         if req["limit"] == 200:
             result["selection"] = read(root / "best_validation.json")
@@ -89,6 +92,7 @@ def main():
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
     if a.action == "gpu-node":
         from d4_mopd.preflight import gpu_node
+        need(a.rank in range(nodes_for_arm(req["arm"])), "GPU rank outside allocation")
         gpu_node(req["manifest"], folder, a.rank)
     else:
         execute(req)

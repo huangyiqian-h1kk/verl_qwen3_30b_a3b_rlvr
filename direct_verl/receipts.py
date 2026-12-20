@@ -9,6 +9,8 @@ from d3_verl.runtime import verify_trace as verify_generation
 from d4_mopd import DOMAINS, checkpoints
 from d4_mopd.metrics import SELECTION_KEY
 from d4_teachers.common import digest, need, read
+from . import PROBES
+from .control_worker import nodes_for_arm
 
 
 def _finite(values):
@@ -43,7 +45,7 @@ def boundary(root, plan, step):
 
 def latest(root, plan):
     root = Path(root)
-    if plan["arm"] == "probe":
+    if plan["arm"] in PROBES:
         need(not any((root / "checkpoints").glob("global_step_*")), "Diagnostic produced training state")
         return 0
     folder = checkpoints.latest(root / "checkpoints", plan["identity"], "direct_" + plan["arm"],
@@ -74,13 +76,13 @@ def check_update(folder, req, step, previous):
         need(obs["ratios"] == previous, "Wrong effective curriculum step")
     arm = req["arm"]
     diag = obs["diagnostic"]
-    if arm == "probe" and step == 1:
+    if arm in PROBES and step == 1:
         need(actor["status"] == "PRIMED" and actor["influence"] is None,
              "Probe must prime Adam with a native update")
     else:
         need(actor["status"] == "PASS" and actor["influence"] == obs["influence"],
              "Curriculum not bound to the measured reward gradient")
-    if arm == "probe":
+    if arm in PROBES:
         expected = [512]*4 if step == 1 else [939,475,369,265]
         need(diag["probe_fixed"] and obs["counts"] == dict(zip(DOMAINS, expected)),
              "Incorrect diagnostic distribution")
@@ -96,9 +98,37 @@ def check_update(folder, req, step, previous):
     return obs["next_ratios"]
 
 
+def _verify_single_generation(folder, identity):
+    """Check the two native phase cycles and all three version handoffs."""
+    events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
+    need(not any(e["event"] == "ERROR" or e["stage"].startswith("joint_") for e in events),
+         "Failed or foreign single-node trace")
+    finished = [e for e in events if e["event"] == "FINISH"]
+    for phase in ("teacher_init", "teacher_initial_sleep"):
+        need(Counter(e["teacher"] for e in finished if e["stage"] == phase) == Counter(DOMAINS),
+             "Incomplete single-node teacher initialization")
+    expected = [("student_weight_sync", 0)]
+    for step in (1, 2):
+        expected.extend((name, None) for name in ("student_generation", "student_sleep", "teachers_wake",
+                                                 "teacher_scoring", "teachers_sleep"))
+        expected.extend((name, step) for name in ("training_verifier", "student_update", "student_weight_sync"))
+    actual = [(e["stage"], e.get("step")) for e in finished
+              if e["stage"] not in ("teacher_init", "teacher_initial_sleep")]
+    need(actual == expected, "Missing or out-of-order single-node phases")
+    for step in range(3):
+        sync = read(folder / f"sync_{step}.json")
+        need(sync["status"] == "PASS" and sync["identity"] == identity and sync["step"] == step
+             and sync["replicas"] == 2 and sync["versions"] == [[0, step], [1, step]],
+             "Missing or stale single-node weight sync")
+
+
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    verify_generation(folder, req["identity"], start, end, sync_end=sync_end)
+    if req["arm"] == "single_probe":
+        need((start, end, sync_end) == (0, 2, None), "Invalid single-node diagnostic segment")
+        _verify_single_generation(folder, req["identity"])
+    else:
+        verify_generation(folder, req["identity"], start, end, sync_end=sync_end)
     previous = dict.fromkeys(DOMAINS, .25) if start == 0 else read(folder / "curriculum_resume.json")["ratios"]
     for n in range(start+1, end+1):
         previous = check_update(folder, req, n, previous)
@@ -114,9 +144,10 @@ def verify_pass(req):
          and resume["step"] == replay["step"] == driver["start"] == start
          and resume["model_optimizer_scheduler_rng_and_loader"] is bool(start), "Incomplete restore evidence")
     nodes = result["physical_gpu_memory"]["nodes"]
-    need(len(nodes) == 2 and all(len(n["devices"]) == 8 for n in nodes), "Missing GPU telemetry")
+    need(len(nodes) == nodes_for_arm(req["arm"]) and all(len(n["devices"]) == 8 for n in nodes),
+         "Missing GPU telemetry")
     verify_trace(folder, req)
-    if req["arm"] == "probe":
+    if req["arm"] in PROBES:
         measured = read(folder / "update_2.json")["direct"]
         need(start == 0 and end == 2 and latest(root,req) == 0 and
              measured["probe_tau"] == result["tau"] and math.isfinite(result["tau"]) and result["tau"] > 0,

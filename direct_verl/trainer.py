@@ -1,4 +1,5 @@
-"""Two-node actor with training-only reward scoring and signed Direct influence."""
+"""Eight-rank actor with training-only reward scoring and signed Direct influence."""
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import random
@@ -25,7 +26,19 @@ from .sampler import DirectSampler, domain_kl
 
 
 class Boundary(Exception):
-    """Full state committed and both rollout pools have installed the new version."""
+    """All active student replicas have installed the final segment version."""
+
+
+def _single_versions(manager, step):
+    replicas = manager.replicas
+    need(manager.backend == "naive" and not manager.student_asleep
+         and [r.replica_rank for r in replicas] == [0, 1]
+         and all(r.world_size == 4 and r.rollout_mode.name == "HYBRID" for r in replicas),
+         "Expected two awake hybrid TP4 replicas")
+    versions = ray.get([r.server_handle.__ray_call__.remote(topology._version) for r in replicas],
+                       timeout=120)
+    need(versions == [(0, step), (1, step)], "Stale single-node weight version")
+    return versions
 
 
 class Trainer(MOPDTrainer):
@@ -43,9 +56,13 @@ class Trainer(MOPDTrainer):
             before = time.monotonic()
             metrics = sync(global_steps)
             need(global_steps == self.global_steps, "Sync step mismatch")
+            evidence = {}
+            if c.execution_profile == phase_runtime.PROFILE:
+                evidence["versions"] = _single_versions(self.checkpoint_manager, global_steps)
             write(self.folder / f"sync_{global_steps}.json",
                   dict(status="PASS", identity=c.identity, step=global_steps, at_utc=now(),
-                       seconds=time.monotonic()-before, metrics=plain(metrics), replicas=4))
+                       seconds=time.monotonic()-before, metrics=plain(metrics),
+                       replicas=len(self.checkpoint_manager.replicas), **evidence))
             if global_steps == c.segment_limit and global_steps in (2, 4, 8):
                 raise Boundary()
             return metrics
@@ -136,7 +153,10 @@ class Runner(BaseTaskRunner):
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
-        with topology.install():
+        single = c.execution_profile == phase_runtime.PROFILE
+        need((single and c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)
+             or c.execution_profile == topology.PROFILE, "Unregistered Direct execution layout")
+        with nullcontext() if single else topology.install():
             _, group = self.add_actor_rollout_worker(config)
             engine.install_worker(self)
             self.add_teacher_model_resource_pool(config)

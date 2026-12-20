@@ -1,4 +1,4 @@
-"""Two exclusive nodes per allocation, one writer and one immutable PBS request."""
+"""Bind PBS, the allocated hosts and MPI ranks to one immutable Direct request."""
 import os
 from pathlib import Path
 import shlex
@@ -10,16 +10,43 @@ import time
 from d3_mopd import pbs
 from d3_mopd.pbs import check, event, read, sha, stamp, write
 
-NODES = 2
-HOURS = 24
+# Resource declarations follow the layout. Never use a global node count.
+RESOURCES = {"single_node": (1, 8), "joint_rollout": (2, 24)}
+LAYOUT = {"single_probe": "single_node", "probe": "joint_rollout",
+          "a": "joint_rollout", "b": "joint_rollout"}
 RELEASE = Path(__file__).resolve().parents[1]
 NAMES = {
+    "single_probe": {"probe": "0390_di_sprobe"},
     "probe": {"probe": "0390_di_probe"},
     "a": {"qualify4": "0390_di_a1q1", "qualify8": "0390_di_a1q2", "train": "0390_di_a1"},
     "b": {"qualify4": "0390_di_b1q1", "qualify8": "0390_di_b1q2", "train": "0390_di_b1"},
 }
 # Submit once to the first admissible queue. Never race copies of an update.
-ROUTES = {"probe": ("reserved", "spot"), "a": ("spot", "reserved"), "b": ("reserved",)}
+ROUTES = {"single_probe": ("reserved",), "probe": ("reserved", "spot"),
+          "a": ("spot", "reserved"), "b": ("reserved",)}
+
+
+def nodes_for_arm(arm):
+    check(arm in NAMES, "unknown Direct arm")
+    return RESOURCES[LAYOUT[arm]][0]
+
+
+def hours_for_arm(arm):
+    check(arm in NAMES, "unknown Direct arm")
+    return RESOURCES[LAYOUT[arm]][1]
+
+
+def allocation(request):
+    """The original dual-node requests omit both resource fields."""
+    arm, stage, queue = request["arm"], request["stage"], request["queue"]
+    check(arm in ROUTES and queue in ROUTES[arm] and stage in NAMES[arm]
+          and request["job_name"] == NAMES[arm][stage], "forbidden Direct arm, stage or queue")
+    nodes, hours = nodes_for_arm(arm), hours_for_arm(arm)
+    if arm == "single_probe" or "nodes" in request or "hours" in request:
+        check(type(request.get("nodes")) is int and request["nodes"] == nodes
+              and type(request.get("hours")) is int and request["hours"] == hours,
+              "unexpected Direct allocation size or duration")
+    return nodes, hours
 
 
 def process():
@@ -32,15 +59,14 @@ def command(plan, action):
 
 
 def render(request):
-    arm, stage, queue = request["arm"], request["stage"], request["queue"]
-    check(queue in ROUTES[arm] and request["job_name"] == NAMES[arm][stage],
-          "forbidden Direct arm, stage or queue")
+    nodes, hours = allocation(request)
+    queue = request["queue"]
     folder = Path(request["folder"])
     argv = command(request, "worker") + ["--attempt", str(folder)]
     return "\n".join([
         "#!/bin/bash", "#PBS -P " + pbs.PROJECT, "#PBS -q " + pbs.QUEUES[queue],
         *(["#PBS -v RTYPE=rt_HF"] if queue == "reserved" else []),
-        f"#PBS -l select={NODES}", f"#PBS -l walltime={HOURS:02d}:00:00",
+        f"#PBS -l select={nodes}", f"#PBS -l walltime={hours:02d}:00:00",
         "#PBS -N " + request["job_name"], "#PBS -r n", "#PBS -c n", "#PBS -j oe", "#PBS -k oe",
         "set -euo pipefail", "umask 077",
         "exec > >(tee -a " + shlex.quote(str(folder / "pbs.log")) + ") 2>&1",
@@ -52,11 +78,12 @@ def render(request):
 
 
 def run_mpi(folder, request, lease, client):
+    nodes, _ = allocation(request)
     log = folder / "commands.jsonl"
     storage = client.storage()
     write(folder / "storage_start.json", dict(storage, **stamp()))
     check(storage["headroom"] >= request["reserve_bytes"], "storage reserve lost while queued")
-    argv = ["mpirun", "-np", "2", "--map-by", "ppr:1:node", "--bind-to", "none", "-x", "PBS_JOBID",
+    argv = ["mpirun", "-np", str(nodes), "--map-by", "ppr:1:node", "--bind-to", "none", "-x", "PBS_JOBID",
             "--hostfile", str(folder / "hosts"), "bash", str(RELEASE / "direct_verl/node.sh"),
             str(folder / "request.json")]
     signals = []
@@ -129,12 +156,14 @@ def worker(controller, folder):
         check(job.get("folder") == str(folder) and job.get("id", jid) == jid
               and job["name"] == os.environ["PBS_JOBNAME"], "stale PBS attempt")
         request = controller.request(state)
+        nodes, _ = allocation(request)
+        check(request["job_name"] == job["name"], "wrong Direct job name")
         check(os.environ["PBS_QUEUE"] == pbs.QUEUES[request["queue"]], "wrong PBS queue")
         check(not (folder / "owner.json").exists() and not controller.stopped(), "fenced worker")
         check(not pbs.active(controller.root / "writer.lock"), "existing native writer")
         check(controller.latest() == request["start"], "checkpoint changed while queued")
         hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
-        check(len(hosts) == NODES, "expected two unique hosts")
+        check(len(hosts) == nodes, f"expected {nodes} unique PBS hosts, got {len(hosts)}")
         write(folder / "hosts", "".join(h + "\n" for h in hosts))
         write(folder / "python.txt", request["python"] + "\n")
         write(folder / "owner.json", dict(id=jid, request_sha=job["request_sha"], **process()))
