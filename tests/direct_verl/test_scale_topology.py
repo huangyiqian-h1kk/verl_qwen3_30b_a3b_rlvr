@@ -133,11 +133,34 @@ def test_client_reports_real_prompt_response_lengths(tmp_path):
     assert captured == [("key", 7, 2, 65400), ("key", 2, 3, 0)]
 
 
+def test_tp4_partition_matches_ray_ids_and_rejects_invalid_slices():
+    def group():
+        return NS(id="reward", bundle_count=8)
+
+    parent = NS(world_size=8, pgs=[group()])
+    pair = [NS(world_size=4, start_bundle_index=i, pgs=[group()]) for i in (0, 4)]
+    validate = scale._check_tp4_partition
+    validate("reward_pool", parent, pair)
+    for bad in (dict(world_size=4), dict(pgs=None), dict(pgs=[group(), group()]),
+                dict(pgs=[NS(id="reward", bundle_count=4)])):
+        with pytest.raises(Error, match="reward_pool"):
+            validate("reward_pool", NS(**(vars(parent) | bad)), pair)
+    for bad in (dict(world_size=8), dict(start_bundle_index=0), dict(start_bundle_index=5),
+                dict(pgs=[]), dict(pgs=[group(), group()]), dict(pgs=[NS(id="foreign", bundle_count=8)]),
+                dict(pgs=[NS(id="reward", bundle_count=4)])):
+        with pytest.raises(Error, match="reward_pool"):
+            validate("reward_pool", parent, [pair[0], NS(**(vars(pair[1]) | bad))])
+    for invalid in (pair[:1], pair[::-1], pair + pair[:1]):
+        with pytest.raises(Error, match="reward_pool"):
+            validate("reward_pool", parent, invalid)
+
+
 @pytest.mark.parametrize("n", (3, 4))
-def test_native_pool_init_and_publish(tmp_path, n, monkeypatch):
+@pytest.mark.parametrize("cold", [True, False], ids=["cold", "cached"])
+def test_native_pool_init_and_publish(tmp_path, n, cold, monkeypatch):
     from verl.checkpoint_engine.base import CheckpointEngineRegistry
     from verl.experimental import teacher_loop
-    from verl.single_controller.ray.base import RayResourcePool
+    from verl.single_controller.ray import base as ray_base
     from verl.trainer.ppo import ray_trainer
     from verl.trainer.ppo.utils import Role
     from verl.workers.rollout import replica, llm_server
@@ -173,7 +196,7 @@ def test_native_pool_init_and_publish(tmp_path, n, monkeypatch):
 
     def group(resource_pool, ray_cls_with_init, **kwargs):
         rank = ray_cls_with_init.kwargs["replica_rank"]
-        pool = resource_pool.pgs[0]
+        pool = resource_pool.pgs[0].id
         assert pool == scale.POOLS[rank//2]
         base = resource_pool.start_bundle_index
         assert base == (rank % 2)*4
@@ -188,17 +211,35 @@ def test_native_pool_init_and_publish(tmp_path, n, monkeypatch):
     monkeypatch.setattr(scale.ScaleLLMServerManager, "_init_global_load_balancer", init_router)
     monkeypatch.setattr(CheckpointEngineRegistry, "get", lambda backend: object())
     monkeypatch.setenv("D4_MOPD_ATTEMPT", "probe")
+    # Run the actual verl first allocation, sorting, caching, and splitting.
+    # Only replace Ray RPCs. A teacher has already used its pool at this point.
+    created = []
+
+    def placement_group(*, bundles, strategy, name, lifetime):
+        node = name.split("verl_group_")[0]
+        created.append(node)
+        return NS(id=node, bundle_count=len(bundles), ready=lambda: None)
+
+    monkeypatch.setattr(ray_base, "placement_group", placement_group)
+    monkeypatch.setattr(ray_base.ray, "get", lambda refs: None)
+    monkeypatch.setattr(ray_base.ray, "nodes", lambda: [
+        dict(NodeID=node, NodeManagerAddress=str(i)) for i, node in enumerate(scale.POOLS[:n])])
+    monkeypatch.setattr(ray_base.ray._private.state.state, "placement_group_table",
+                        lambda pg_id: {"bundles_to_node_id": {0: pg_id}})
     actor = NS(world_size=8, workers=[Worker("global_pool", i, i//4) for i in range(8)])
     with scale.install():
         rpm = phase.shared_resource_pool_manager(c, {Role.ActorRollout: "", Role.TeacherModel: ""})
         with phase.teacher_initialization_hook(c):
             for name in rpm.resource_pool_spec:
-                pool = RayResourcePool([8], max_colocate_count=3)
-                pool.pgs = [name]
+                pool = ray_base.RayResourcePool([8], max_colocate_count=3, name_prefix=name)
+                if not cold or name in ("global_pool", "teacher_pool"):
+                    pool.get_placement_groups()
                 rpm.resource_pool_dict[name] = pool
+            assert (rpm.resource_pool_dict["reward_pool"].pgs is None) == cold
             teachers = teacher_loop.MultiTeacherModelManager(c, rpm.resource_pool_dict["teacher_pool"])
             llm = ray_trainer.LLMServerManager.create(config=c, worker_group=actor,
                                                        rollout_resource_pool=rpm.resource_pool_dict["global_pool"])
+        assert created == list(scale.POOLS[:n])
         replicas = llm.get_replicas()
         ckpt = scale.ScaleCheckpointEngineManager(c.actor_rollout_ref.rollout.checkpoint_engine, actor, replicas)
         try:

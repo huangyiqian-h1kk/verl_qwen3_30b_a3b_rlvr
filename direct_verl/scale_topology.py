@@ -78,6 +78,22 @@ def check_placement(student, teachers, nodes):
     return proof
 
 
+def _check_tp4_partition(name, pool, pair):
+    # On first use verl returns the original list and caches a sorted copy.
+    # Each of our pools spans a single host. Ray's ID identifies its placement.
+    _need(pool.world_size == 8 and len(pool.pgs or ()) == 1,
+          f"{name}: expected a single eight-rank placement group")
+    parent = pool.pgs[0]
+    _need(parent.id is not None and parent.bundle_count == 8,
+          f"{name}: invalid Ray placement or bundle count")
+    _need([part.start_bundle_index for part in pair] == [0, 4],
+          f"{name}: TP4 slices must start at bundles 0 and 4")
+    for part in pair:
+        _need(part.world_size == 4 and len(part.pgs or ()) == 1
+              and part.pgs[0].id == parent.id and part.pgs[0].bundle_count == 8,
+              f"{name}: unbound TP4 slice at bundle {part.start_bundle_index}")
+
+
 async def _launch(manager, teachers, pools):
     from verl.single_controller.ray.base import split_resource_pool
 
@@ -89,8 +105,7 @@ async def _launch(manager, teachers, pools):
     for name in POOLS[1:nodes]:
         pool = pools[name]
         pair = split_resource_pool(pool, split_size=4)
-        _need(pool.world_size == 8 and [p.start_bundle_index for p in pair] == [0, 4]
-              and all(p.world_size == 4 and p.pgs is pool.pgs for p in pair), "Unbound TP4 placement group")
+        _check_tp4_partition(name, pool, pair)
         parts.extend(pair)
     fleet = [manager.rollout_replica_class(replica_rank=i, config=manager.rollout_config,
              model_config=manager.model_config, gpus_per_node=8) for i in range(2 * nodes)]
