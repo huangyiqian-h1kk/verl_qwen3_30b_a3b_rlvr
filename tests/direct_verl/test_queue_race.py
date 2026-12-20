@@ -306,3 +306,68 @@ def test_arbiter_bootstrap_and_heartbeat(tmp_path, monkeypatch):
     assert record["worker"]["pid"]==read(base/"queue_race.json")["pid"]
     assert read(base/"queue_race.json")["layouts"]==dict(probe="preparing",single_probe="preparing")
     assert not pbs.active(base/"queue_race.lock")
+
+
+def retired_challenger(pair, arm="single_probe", *, restart=True):
+    r, s, client, _ = pair(arm)
+    base = r.root.parent
+    race.mark(s.root, s.job, r.job, "retire_spot", base / "queue_race.jsonl")
+    for name in ("revoked.json", "retired.json"):
+        write(s.f / name, dict(id=s.jid, **stamp()))
+    s.row.update(job_state="F", Exit_status=271)
+    write(s.state, dict(read(s.state), passed={}))
+    if restart:
+        r.row.update(job_state="F", Exit_status=271, comment="Job terminated by root@login2")
+        report = dict(job=r.job, plan_sha=sha(r.root / "plan.json"), stage="probe", checkpoint=0,
+                      reason="EXTERNAL_ROOT", pbs=dict(r.row), **stamp())
+        write(r.f / "terminal.json", report)
+        new = r.f.parent / "replacement"
+        req = dict(read(r.f / "request.json"), folder=str(new))
+        write(new / "request.json", req)
+        write(new / "stage.pbs", race.render(req))
+        replacement = dict(r.job, id="124.pbs1", folder=str(new), request_sha=sha(new / "request.json"),
+                           script_sha=sha(new / "stage.pbs"))
+        write(new / "submitted.json", dict(id=replacement["id"]))
+        client.rows[replacement["id"]] = dict(r.row, job_state="Q", Exit_status=None, comment="",
+                                               Submit_arguments=str(new / "stage.pbs"))
+        write(r.state, dict(read(r.state), job=replacement, last_terminal=report, passed={}))
+    return r, s, client
+
+
+def attempt_evidence(*folders):
+    return {p: p.read_bytes() for folder in folders for p in folder.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("arm", ["single_probe", "probe"])
+def test_rearm_after_external_interruption(pair, arm):
+    r, s, client = retired_challenger(pair, arm)
+    prior = attempt_evidence(r.f, s.f)
+    original = read(r.state)
+    assert (s.root / "STOP").samefile(s.root / "queue_retirement.json")
+    assert race.rearm(r.root.parent, arm, client) is True
+    state = read(s.state)
+    assert state["status"] == "READY" and not state.get("job")
+    assert state["stage"] == "probe" and state["checkpoint"] == 0
+    assert not (s.root / "STOP").exists()
+    assert read(r.state) == original and not client.cancelled
+    assert all(path.read_bytes() == evidence for path, evidence in prior.items())
+
+
+@pytest.mark.parametrize("case", ["same_primary", "operator_stop", "owner", "mismatched_report"])
+def test_rearm_fails_closed_without_new_confirmed_external_interruption(pair, case):
+    r, s, client = retired_challenger(pair, restart=case != "same_primary")
+    if case == "operator_stop":
+        write(s.root / "STOP", dict(reason="operator halt"))
+    elif case == "owner":
+        write(s.f / "owner.json", s.binding)
+    elif case == "mismatched_report":
+        write(r.f / "terminal.json", dict(read(r.f / "terminal.json"), reason="FAIL"))
+    before = attempt_evidence(r.f, s.f)
+    for path in (r.state, s.state, s.root / "STOP", s.root / "queue_retirement.json"):
+        before[path] = path.read_bytes()
+    try:
+        assert race.rearm(r.root.parent, "single_probe", client) is False
+    except pbs.Unknown:
+        pass
+    assert all(path.read_bytes() == evidence for path, evidence in before.items())
+    assert not client.cancelled

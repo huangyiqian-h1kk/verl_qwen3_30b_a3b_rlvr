@@ -246,6 +246,68 @@ def step(base,arm,client,policy):
     return action
 
 
+def rearm(base,arm,client):
+    """Race an externally retried diagnostic once. Never reopen an operator STOP."""
+    root=base/arm
+    spot=base/"spot"/arm
+    directory=spot/"guardian"
+    path=directory/"state.json"
+    stop=spot/"STOP"
+    marker=spot/"queue_retirement.json"
+    if (not stop.is_file() or stop.is_symlink() or marker.is_symlink()
+            or not marker.is_file() or not stop.samefile(marker)):
+        return False
+    receipt=read(marker)
+    if receipt.get("reason")!="retire_spot":
+        return False
+    left=bound(root,arm,False)
+    if not left:
+        return False
+    rs,r,rf=left
+    if (rs["status"]!="OPEN" or r["id"]==receipt.get("other") or (rf/"update_1.json").exists()
+            or any((p/name).exists() for p in (base,root,root/"guardian",spot.parent,spot,directory)
+                   for name in ("STOP","SUPERVISOR_STOP") if p/name!=stop)):
+        return False
+    previous=rs.get("last_terminal") or {}
+    old=previous.get("job") or {}
+    oldfolder=Path(old.get("folder","."))
+    if not (old.get("queue")=="reserved" and old.get("id")==receipt.get("other")
+            and oldfolder.resolve()==oldfolder and oldfolder.parent==root/"attempts"
+            and previous.get("stage")=="probe" and previous.get("plan_sha")==rs["plan_sha"]
+            and previous.get("reason","").startswith("EXTERNAL_")
+            and (previous.get("pbs") or {}).get("job_state") in pbs.TERMINAL
+            and read(oldfolder/"terminal.json")==previous
+            and read(oldfolder/"submitted.json")["id"]==old["id"]
+            and not (oldfolder/"withdrawal_sent.json").exists()):
+        return False
+    right=bound(spot,arm,True)
+    if not right:
+        return False
+    ss,j,f=right
+    if not (ss["status"]=="OPEN" and stopped_by_us(spot,j)
+            and (read(f/"retired.json") or {}).get("id")==j["id"]
+            and (read(f/"revoked.json") or {}).get("id")==j["id"]
+            and not any((f/n).exists() for n in ("spot_grant.json","owner.json","result.json"))):
+        return False
+    if client.observe(j)["job_state"] not in pbs.TERMINAL or client.observe(r)["job_state"] not in QUEUED+RUNNING:
+        return False
+    with lock(directory/"supervisor.lock"),lock(directory/"run.lock"),lock(f.parent/"gate.lock",wait=True):
+        check(not writers(spot) and stop.samefile(marker) and read(stop)==receipt and read(path)==ss
+              and not (base/"STOP").exists() and not (root/"STOP").exists() and not (spot.parent/"STOP").exists()
+              and (read(root/"guardian"/"state.json").get("job") or {}).get("id")==r["id"]
+              and not (rf/"update_1.json").exists() and not (f/"owner.json").exists()
+              and not (f/"spot_grant.json").exists(),"changed diagnostic before rearm")
+        event(base/"queue_race.jsonl","REARM_SPOT",arm=arm,retired=j["id"],old_reserved=old["id"],
+              successor=r["id"],reason=previous["reason"],checkpoint=0)
+        write(f/"retired_state.json",ss)
+        # The STOP remains linked into the attempt's own history. Moving it
+        # under both controller locks leaves any crash before publication inert.
+        write(path,dict(status="READY",identity=ss["identity"],plan_sha=ss["plan_sha"],
+                        stage="probe",passed={},checkpoint=0,rearmed_for=r["id"]))
+        stop.rename(f/"retirement_proof.json")
+    return True
+
+
 def run(base):
     base=base.resolve(strict=True)
     log=base/"queue_race.jsonl"
@@ -264,6 +326,8 @@ def run(base):
                     if not (spot/"plan.json").is_file():
                         summary[arm]="preparing"
                         continue
+                    if (spot/"STOP").exists():
+                        rearm(base,arm,client)
                     if not (spot/"STOP").exists():
                         g=Guardian(spot)
                         state=g.load()
@@ -274,11 +338,16 @@ def run(base):
                         if state["status"] not in ("DONE","BLOCKED") and not active(g.directory/"supervisor.lock"):
                             spawn(g,log)
                     summary[arm]=step(base,arm,client,policy)
+                    if summary[arm]=="spot_retired":
+                        original=read(base/arm/"guardian"/"state.json") or {}
+                        if original.get("status") not in ("DONE","BLOCKED"):
+                            summary[arm]="watching_reserved"
                 except Exception as exc:
                     summary[arm]=dict(error=repr(exc))
                     event(log,"RACE_ERROR",arm=arm,error=repr(exc))
-            write(base/"queue_race.json",dict(status="running",layouts=summary,**process()))
-            if all(summary.get(arm) in ("complete","spot_retired","spot_failed") for arm in calibration.LAYOUTS):
+            done=all(summary.get(arm) in ("complete","spot_retired","spot_failed") for arm in calibration.LAYOUTS)
+            write(base/"queue_race.json",dict(status="finished" if done else "running",layouts=summary,**process()))
+            if done:
                 return
             time.sleep(15)
 
