@@ -293,3 +293,16 @@ def test_protect_active_reserved_after_pbs_transition(pair):
     write(r.f/"boot.json",r.binding)
     assert step(overlap="progress")=="reconcile"
     assert not client.cancelled
+
+
+def test_arbiter_bootstrap_and_heartbeat(tmp_path, monkeypatch):
+    import json
+    base=tmp_path.resolve()
+    write(base/"preflight_race.json",dict(enabled=True,overlap="progress",halfway="keep_reserved"))
+    monkeypatch.setattr(race.time,"sleep",lambda _:write(base/"STOP",dict(reason="test")))
+    race.run(base)
+    record=json.loads((base/"queue_race.jsonl").read_text())
+    assert record["event"]=="START_DIAGNOSTIC_RACE"
+    assert record["worker"]["pid"]==read(base/"queue_race.json")["pid"]
+    assert read(base/"queue_race.json")["layouts"]==dict(probe="preparing",single_probe="preparing")
+    assert not pbs.active(base/"queue_race.lock")

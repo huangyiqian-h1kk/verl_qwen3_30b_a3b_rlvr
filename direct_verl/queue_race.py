@@ -12,10 +12,10 @@ import time
 
 from d3_mopd import pbs
 from d3_mopd.pbs import active, check, event, lock, now, read, sha, stamp, write
-from . import calibration
-from .campaign import spawn
-from .control import Guardian
-from .control_worker import NAMES, SPOT_NAMES, process, render
+from direct_verl import calibration
+from direct_verl.campaign import spawn
+from direct_verl.control import Guardian
+from direct_verl.control_worker import NAMES, SPOT_NAMES, process, render
 
 RUNNING = ("R","S","B")
 QUEUED = ("Q","H")
@@ -251,7 +251,7 @@ def run(base):
     log=base/"queue_race.jsonl"
     client=pbs.PBS(log)
     with lock(base/"queue_race.lock"):
-        event(log,"START_DIAGNOSTIC_RACE",**process())
+        event(log,"START_DIAGNOSTIC_RACE",worker=process(),monitor_sha=sha(Path(__file__)))
         while not (base/"STOP").exists() and not (base/"spot"/"STOP").exists():
             summary={}
             policy=read(base/"preflight_race.json") or {}
