@@ -13,6 +13,9 @@ PROBE_RELEASES = {
         "5cbe74b3ef753b4dbe37a37a2dc98253a524556a1b8dc808f56fa70fb58214db",
 }
 LAYOUTS = {"single_probe": 1, "probe": 2}
+# Keys are the only permitted paths relative to the shared campaign. The
+# layout name stays independent of which queue provided its GPU evidence.
+SOURCES = {**{arm: arm for arm in LAYOUTS}, **{"spot/" + arm: arm for arm in LAYOUTS}}
 COMMON = ("manifest", "manifest_sha", "manifest_id", "peer_root", "upstream", "python", "verl_src")
 FILE = "flex_calibration.json"
 
@@ -27,23 +30,32 @@ def _payload(record):
     return {k: record[k] for k in ("tau", "probe_result_sha")}
 
 
-def _diagnostic(base, arm):
-    """Re-check the old guardian's immutable input, terminal and native GPU evidence."""
+def _diagnostic(base, source):
+    """Verify the exact release, CPU checks and native GPU receipt for a candidate."""
     from .control import _proof, _tau
     from .receipts import verify_pass
 
-    root = _canonical(base / arm)
+    check(source in SOURCES, "Unknown diagnostic source")
+    arm = SOURCES[source]
+    spot = source != arm
+    root = _canonical(base / source)
     state = read(root / "guardian" / "state.json")
     if not state or state["status"] != "DONE":
         return None
     plan = read(root / "plan.json")
     revision = plan["revision"]
     release = _canonical(plan["release"])
-    check(revision in PROBE_RELEASES and release.name == revision
-          and (release / "RELEASE_SHA").read_text().strip() == revision
-          and plan["sources"] == PROBE_RELEASES[revision], "Unapproved Direct diagnostic release")
+    if spot:
+        check(plan["release"] == str(recipe.RELEASE) and release == recipe.RELEASE
+              and revision == recipe.RELEASE.name and plan["sources"] == recipe.sources(),
+              "Unapproved SPOT diagnostic release")
+    else:
+        check(revision in PROBE_RELEASES and plan["sources"] == PROBE_RELEASES[revision],
+              "Unapproved Direct diagnostic release")
+    check(release.name == revision and (release / "RELEASE_SHA").read_text().strip() == revision,
+          "Diagnostic release marker mismatch")
     check(plan["arm"] == arm and plan["root"] == str(root) and plan["schema"] == recipe.schema(arm)
-          and all(plan[k] == v for k, v in recipe.roots(base, arm).items())
+          and all(plan[k] == v for k, v in recipe.roots(root.parent, arm).items())
           and digest({k: v for k, v in plan.items() if k != "identity"}) == plan["identity"]
           and plan["tau"] is None and plan["probe_result_sha"] is None
           and plan["reserve_bytes"] == recipe.RESERVE[arm]
@@ -70,11 +82,20 @@ def _diagnostic(base, arm):
     folder = Path(proof["folder"])
     request = read(folder / "request.json")
     check(request["nodes"] == LAYOUTS[arm] and result["start"] == 0, "Wrong diagnostic layout")
+    if spot:
+        grant = read(folder / "spot_grant.json")
+        check(request["queue"] == "spot" and grant and grant["id"] == proof["job"]["id"]
+              and grant["request_sha"] == proof["job"]["request_sha"]
+              and not (folder / "revoked.json").exists() and not (folder / "spot_exit.json").exists(),
+              "Missing or revoked SPOT diagnostic grant")
     verify_pass(request)
     record = dict(schema="direct-flex-calibration-v1", base=str(base), arm=arm,
                   revision=revision, plan_sha=state["plan_sha"], cpu_sha=sha(root / "cpu_preflight.json"),
                   terminal_sha=sha(folder / "terminal.json"), terminal_utc=proof["utc"],
                   job_id=proof["job"]["id"], tau=_tau(result), probe_result_sha=proof["result_sha"])
+    if spot:
+        record.update(schema="direct-flex-calibration-v2", source=source, queue="spot",
+                      grant_sha=sha(folder / "spot_grant.json"))
     check(datetime.fromisoformat(record["terminal_utc"]).tzinfo is not None, "Missing terminal timezone")
     return record, plan
 
@@ -86,18 +107,26 @@ def _frozen(base):
         return None
     saved = read(path)
     check(saved and saved["arm"] in LAYOUTS and saved["base"] == str(base), "Foreign Direct calibration")
-    accepted = _diagnostic(base, saved["arm"])
+    # v1 is already in use. Its arm is the exact relative source path.
+    accepted = _diagnostic(base, saved.get("source", saved["arm"]))
     check(accepted and accepted[0] == saved, "Frozen Direct calibration evidence changed")
     return accepted
 
 
 def _approved(base):
-    candidates = [x for arm in LAYOUTS if (x := _diagnostic(base, arm))]
-    if len(candidates) > 1:
-        (_, first), (_, second) = candidates
+    candidates = [x for source in SOURCES if (x := _diagnostic(base, source))]
+    for _, second in candidates[1:]:
+        first = candidates[0][1]
         check(all(first[k] == second[k] for k in (*COMMON, "sampler_identity")),
               "Diagnostic layouts used different inputs")
     return candidates
+
+
+def source_plan(base):
+    """Return the verified plan that supplied the scale, never a later arrival."""
+    selected = _frozen(_canonical(base))
+    check(selected, "Missing frozen calibration")
+    return selected[1]
 
 
 def choose(base):
@@ -132,7 +161,8 @@ def binding(probe_root):
     """Legacy campaigns have no flex calibration and retain their original verifier."""
     root = _canonical(probe_root)
     check(root.name in LAYOUTS, "Expected a Direct diagnostic path")
-    saved = _frozen(root.parent)
+    base = root.parent.parent if root.parent.name == "spot" else root.parent
+    saved = _frozen(base)
     return _payload(saved[0]) if saved else None
 
 
@@ -148,3 +178,6 @@ def validate_training(plan):
     record, probe = saved
     check(all(plan[k] == probe[k] for k in COMMON) and _payload(plan) == _payload(record),
           "Training inputs or scale differ from approved diagnostic")
+    if "source" in record:
+        check(all(plan[k] == probe[k] for k in ("release", "revision", "sources")),
+              "SPOT diagnostic differs from training release")

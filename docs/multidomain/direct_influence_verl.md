@@ -22,3 +22,11 @@ Launch single_probe and probe under separate guardians. Each diagnostic checks o
 5. A slot's script fixes its layout and arm. Only the guardian can assign the current stage and latest complete checkpoint. A ready pair takes priority. Cancel only a verified unused single candidate after fencing startup under the same lock. An existing single writer finishes its 4/8 segment or the next scheduled training save and weight sync. The pair waits for terminal evidence and release of both locks, which can use allocation time. A stale successor cannot request a handoff. Resume pending validation before the next draw.
 
 CPU preflight uses real training rows and known verifier answers but simulated signed signals. Only a valid terminal GPU diagnostic and fresh 4+4 qualification establish training eligibility. Measure actual throughput, memory and curriculum behavior from accepted attempt records.
+
+### Reserved and SPOT for diagnostics and qualification
+
+The campaign's preflight_race.json flag enables both queues for the two diagnostic layouts and the 0–4 and 4–8 qualification segments. The diagnostic monitor (direct_verl.queue_race) reads original Reserved receipts and supervises isolated SPOT candidates under spot/. Each SPOT candidate waits for an identity-bound grant. A grant requires proof of termination and release of both writer locks on its paired Reserved job. All probe results remain outside the training trajectory.
+
+Use overlap=progress and halfway=keep_reserved. Preserve an ongoing Reserved diagnostic after one successful update with weight synchronization, and retire its unused SPOT candidate. Prefer SPOT before the first update if the same Reserved probe has at least two verified root terminations within the preceding day. A priority decision never cancels a different layout's diagnostic.
+
+Each qualification segment selects one active writer, with SPOT preferred on simultaneous readiness. A redundant running SPOT slot exits without launching training. Revoke queued SPOT candidates at successful update and synchronization 2 or 6 of a Reserved segment. New qualification segments can race again. Drain qualification candidates before formal continuation. Formal queue choices remain unchanged.

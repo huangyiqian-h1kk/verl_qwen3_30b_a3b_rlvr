@@ -14,18 +14,42 @@ from d3_mopd.pbs import check, event, lock, now, read, sha, stamp, write
 from d3_verl.control import peer_usage
 from . import calibration
 from .control import Guardian, END, STAGES, spot_projection
-from .control_worker import NAMES, ROUTES, job_name, process, render
+from .control_worker import NAMES, ROUTES, SPOT_NAMES, job_name, process, render
+
+QUALIFICATION = ("qualify4", "qualify8")
+RACE_QUEUES = ("spot", "reserved")
 
 
-def slot(g, folder, queue, n):
-    return dict(g.plan, queue=queue, nodes=n, hours=24, stage="train", folder=str(folder),
+def race_enabled(g, s):
+    if g.arm not in ("a", "b") or s["stage"] not in QUALIFICATION:
+        return False
+    flag = read(g.root.parent / "preflight_race.json")
+    return isinstance(flag, dict) and flag.get("enabled") is True
+
+
+def slot_key(job):
+    n, queue = job["nodes"], job["queue"]
+    check(type(n) is int and n in (1, 2) and queue in RACE_QUEUES, "invalid Direct slot")
+    if "preflight_race" in job:
+        check(job["preflight_race"] is True, "invalid qualification marker")
+        return f"{n}:{queue}"
+    return str(n)
+
+
+def slot(g, folder, queue, n, *, preflight_race=False):
+    data = dict(g.plan, queue=queue, nodes=n, hours=24, stage="train", folder=str(folder),
                 flex=True, job_name=job_name(g.arm, "train", n), plan_sha=g.plan_sha)
+    if preflight_race:
+        check(preflight_race is True and g.arm in ("a", "b"), "invalid qualification slot")
+        data["preflight_race"] = True
+    return data
 
 
 def verify_slot(g, j):
     f = Path(j["folder"])
     check(f.resolve(strict=True).parent == g.root/"attempts" and f.resolve() == f, "foreign slot")
-    data = slot(g, f, j["queue"], j["nodes"])
+    slot_key(j)
+    data = slot(g, f, j["queue"], j["nodes"], preflight_race=j.get("preflight_race", False))
     check(data["job_name"] == j["name"] and sha(f/"slot.json") == j["slot_sha"]
           and data == read(f/"slot.json") and render(data) == (f/"stage.pbs").read_text()
           and sha(f/"stage.pbs") == j["script_sha"], "slot drift")
@@ -36,6 +60,8 @@ def verify_slot(g, j):
 
 def request(g, state, j):
     data = verify_slot(g, j)
+    check(not data.get("preflight_race") or state["stage"] in QUALIFICATION,
+          "qualification-only allocation cannot run formal training")
     return dict(data, stage=state["stage"], start=state["checkpoint"], limit=STAGES[state["stage"]][1])
 
 
@@ -57,7 +83,7 @@ def observe(g, s):
     """An unknown qsub outcome keeps its original slot until PBS confirms it."""
     ready = set()
     for key, j in list(s.setdefault("slots", {}).items()):
-        check(str(j["nodes"]) == key and j["nodes"] in (1,2), "slot layout mismatch")
+        check(slot_key(j) == key, "slot layout mismatch")
         verify_slot(g,j)
         f = Path(j["folder"])
         check(not (f/"owner.json").exists(), "standby is already a writer")
@@ -126,6 +152,8 @@ def revoke(g,s,key):
 
 def grant(g,s,key):
     j = s["slots"][key]
+    check(slot_key(j) == key and (not j.get("preflight_race") or race_enabled(g, s)),
+          "unapproved Direct grant")
     f = Path(j["folder"])
     g.verify()
     check(j["nodes"] in calibration.eligible(g.root.parent), "unproven layout")
@@ -146,15 +174,20 @@ def grant(g,s,key):
         event(g.log,"GRANT", job=j, stage=req["stage"], start=req["start"], limit=req["limit"])
 
 
-def enqueue(g,s,n):
-    key = str(n)
+def enqueue(g,s,n,*,preflight_queue=None):
+    race = preflight_queue is not None
+    if race:
+        check(race_enabled(g, s) and preflight_queue in RACE_QUEUES and
+              can_queue(s, n, preflight_queue), "unapproved qualification race")
+    key = f"{n}:{preflight_queue}" if race else str(n)
     if key in s["slots"] or key in s.get("failed_layouts",{}):
         return
     if key in s.get("defer",{}) and now() < datetime.fromisoformat(s["defer"][key]):
         return
     g.verify()
     check(n in calibration.eligible(g.root.parent), "no GPU receipt")
-    preferred = ("reserved","spot") if n == 2 and g.arm == "a" else ROUTES[g.arm]
+    preferred = ((preflight_queue,) if race else
+                 ("reserved","spot") if n == 2 and g.arm == "a" else ROUTES[g.arm])
     queues = sorted(preferred,key=lambda q:q==s.get("refusals",{}).get(key))
     storage = g.client.storage()
     check((g.peer/"controller.lock").is_file(), "missing admission lock")
@@ -172,8 +205,9 @@ def enqueue(g,s,n):
             return dict(reason="other_direct_job")
         from .plan import RESERVE
         for arm in ("probe","single_probe"):
-            if any(r["Job_Name"] in NAMES[arm].values() for r in jobs.values()):
-                reserve += RESERVE[arm]
+            for probe_name in (NAMES[arm]["probe"], SPOT_NAMES[arm]):
+                if any(r["Job_Name"] == probe_name for r in jobs.values()):
+                    reserve += RESERVE[arm]
         if storage["headroom"] < reserve + sibling + g.plan["reserve_bytes"]:
             return dict(reason="storage",**storage)
         for queue in queues:
@@ -181,6 +215,11 @@ def enqueue(g,s,n):
                 if not g.client.ready(queue):
                     continue
                 if queue=="spot":
+                    # A just-accepted sibling slot may not yet appear in a
+                    # fresh qstat. Resolve its point exposure before adding more.
+                    if race and any(j.get("id") not in live for j in
+                                    [*s["slots"].values(), s.get("job") or {}] if j.get("queue") == "spot"):
+                        return dict(reason="unobserved_spot_slot")
                     projection = spot_projection(g.client,live,g.arm,n)
                     event(g.log,"SPOT_BUDGET",**projection)
                     if not projection["allowed"]:
@@ -192,19 +231,22 @@ def enqueue(g,s,n):
                 return dict(reason="stopped")
             f = g.root/"attempts"/uuid.uuid4().hex
             f.mkdir(parents=True,exist_ok=False)
-            data = slot(g,f,queue,n)
+            data = slot(g,f,queue,n,preflight_race=race)
             write(f/"slot.json",data)
             write(f/"stage.pbs",render(data))
             j = dict(nodes=n,queue=queue,folder=str(f),name=name,
                      slot_sha=sha(f/"slot.json"),script_sha=sha(f/"stage.pbs"))
+            if race:
+                j["preflight_race"] = True
             s["slots"][key] = j
             g.save(s)
             def authorized(candidate):
                 verify_slot(g,candidate)
                 current = g.load()
                 return (not g.stopped() and current["status"] not in END and
+                        (not race or (race_enabled(g, current) and can_queue(current,n,queue))) and
                         current["slots"].get(key)==candidate and
-                        (current.get("job") or {}).get("nodes",0) < n)
+                        (race or (current.get("job") or {}).get("nodes",0) < n))
             event(g.log,"SUBMIT_SLOT",job=j,checkpoint=s["checkpoint"],stage=s["stage"])
             j["id"] = g.client.submit(j,continuation=authorized)
             g.save(s)
@@ -213,17 +255,120 @@ def enqueue(g,s,n):
         return dict(reason="no_eligible_queue")
 
 
+def _reserved_progress(g, s):
+    """Persist the first verified midpoint so a retry cannot re-open SPOT."""
+    job = s["job"]
+    stage = s["stage"]
+    if (stage not in QUALIFICATION or job["queue"] != "reserved" or not job.get("preflight_race")
+            or s.get("reserved_halfway") == stage):
+        return
+    step = sum(STAGES[stage]) // 2
+    folder = Path(job["folder"])
+    update = read(folder / f"update_{step}.json") or {}
+    sync = read(folder / f"sync_{step}.json") or {}
+    if (update.get("identity") == sync.get("identity") == g.plan["identity"]
+            and update.get("step") == sync.get("step") == step and sync.get("status") == "PASS"
+            and update.get("optimizer_updates_per_rollout_batch") == 1
+            and (update.get("direct") or {}).get("status") == "PASS"):
+        g.request(s)
+        s["reserved_halfway"] = stage
+        g.save(s)
+        event(g.log, "RESERVED_HALF_COMPLETE", stage=stage, step=step, writer=job["id"],
+              update_sha=sha(folder / f"update_{step}.json"), sync_sha=sha(folder / f"sync_{step}.json"))
+
+
+def can_queue(s, n, queue):
+    """A second allocation can only start after the active segment finishes."""
+    if queue == "spot" and (s.get("reserved_halfway") == s["stage"]
+                            or s.get("released_spot", {}).get(str(n)) == s["stage"]):
+        return False
+    writer = s.get("job")
+    if not writer:
+        return s["status"] == "READY"
+    return (s["status"] == "OPEN" and writer.get("preflight_race") and
+            ((s["stage"] == "qualify4" and n > writer["nodes"])
+             or (queue == "spot" and writer["queue"] == "reserved")))
+
+
+def _qualification_race(g, s, ready):
+    def priority(key):
+        j = s["slots"][key]
+        return (RACE_QUEUES.index(j["queue"]), -j["nodes"])
+
+    # The update+sync evidence may have arrived on the same tick as an
+    # external interruption. Do not grant a slot fenced at that boundary.
+    for key, j in s["slots"].items():
+        if s["status"] == "READY" and j["queue"] == "spot" and not can_queue(s, j["nodes"], "spot"):
+            ready.discard(key)
+            revoke(g, s, key)
+    if s["status"] == "READY" and ready:
+        key = min(ready, key=priority)
+        grant(g, s, key)
+        ready.remove(key)
+    if s["status"] == "OPEN":
+        # No allocation in slots has a writer lease. Keep at most one running
+        # successor for the 4 -> 8 restart. Never interrupt a running update.
+        standby = None
+        for key in sorted(s["slots"], key=priority):
+            j = s["slots"][key]
+            if (Path(j["folder"]) / "revoked.json").exists():
+                continue
+            if j["queue"] == "spot" and j.get("pbs") == "R":
+                # A running standby has no writer lease. Let it exit through
+                # its gate, never qdel a running job or wait idle until step 4.
+                released = s.setdefault("released_spot", {})
+                if released.get(str(j["nodes"])) != s["stage"]:
+                    released[str(j["nodes"])] = s["stage"]
+                    g.save(s)
+                    event(g.log, "RELEASE_IDLE_SPOT", stage=s["stage"], writer=s["job"]["id"],
+                          id=j["id"], nodes=j["nodes"])
+                revoke(g, s, key)
+                continue
+            if (s["job"]["queue"] == "reserved" and j["queue"] == "spot"
+                    and can_queue(s, j["nodes"], "spot") and j.get("pbs") in ("Q","H")):
+                continue
+            if can_queue(s, j["nodes"], j["queue"]) and standby is None:
+                if key in ready:
+                    standby = key
+                continue
+            revoke(g, s, key)
+        if standby or s.get("reserved_halfway") == s["stage"]:
+            return
+    if any(not j.get("id") or not j.get("pbs") for j in s["slots"].values()):
+        return dict(reason="reconcile_standby")
+    layouts = sorted(calibration.eligible(g.root.parent))
+    options = [(n, q) for n in layouts for q in RACE_QUEUES if can_queue(s,n,q)
+               and f"{n}:{q}" not in s.get("failed_layouts", {})]
+    if not options and not s.get("job") and not s["slots"]:
+        s.update(status="BLOCKED", error="no eligible qualification slot after standby error")
+        g.save(s)
+        return
+    return {f"{n}:{q}": enqueue(g,s,n,preflight_queue=q) for n,q in options
+            if f"{n}:{q}" not in s["slots"]}
+
+
 def advance(g,s):
     # Complete or reconcile the sole writer before considering any standby.
     if s["status"] == "OPEN":
+        _reserved_progress(g, s)
         g.reconcile(s)
     ready = observe(g,s)
     if s["status"] in END:
         for key in list(s["slots"]):
             revoke(g,s,key)
         return
+    race = race_enabled(g, s)
+    race_keys = [k for k,j in s["slots"].items() if j.get("preflight_race")]
+    if not race and (race_keys or (s.get("job") or {}).get("preflight_race")):
+        # Drain all temporary slots before normal queue selection. In
+        # particular a preflight B SPOT slot can never run a training step.
+        for key in race_keys:
+            revoke(g,s,key)
+        return dict(reason="draining_qualification_slots")
     if s.get("retry_after") and now()<datetime.fromisoformat(s["retry_after"]):
         return dict(reason="external_retry_backoff")
+    if race and (not s.get("job") or s["job"].get("preflight_race")) and len(race_keys) == len(s["slots"]):
+        return _qualification_race(g,s,ready)
     if s["status"] == "READY" and ready:
         grant(g,s,"2" if "2" in ready else "1")
     current = s.get("job",{}).get("nodes",0)

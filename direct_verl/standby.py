@@ -9,7 +9,7 @@ import time
 from d3_mopd import pbs
 from d3_mopd.pbs import check, lock, now, read, sha, write
 from .control_worker import allocation, process, render, worker
-from .flex import slot as expected_slot
+from .flex import QUALIFICATION, slot as expected_slot, slot_key
 
 SUBMIT_GRACE = 180
 GUARDIAN_GRACE = 300
@@ -18,7 +18,8 @@ POLL = 10
 
 def _check_slot(controller, folder, slot, jid):
     nodes, _ = allocation(slot)
-    expected = expected_slot(controller, folder, slot["queue"], nodes)
+    expected = expected_slot(controller, folder, slot["queue"], nodes,
+                             preflight_race=slot.get("preflight_race", False))
     check(slot == expected and slot["flex"] is True and
           (folder / "stage.pbs").read_text() == render(slot), "unbound standby slot")
     check(pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
@@ -71,20 +72,28 @@ def standby(controller, folder):
                 state = controller.load()
                 if state["status"] in ("BLOCKED", "DONE"):
                     return _retire(folder, jid, state["status"])
+                if slot.get("preflight_race") and state["stage"] not in QUALIFICATION:
+                    return _retire(folder, jid, "qualification_finished")
                 job = state.get("job") or {}
                 if job.get("id") == jid:
                     check(job["folder"] == str(folder), "foreign standby assignment")
                     req = controller.request(state)
+                    if slot.get("preflight_race"):
+                        check(slot_key(job) == slot_key(slot) and job["slot_sha"] == slot_sha
+                              and req["stage"] == state["stage"] and req["stage"] in QUALIFICATION,
+                              "foreign qualification assignment")
                     check(all(req.get(k) == v for k, v in slot.items() if k != "stage")
                           and render(req) == render(slot), "assignment changed standby resources")
                     _check_slot(controller, folder, slot, jid)
                     break
                 check(job.get("folder") != str(folder) or not job.get("id"), "wrong assigned PBS ID")
-                pending = state.get("slots", {}).get(str(slot["nodes"]))
+                pending = state.get("slots", {}).get(slot_key(slot))
                 if not pending or pending["folder"] != str(folder):
                     return _retire(folder, jid, "slot_withdrawn")
                 check(pending.get("id") in (None, jid) and pending["slot_sha"] == slot_sha,
                       "wrong pending PBS slot")
+                if slot.get("preflight_race"):
+                    check(slot_key(pending) == slot_key(slot), "wrong pending qualification queue")
                 beat = read(controller.directory / "heartbeat.json")
                 if beat:
                     check(beat["plan_sha"] == controller.plan_sha, "foreign guardian heartbeat")

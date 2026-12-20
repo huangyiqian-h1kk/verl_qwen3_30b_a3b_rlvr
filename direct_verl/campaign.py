@@ -148,14 +148,19 @@ def run(base, expected):
 
 def flex_cycle(base, log):
     states = {}
-    for arm in calibration.LAYOUTS:
-        status = read(base/arm/"guardian"/"state.json") or {}
-        states[arm] = status.get("status","PENDING")
+    for source in calibration.SOURCES:
+        root = base / source
+        status = read(root / "guardian" / "state.json") or {}
+        pending = "UNREGISTERED" if source.startswith("spot/") and not root.parent.exists() else "PENDING"
+        state = status.get("status", pending)
+        if state not in ("DONE", "BLOCKED") and not permitted(root.parent, root):
+            state = "STOPPED"
+        states[source.replace("/", "_")] = state
     bound = calibration.choose(base)
     if not bound:
-        return ("BLOCKED" if set(states.values()) == {"BLOCKED"} else "DIAGNOSTICS"), states
-    frozen = read(base/calibration.FILE)
-    source = read(base/frozen["arm"]/"plan.json")
+        ended = all(s in ("BLOCKED", "UNREGISTERED", "STOPPED", "CANCELLED") for s in states.values())
+        return ("BLOCKED" if ended else "DIAGNOSTICS"), states
+    source = calibration.source_plan(base)
     for arm in ("a","b"):
         root = base/arm
         if not permitted(base,root):

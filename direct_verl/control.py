@@ -22,7 +22,7 @@ from d3_verl.control import (Guardian as _PBSProtocol, classify, peer_usage,
                              require_save_headroom as require_save_headroom, status as _pbs_status,
                              valid_start as _valid_training_start)
 from . import JOINT_ARMS, PROBES
-from .control_worker import (NAMES, RELEASE, ROUTES, hours_for_arm, nodes_for_arm,
+from .control_worker import (NAMES, RELEASE, ROUTES, SPOT_NAMES, hours_for_arm, nodes_for_arm,
                              render, worker)
 
 STAGES = {"qualify4": (0, 4), "qualify8": (4, 8), "train": (8, 200)}
@@ -31,7 +31,8 @@ END = {"BLOCKED", "DONE"}
 
 
 def _stopped(root):
-    return (root / "STOP").exists() or (root.parent / "STOP").exists()
+    return ((root / "STOP").exists() or (root.parent / "STOP").exists()
+            or (root.parent.name == "spot" and (root.parent.parent / "STOP").exists()))
 
 
 def status(root):
@@ -122,6 +123,9 @@ class Guardian(_PBSProtocol):
     def verify(self):
         super().verify()
         self.arm = self.plan["arm"]
+        self.shadow = self.arm in PROBES and self.root.parent.name == "spot"
+        self.routes = ("spot",) if self.shadow else ROUTES[self.arm]
+        self.names = {"probe":SPOT_NAMES[self.arm]} if self.shadow else NAMES[self.arm]
         self.flexible = self.plan.get("schema") == "direct-verl-flex-r1-v2"
         if self.flexible:
             check(self.arm in ("a","b"), "bad flex arm")
@@ -165,8 +169,13 @@ class Guardian(_PBSProtocol):
             pending = list(slots.values())
             assigned = state.get("job")
             items = pending + ([assigned] if assigned else [])
-            check(all(key in ("1","2") and str(job["nodes"]) == key for key,job in slots.items())
-                  and len({j["nodes"] for j in items}) == len(items)
+            from .flex import slot_key
+            check(all(key == slot_key(job) for key,job in slots.items())
+                  and (not assigned or not assigned.get("preflight_race") or state["stage"] in ("qualify4","qualify8"))
+                  and len({(j["nodes"],j["queue"]) for j in items}) == len(items)
+                  and all(x["nodes"] != y["nodes"] or (x.get("preflight_race") is True
+                          and y.get("preflight_race") is True)
+                          for i,x in enumerate(items) for y in items[i+1:])
                   and len({j["folder"] for j in items}) == len(items)
                   and len({j["id"] for j in items if j.get("id")}) == sum(bool(j.get("id")) for j in items),
                   "duplicate or unbound Direct allocation")
@@ -185,11 +194,11 @@ class Guardian(_PBSProtocol):
 
     def payload(self, state, folder, queue):
         stage, start = state["stage"], state["checkpoint"]
-        check(queue in ROUTES[self.arm] and stage in NAMES[self.arm] and valid_start(stage, start),
+        check(queue in self.routes and stage in self.names and valid_start(stage, start),
               "invalid recovery step or queue")
         limit = 2 if stage == "probe" else STAGES[stage][1]
         return dict(self.plan, folder=str(folder), start=start, limit=limit, stage=stage, queue=queue,
-                    nodes=self.nodes, hours=self.hours, job_name=NAMES[self.arm][stage], plan_sha=self.plan_sha)
+                    nodes=self.nodes, hours=self.hours, job_name=self.names[stage], plan_sha=self.plan_sha)
 
     def request(self, state):
         job = state["job"]
@@ -280,7 +289,7 @@ class Guardian(_PBSProtocol):
               "missing shared admission lock")
         choices = {}
         ready = []
-        for queue in ROUTES[self.arm]:
+        for queue in self.routes:
             try:
                 if self.client.ready(queue):
                     ready.append(queue)
@@ -308,9 +317,14 @@ class Guardian(_PBSProtocol):
             # Compute headroom for both diagnostic layouts if both are open.
             # They have separate roots, supervisor locks and immutable outputs.
             from .plan import RESERVE
-            for companion in PROBES - {self.arm}:
-                if any(row["Job_Name"] in NAMES[companion].values() for row in jobs.values()):
-                    sibling += RESERVE[companion]
+            for companion in PROBES:
+                for name in (NAMES[companion]["probe"],SPOT_NAMES[companion]):
+                    if name not in self.names.values() and any(row["Job_Name"] == name for row in jobs.values()):
+                        sibling += RESERVE[companion]
+            if self.shadow:
+                for key in ("a", "b"):
+                    if any(row["Job_Name"].startswith("0390_di_"+key+"1") for row in jobs.values()):
+                        sibling += RESERVE[key]
             info = dict(account_nodes=counts, requested=self.nodes, jobs=nodes, choices=choices,
                         peer_reserve=reserved, sibling_reserve=sibling,
                         required=self.plan["reserve_bytes"], **storage)
@@ -318,7 +332,7 @@ class Guardian(_PBSProtocol):
             # inform point projections and the audit, not a private node cap.
             if storage["headroom"] < reserved + sibling + self.plan["reserve_bytes"]:
                 return dict(reason="storage_reserve", **info)
-            if any(row["Job_Name"] in NAMES[self.arm].values() for row in jobs.values()):
+            if any(row["Job_Name"] in self.names.values() for row in jobs.values()):
                 return dict(reason="other_direct_writer", **info)
             for queue in ready:
                 if queue == "spot":

@@ -1,6 +1,9 @@
 """Bind PBS, the allocated hosts and MPI ranks to one immutable Direct request."""
+from contextlib import ExitStack, nullcontext
+from datetime import datetime
 import os
 from pathlib import Path
+import pwd
 import shlex
 import signal
 import socket
@@ -21,6 +24,8 @@ NAMES = {
     "a": {"qualify4": "0390_di_a1q1", "qualify8": "0390_di_a1q2", "train": "0390_di_a1"},
     "b": {"qualify4": "0390_di_b1q1", "qualify8": "0390_di_b1q2", "train": "0390_di_b1"},
 }
+SPOT_NAMES = {"single_probe": "0390_di_spr_sp", "probe": "0390_di_pr_sp"}
+SPOT_HEARTBEAT_GRACE = 300
 # Submit once to the first admissible queue. Never race copies of an update.
 ROUTES = {"single_probe": ("reserved",), "probe": ("reserved", "spot"),
           "a": ("spot", "reserved"), "b": ("reserved",)}
@@ -49,15 +54,30 @@ def job_name(arm, stage, nodes):
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
     arm, stage, queue = request.get("arm"), request.get("stage"), request.get("queue")
-    check(isinstance(arm, str) and arm in ROUTES and queue in ROUTES[arm]
+    check(isinstance(arm, str) and arm in ROUTES
           and isinstance(stage, str) and stage in NAMES[arm], "forbidden Direct arm, stage or queue")
     flex = request.get("flex", False)
     check(type(flex) is bool and (not flex or arm in ("a", "b")), "invalid Direct standby request")
+    root = request.get("root")
+    shadow = arm in SPOT_NAMES and isinstance(root, str) and Path(root).parent.name == "spot"
+    if shadow:
+        check(queue == "spot" and Path(root).name == arm and Path(root).is_absolute()
+              and ".." not in Path(root).parts and isinstance(request.get("folder"), str)
+              and Path(request["folder"]).parent == Path(root) / "attempts", "foreign SPOT probe")
+    else:
+        # A flex slot uses a train placeholder until a real update range is assigned.
+        placeholder = stage == "train" and "start" not in request and "limit" not in request
+        preflight = (arm == "b" and flex and queue == "spot"
+                     and request.get("preflight_race") is True
+                     and (placeholder or stage in ("qualify4", "qualify8")))
+        check(queue in ROUTES[arm] or preflight, "forbidden Direct queue")
     nodes, hours = request.get("nodes", nodes_for_arm(arm)), hours_for_arm(arm)
     name = job_name(arm, "train" if flex else stage, nodes)
+    if shadow:
+        name = SPOT_NAMES[arm]
     check(request.get("job_name") == name, "wrong Direct job name")
     # The original dual-node requests omit both resource fields.
-    if flex or arm == "single_probe" or "nodes" in request or "hours" in request:
+    if shadow or flex or arm == "single_probe" or "nodes" in request or "hours" in request:
         check("nodes" in request and type(request.get("hours")) is int and request["hours"] == hours,
               "unexpected Direct allocation size or duration")
     return nodes, hours
@@ -164,6 +184,61 @@ def run_mpi(folder, request, lease, client):
     return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 
 
+def _worker_inputs(controller, folder, jid, shadow):
+    state = controller.load()
+    job = state.get("job") or {}
+    check(job.get("folder") == str(folder) and job.get("id", jid) == jid
+          and job["name"] == os.environ["PBS_JOBNAME"], "stale PBS attempt")
+    request = controller.request(state)
+    nodes, _ = allocation(request)
+    check(request["job_name"] == job["name"], "wrong Direct job name")
+    check(os.environ["PBS_QUEUE"] == pbs.QUEUES[request["queue"]], "wrong PBS queue")
+    check(not (folder / "owner.json").exists() and not controller.stopped(), "fenced worker")
+    check(not pbs.active(controller.root / "writer.lock"), "existing native writer")
+    check(controller.latest() == request["start"], "checkpoint changed while queued")
+    hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
+    check(len(hosts) == nodes, f"expected {nodes} unique PBS hosts, got {len(hosts)}")
+    if shadow:
+        check(request["root"] == str(controller.root) and request["arm"] == controller.root.name
+              and job["request_sha"] == sha(folder / "request.json")
+              and read(folder / "submitted.json")["id"] == jid, "foreign SPOT probe request")
+        check(pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
+              and os.environ.get("PBS_O_LOGNAME", pbs.ACCOUNT) == pbs.ACCOUNT, "wrong PBS job owner")
+        physical = {host.split(".")[0] for host in hosts}
+        check(len(physical) == nodes and socket.gethostname().split(".")[0] in physical,
+              "unexpected SPOT probe hosts")
+    return job, request, hosts
+
+
+def _withdraw(folder, jid, reason):
+    if (folder / "spot_ready.json").exists():
+        (folder / "spot_ready.json").rename(folder / "spot_ready_last.json")
+    write(folder / "spot_exit.json", dict(id=jid, reason=reason, **process()))
+    return 0
+
+
+def _spot_granted(folder, jid, job):
+    """Publish readiness under the cancellation gate. Only the arbiter grants."""
+    identity = dict(id=jid, request_sha=job["request_sha"])
+    grant = read(folder / "spot_grant.json")
+    if grant is not None:
+        check(all(grant.get(k) == v for k, v in identity.items()), "wrong SPOT grant")
+        return True
+    write(folder / "spot_ready.json", dict(**identity, **process()))
+    return False
+
+
+def _spot_health(controller, folder, started):
+    base = controller.root.parents[1]
+    if controller.stopped() or (base / "STOP").exists() or (folder / "revoked.json").exists():
+        return "stopped_or_revoked"
+    beat = read(base / "queue_race.json")
+    if not beat:
+        return "missing_arbiter" if time.monotonic() - started >= SPOT_HEARTBEAT_GRACE else "waiting"
+    age = (pbs.now() - datetime.fromisoformat(beat["utc"])).total_seconds()
+    return "ready" if -30 <= age <= SPOT_HEARTBEAT_GRACE else "stale_arbiter"
+
+
 def worker(controller, folder):
     folder = folder.resolve(strict=True)
     check(folder.parent == controller.root / "attempts", "foreign PBS attempt")
@@ -177,23 +252,34 @@ def worker(controller, folder):
             break
         time.sleep(1)
     check(submit and submit["id"] == jid, "unconfirmed PBS submission")
-    with pbs.lock(controller.directory / "writer.lock") as lease:
-        state = controller.load()
-        job = state.get("job") or {}
-        check(job.get("folder") == str(folder) and job.get("id", jid) == jid
-              and job["name"] == os.environ["PBS_JOBNAME"], "stale PBS attempt")
-        request = controller.request(state)
-        nodes, _ = allocation(request)
-        check(request["job_name"] == job["name"], "wrong Direct job name")
-        check(os.environ["PBS_QUEUE"] == pbs.QUEUES[request["queue"]], "wrong PBS queue")
-        check(not (folder / "owner.json").exists() and not controller.stopped(), "fenced worker")
-        check(not pbs.active(controller.root / "writer.lock"), "existing native writer")
-        check(controller.latest() == request["start"], "checkpoint changed while queued")
-        hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
-        check(len(hosts) == nodes, f"expected {nodes} unique PBS hosts, got {len(hosts)}")
-        write(folder / "hosts", "".join(h + "\n" for h in hosts))
-        write(folder / "python.txt", request["python"] + "\n")
-        write(folder / "owner.json", dict(id=jid, request_sha=job["request_sha"], **process()))
+    shadow = controller.root.parent.name == "spot" and controller.root.name in SPOT_NAMES
+    writer = controller.directory / "writer.lock"
+    started = time.monotonic()
+    with ExitStack() as stack:
+        while True:
+            with pbs.lock(folder.parent / "gate.lock", wait=True) if shadow else nullcontext():
+                granted = not shadow
+                if shadow:
+                    health = _spot_health(controller, folder, started)
+                    if health == "ready":
+                        check(not pbs.active(writer), "existing probe writer")
+                        job, _, _ = _worker_inputs(controller, folder, jid, True)
+                        granted = _spot_granted(folder, jid, job)
+                    elif health != "waiting":
+                        return _withdraw(folder, jid, health)
+                if granted:
+                    # Acquire and mark ownership before dropping the gate. Do not
+                    # hold the cancellation gate during MPI or while waiting.
+                    lease = stack.enter_context(pbs.lock(writer))
+                    job, request, hosts = _worker_inputs(controller, folder, jid, shadow)
+                    if shadow and (_spot_health(controller, folder, started) != "ready"
+                                   or not _spot_granted(folder, jid, job)):
+                        return _withdraw(folder, jid, "grant_withdrawn")
+                    write(folder / "hosts", "".join(h + "\n" for h in hosts))
+                    write(folder / "python.txt", request["python"] + "\n")
+                    write(folder / "owner.json", dict(id=jid, request_sha=job["request_sha"], **process()))
+                    break
+            time.sleep(10)
         try:
             return run_mpi(folder, request, lease, pbs.PBS(folder / "commands.jsonl"))
         except Exception as exc:
