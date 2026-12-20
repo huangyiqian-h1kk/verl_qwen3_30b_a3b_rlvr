@@ -1,0 +1,373 @@
+"""Three/four-node Direct probes only. Eight ranks own the sole trainable actor.
+
+Every node hosts two TP4 student engines. The teacher and reward pools reuse
+those exact GPUs, only after all rollout engines have acknowledged sleep.
+"""
+import json
+import math
+import os
+import time
+from contextlib import contextmanager
+from copy import deepcopy
+from pathlib import Path
+
+from d3_verl import topology as joint
+from d4_mopd import DOMAINS, phase_runtime as phase
+from d4_mopd.phase_runtime import _need
+from d4_teachers.common import read
+from .scale_rollout import BATCH, CONCURRENCY, WINDOW, SlotRouter
+
+POOLS = ("global_pool", "teacher_pool", "reward_pool", "extra_pool")
+AGENT = __name__ + ".ScaleAgentLoopManager"
+CHECKPOINT = __name__ + ".ScaleCheckpointEngineManager"
+_ADAPTERS = ("ScaleClient", "ScaleAgentLoopManager", "ScaleLLMServerManager", "ScaleCheckpointEngineManager")
+
+
+def configure(config, nodes):
+    joint.validate_config(config)
+    config.mopd.scale_nodes = nodes
+    rollout = config.actor_rollout_ref.rollout
+    rollout.agent.agent_loop_manager_class = AGENT
+    rollout.checkpoint_manager_class = CHECKPOINT
+    validate_config(config)
+    return config
+
+
+def validate_config(config):
+    nodes = config.mopd.scale_nodes
+    roll = config.actor_rollout_ref.rollout
+    _need(type(nodes) is int and nodes in (3, 4) and roll.agent.agent_loop_manager_class == AGENT
+          and roll.checkpoint_manager_class == CHECKPOINT and config.mopd.direct_arm == "probe"
+          and (config.mopd.segment_start, config.mopd.segment_limit) == (0, 2)
+          and config.trainer.save_freq == config.trainer.test_freq == -1 and not config.trainer.val_before_train,
+          "Scale layout is only available to independent two-step diagnostics")
+    # Apply the original pinned budgets and Megatron layout to a copy without
+    # depending on any mutable global change to existing joint adapters.
+    baseline = deepcopy(config)
+    baseline.actor_rollout_ref.rollout.agent.agent_loop_manager_class = joint.__name__ + ".JointAgentLoopManager"
+    baseline.actor_rollout_ref.rollout.checkpoint_manager_class = joint.__name__ + ".JointCheckpointEngineManager"
+    joint.validate_config(baseline)
+    return nodes
+
+
+def check_replicas(actor, replicas, nodes):
+    _need(nodes in (3, 4) and actor.world_size == len(actor.workers) == 8,
+          "Expected one eight-rank Megatron actor")
+    _need([r.replica_rank for r in replicas] == list(range(nodes * 2))
+          and [r.rollout_mode.name for r in replicas] == ["HYBRID"] * 2 + ["COLOCATED"] * (nodes*2-2),
+          "Missing or duplicate scale student replica")
+    _need(all(r.world_size == len(r.workers) == r.config.tensor_model_parallel_size == 4
+              and len(r.servers) == r.nnodes == 1 and r.config.enable_sleep_mode
+              and r.config.free_cache_engine and r.server_handle is not None and r.server_address for r in replicas)
+          and len({r.server_address for r in replicas}) == 2 * nodes, "Wrong TP4 replica or endpoint")
+    _need(all(x is y for x, y in zip(actor.workers, replicas[0].workers + replicas[1].workers, strict=True)),
+          "Hybrid replicas must share actor ranks")
+
+
+def check_placement(student, teachers, nodes):
+    _need(nodes in (3, 4) and len(student) == nodes * 8, "Incomplete student placement")
+    proof = joint.check_placement(student[:8], student[8:16], teachers)
+    hosts = []
+    for i in range(nodes):
+        group = student[i*8:i*8+8]
+        host = group[0][0]
+        _need(host and host not in hosts and len(set(group)) == 8 and all(h == host for h, _ in group),
+              "Student pools must map to distinct eight-GPU nodes")
+        hosts.append(host)
+    proof.update(student_devices=student, node_ids=hosts, reward_pool_node=hosts[2])
+    return proof
+
+
+async def _launch(manager, teachers, pools):
+    from verl.single_controller.ray.base import split_resource_pool
+
+    nodes = validate_config(manager.config)
+    _need(manager.start_rank == 0 and manager.worker_group.world_size == 8 and teachers.phase_state == "ASLEEP"
+          and manager.rollout_resource_pool is pools["global_pool"] and teachers.resource_pool is pools["teacher_pool"]
+          and set(pools) == set(POOLS[:nodes]), "Unexpected scale pools")
+    parts = []
+    for name in POOLS[1:nodes]:
+        pool = pools[name]
+        pair = split_resource_pool(pool, split_size=4)
+        _need(pool.world_size == 8 and [p.start_bundle_index for p in pair] == [0, 4]
+              and all(p.world_size == 4 and p.pgs is pool.pgs for p in pair), "Unbound TP4 placement group")
+        parts.extend(pair)
+    fleet = [manager.rollout_replica_class(replica_rank=i, config=manager.rollout_config,
+             model_config=manager.model_config, gpus_per_node=8) for i in range(2 * nodes)]
+    recorder = teachers.phase_recorder
+    with recorder.stage("joint_student_init", nodes=nodes):
+        await phase.await_all([r.init_hybrid(manager.worker_group) for r in fleet[:2]]
+                              + [r.init_colocated(p) for r, p in zip(fleet[2:], parts, strict=True)])
+        check_replicas(manager.worker_group, fleet, nodes)
+        groups = teachers.teacher_model_managers
+        _need(set(groups) == set(DOMAINS) and all(len(m.rollout_replicas) == 1 for m in groups.values()),
+              "Expected four distinct teachers")
+        teachers_tp2 = [groups[d].rollout_replicas[0] for d in DOMAINS]
+        _need(all(len(t.workers) == t.config.tensor_model_parallel_size == 2 for t in teachers_tp2),
+              "Teacher TP2 groups changed")
+        loc = await phase.await_all([w.__ray_call__.remote(joint._worker_location)
+                                     for r in fleet + teachers_tp2 for w in r.workers])
+        ranks = await phase.await_all([w.get_replica_rank.remote() for r in fleet[2:] for w in r.workers])
+        _need(ranks == [i for i in range(2, nodes*2) for _ in range(4)], "Bad NCCL receiver ranks")
+        recorder.event("joint_placement", "VERIFIED", nodes=nodes, auxiliary_ranks=ranks,
+                       **check_placement(loc[:-8], loc[-8:], nodes))
+    manager.rollout_replicas = fleet
+    manager.server_handles = [r.server_handle for r in fleet]
+    manager.server_addresses = [r.server_address for r in fleet]
+
+
+async def _publish(manager, step):
+    from d3_verl.weight_sync import _remote_group
+    actor, fleet, runtime = manager.actor_wg, manager.replicas, manager.phase_runtime
+    runtime.assert_training_ready()
+    nodes = manager.nodes
+    _need(type(step) is int and step == (0 if manager.published_step is None else manager.published_step + 1)
+          and 0 <= step <= 2 and manager.backend == "nccl", "Nonsequential scale policy")
+    check_replicas(actor, fleet, nodes)
+    handles = [w for r in fleet[2:] for w in r.workers]
+    _need(len(set(handles)) == (nodes-1)*8, "Duplicate or missing remote NCCL receivers")
+    group = _remote_group(handles)
+    _need(group.world_size == len(handles), "Missing NCCL rank")
+    with runtime.recorder.stage("student_weight_sync", step=step):
+        started = time.monotonic()
+        await phase.await_all([r.wake_up() for r in fleet[2:]])
+        manager.build_process_group(group)
+        await phase.await_all([*actor.update_weights(global_steps=step, mode="nccl"),
+                               *group.update_weights(global_steps=step)])
+        await phase.await_all([*actor.execute_checkpoint_engine(["finalize"] * actor.world_size),
+                               *group.execute_checkpoint_engine(["finalize"] * group.world_size)])
+        middle = time.monotonic()
+        await phase.await_all(actor.update_weights(global_steps=step, mode="naive"))
+        versions = await phase.await_all([r.server_handle.__ray_call__.remote(joint._version) for r in fleet])
+        _need(versions == [(i, step) for i in range(2*nodes)], "Stale or missing rollout weights")
+        runtime.recorder.event("joint_versions", "VERIFIED", step=step, versions=versions)
+        manager.published_step, manager.student_asleep = step, False
+        return {"joint/remote_seconds": middle - started, "joint/hybrid_seconds": time.monotonic() - middle}
+
+
+def _load_adapters():
+    if all(key in globals() for key in _ADAPTERS):
+        return
+    import ray
+    from verl.checkpoint_engine import CheckpointEngineManager
+    from verl.experimental.agent_loop.agent_loop import AgentLoopManager
+    from verl.utils.ray_utils import auto_await
+    from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
+
+    class ScaleClient(LLMServerClient):
+        """The native generation call stays unchanged. Release a slot after actual decode."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._requests = {}
+
+        async def _acquire_server(self, request_id, **extra):
+            rank, handle = await self._load_balancer.acquire.remote(
+                request_id, int(extra["priority"]), len(extra["prompt_ids"]), int(extra["sampling_params"]["max_tokens"]))
+            self._requests[request_id] = rank
+            return rank, handle
+
+        def _release_server(self, server_id, request_id=None):
+            # Parent generate() calls this synchronously in finally. The wrapper
+            # below waits for the receipt, including exact response length/version.
+            _need(self._requests.get(request_id) == server_id, "Wrong server returned a response")
+
+        async def generate(self, request_id, **kwargs):
+            output = await super().generate(request_id=request_id, **kwargs)
+            rank = self._requests.pop(request_id)
+            await self._load_balancer.complete.remote(request_id, rank, len(output.token_ids),
+                                                      output.extra_fields["global_steps"])
+            return output
+
+    class ScaleLLMServerManager(LLMServerManager):
+        async def _initialize_llm_servers(self, start_rank=None):
+            _need(start_rank is None and self._load_balancer_cls is None, "Alternate router configured")
+            await _launch(self, self.parked_teachers, self.pools)
+
+        async def _init_global_load_balancer(self):
+            self.global_load_balancer = ray.remote(num_cpus=0, max_concurrency=CONCURRENCY)(
+                SlotRouter).remote(self.server_handles)
+
+        def get_client(self):
+            return super().get_client(client_cls=ScaleClient)
+
+    class ScaleCheckpointEngineManager(CheckpointEngineManager):
+        def __init__(self, config, actor_wg, replicas):
+            self.nodes = len(replicas) // 2
+            check_replicas(actor_wg, replicas, self.nodes)
+            super().__init__(config=config, actor_wg=actor_wg, replicas=replicas)
+            self.student_asleep = False
+            self.published_step = None
+            self.phase_runtime = None
+
+        sleep_replicas = joint.JointCheckpointEngineManager.sleep_replicas
+
+        @auto_await
+        async def update_weights(self, global_steps=None):
+            try:
+                return await _publish(self, global_steps)
+            except BaseException:
+                if self.phase_runtime is not None:
+                    self.phase_runtime.state = "FAILED"
+                raise
+
+    class ScaleAgentLoopManager(phase.PhasedAgentLoopManager):
+        @auto_await
+        async def generate_sequences(self, prompts):
+            from . import scale_scoring
+            runtime = self.phase_runtime
+            uids = list(prompts.non_tensor_batch["uid"])
+            domains = [str(x) for x in prompts.non_tensor_batch["data_source"]]
+            step = int(prompts.meta_info["global_steps"])
+            version = runtime.checkpoint.published_step
+            _need(len(prompts) == BATCH == len(set(uids)) and not prompts.meta_info.get("validate", False)
+                  and version == step-1, "Wrong draw or stale student")
+            if "priority" in prompts.non_tensor_batch:
+                _need(list(prompts.non_tensor_batch["priority"]) == list(range(BATCH)), "Unexpected priority")
+
+            async def generation():
+                await self.router.begin.remote(step, version, domains)
+                batch = await AgentLoopManager.generate_sequences(self, prompts)
+                joint.check_response_versions(batch, version)
+                fields = batch.non_tensor_batch
+                phase.require_same_order(uids, fields[phase.FIELDS[0]])
+                phase.require_same_order(domains, fields[phase.FIELDS[1]])
+                rows, report = await self.router.finish.remote(step)
+                _need(len(rows) == BATCH and all((p, r) == (pl, rl) for (p, r, _), pl, rl in zip(
+                    rows, fields[phase.FIELDS[3]], fields[phase.FIELDS[4]], strict=True)),
+                    "Router and measured generation lengths disagree")
+                runtime.recorder.event("joint_dispatch", "VERIFIED", validation=False, **report)
+                return batch
+
+            async def scoring(batch):
+                return await scale_scoring.parallel_score(self, prompts, batch)
+
+            return await runtime.generate(generation, scoring, validate=False, expected_count=BATCH)
+
+    for cls in (ScaleClient, ScaleAgentLoopManager, ScaleLLMServerManager, ScaleCheckpointEngineManager):
+        cls.__qualname__ = cls.__name__
+        globals()[cls.__name__] = cls
+
+
+def __getattr__(name):
+    if name in _ADAPTERS:
+        _load_adapters()
+        return globals()[name]
+    raise AttributeError(name)
+
+
+def _bind(trainer, observer=None):
+    nodes = validate_config(trainer.config)
+    manager, teachers = trainer.llm_server_manager, trainer.teacher_model_manager
+    agent, checkpoint = trainer.async_rollout_manager, trainer.checkpoint_manager
+    _need(isinstance(teachers, phase.ParkedMultiTeacherModelManager)
+          and isinstance(manager, ScaleLLMServerManager) and manager.parked_teachers is teachers
+          and isinstance(agent, ScaleAgentLoopManager) and isinstance(agent.llm_client, ScaleClient)
+          and isinstance(checkpoint, ScaleCheckpointEngineManager) and checkpoint.student_asleep
+          and checkpoint.nodes == nodes and checkpoint.replicas is manager.get_replicas(), "Bad scale binding")
+    check_replicas(trainer.actor_rollout_wg, checkpoint.replicas, nodes)
+    agent.router = manager.global_load_balancer
+    agent.scale_tokenizer = trainer.tokenizer
+    agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
+    if observer is not None:
+        teachers.phase_recorder.observer = observer
+    runtime = phase.PhaseRuntime(checkpoint, teachers, teachers.phase_recorder)
+    checkpoint.phase_runtime = agent.phase_runtime = trainer.phase_runtime = runtime
+    return runtime
+
+
+@contextmanager
+def install():
+    """Install only while this independent Ray driver owns the native startup hooks."""
+    original = phase.teacher_initialization_hook
+    with phase._INIT_LOCK:
+        _need(original is joint._NATIVE_HOOK, "Nested scale hook")
+        joint.verify_upstream_contract()
+        pools = {}
+
+        def pool_manager(config, mapping):
+            from verl.single_controller.ray.base import ResourcePoolManager
+            from verl.trainer.ppo.utils import Role
+            nodes = validate_config(config)
+            _need(set(mapping) in ({Role.ActorRollout, Role.TeacherModel},
+                                    {Role.ActorRolloutRef, Role.TeacherModel}), "Unexpected scale role")
+            return ResourcePoolManager(resource_pool_spec={k: [8] for k in POOLS[:nodes]},
+                mapping={r: POOLS[int(r == Role.TeacherModel)] for r in mapping},
+                max_colocate_count=3, resource_pool_dict=pools)
+
+        @contextmanager
+        def hook(config, observer=None):
+            from verl.experimental import teacher_loop
+            from verl.trainer.ppo import ray_trainer
+            from verl.workers.rollout.llm_server import LLMServerManager
+            _load_adapters()
+            with original(config, observer):
+                _need(ray_trainer.LLMServerManager is LLMServerManager, "Competing rollout hook")
+
+                class BoundManager(ScaleLLMServerManager):
+                    parked_teachers = None
+
+                BoundManager.pools = pools
+
+                class Capture(teacher_loop.MultiTeacherModelManager):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        _need(self.phase_state == "ASLEEP" and BoundManager.parked_teachers is None,
+                              "Missing or repeated parked teachers")
+                        BoundManager.parked_teachers = self
+
+                with joint._replace(teacher_loop, "MultiTeacherModelManager", Capture), \
+                     joint._replace(ray_trainer, "LLMServerManager", BoundManager):
+                    yield
+
+        with joint._replace(phase, "shared_resource_pool_manager", pool_manager), \
+             joint._replace(phase, "teacher_initialization_hook", hook), \
+             joint._replace(phase, "bind_phase_runtime", _bind):
+            yield
+
+
+def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None):
+    """Recheck placement, all actual response work, and every publication offline."""
+    folder = Path(folder)
+    if nodes is None:
+        nodes = read(folder / "request.json")["nodes"]
+    _need((start, end, sync_end) == (0, 2, None) and nodes in (3, 4), "Unexpected scale segment")
+    events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
+    _need(all(e["event"] != "ERROR" for e in events), "Failed scale phase")
+    verified = [e for e in events if e["event"] == "VERIFIED"]
+    placement, = [e for e in verified if e["stage"] == "joint_placement"]
+    fields = check_placement([tuple(i) for i in placement["student_devices"]],
+                             [tuple(i) for i in placement["teacher_devices"]], nodes)
+    _need(placement["nodes"] == nodes and all(fields[k] == placement[k] for k in
+          ("node_ids", "actor_node", "teacher_node", "reward_pool_node")) and
+          placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
+          "Changed rollout placement")
+    reward, = [e for e in verified if e["stage"] == "reward_replica"]
+    _need(len(reward["devices"]) == 8 and {tuple(d) for d in reward["devices"]} ==
+          set(fields["student_devices"][16:24]), "Reward group did not reuse the third rollout pool")
+    expected = ["joint_placement", "joint_versions"] + ["joint_dispatch", "joint_versions"] * end
+    _need([e["stage"] for e in verified if e["stage"].startswith("joint_")] == expected,
+          "Missing, duplicated or misplaced rollout evidence")
+    versions = [e for e in verified if e["stage"] == "joint_versions"]
+    dispatches = [e for e in verified if e["stage"] == "joint_dispatch"]
+    for step, v in enumerate(versions):
+        sync = read(folder / f"sync_{step}.json")
+        _need(v["step"] == step and v["versions"] == [[i, step] for i in range(nodes*2)]
+              and sync["status"] == "PASS" and sync["step"] == step and sync["identity"] == identity
+              and sync["replicas"] == nodes * 2, "Missing active replica weight receipt")
+    for step, d in enumerate(dispatches, start=1):
+        u = read(folder / f"update_{step}.json")
+        replicas = d["by_replica"]
+        _need(d["step"] == step and d["weight_step"] == step - 1 and d["validation"] is False
+              and d["window"] == WINDOW and 0 < d["queue_peak"] <= d["deferred"] <= BATCH
+              and [r["rank"] for r in replicas] == list(range(nodes*2))
+              and [r["prompts"] for r in replicas] == d["prompts_by_replica"]
+              and sum(d["prompts_by_replica"]) == BATCH, "Unverified scale batch dispatch")
+        _need(all(0 < r["peak"] <= WINDOW and r["active"] == r["work"] == 0 and
+                  min(r["prompt_tokens"], r["response_tokens"]) >= r["prompts"] > 0
+                  and 0 <= r["first_s"] <= r["last_s"] < math.inf for r in replicas), "Bad server telemetry")
+        last = [r["last_s"] for r in replicas]
+        _need(u["identity"] == identity and u["step"] == step and set(u["domains"]) == set(DOMAINS)
+              and d["response_tokens"] == sum(r["response_tokens"] for r in replicas)
+              == sum(r["response_tokens"] for r in u["domains"].values())
+              and math.isclose(max(last)-min(last), d["finish_gap_s"]), "Generated workload mismatch")

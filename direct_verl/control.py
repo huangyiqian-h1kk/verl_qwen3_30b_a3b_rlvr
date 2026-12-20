@@ -21,7 +21,7 @@ from d3_mopd.pbs import check, event, lock, now, read, sha, stamp, write
 from d3_verl.control import (Guardian as _PBSProtocol, classify, peer_usage,
                              require_save_headroom as require_save_headroom, status as _pbs_status,
                              valid_start as _valid_training_start)
-from . import JOINT_ARMS, PROBES
+from . import JOINT_ARMS, PROBES, SCALE
 from .control_worker import (NAMES, RELEASE, ROUTES, SPOT_NAMES, hours_for_arm, nodes_for_arm,
                              render, worker)
 
@@ -132,7 +132,7 @@ class Guardian(_PBSProtocol):
         if self.flexible:
             check(self.arm in ("a","b"), "bad flex arm")
         # Independent probes do not consume or confer the joint qualification.
-        keys = ("single_probe",) if self.arm == "single_probe" else JOINT_ARMS
+        keys = (self.arm,) if self.arm == "single_probe" or self.arm in SCALE else JOINT_ARMS
         self.roots = {k: Path(self.plan[k + "_root"]).resolve() for k in keys}
         self.nodes = nodes_for_arm(self.arm)
         self.hours = hours_for_arm(self.arm)
@@ -323,7 +323,7 @@ class Guardian(_PBSProtocol):
                 for name in (NAMES[companion]["probe"],SPOT_NAMES[companion]):
                     if name not in self.names.values() and any(row["Job_Name"] == name for row in jobs.values()):
                         sibling += RESERVE[companion]
-            if self.shadow or self.root.parent.name == "repair_v1":
+            if self.shadow or self.arm in SCALE or self.root.parent.name == "repair_v1":
                 for key in ("a", "b"):
                     if any(row["Job_Name"].startswith("0390_di_"+key+"1") for row in jobs.values()):
                         sibling += RESERVE[key]
@@ -390,7 +390,7 @@ class Guardian(_PBSProtocol):
                 self.runtime.verify_pass(req)
                 if handoff:
                     reason = "HANDOFF"
-                if stage == "probe":
+                if stage == "probe" and self.arm not in SCALE:
                     _tau(read(folder / "result.json"))
                 report["result_sha"] = sha(folder / "result.json")
             state["checkpoint"] = step

@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 from d4_teachers.common import file_sha, need, now, read, write
-from . import PROBES
+from . import PROBES, SCALE
 from .plan import compose, prepare, request_nodes, verify_plan
 from .receipts import latest, verify_pass
 
@@ -66,7 +66,9 @@ def _execute(req, root, folder):
                       at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
         if "handoff_to_nodes" in driver:
             result["handoff_to_nodes"] = driver["handoff_to_nodes"]
-        if req["arm"] in PROBES:
+        if req["arm"] in SCALE:
+            result["scale_nodes"] = expected_nodes
+        elif req["arm"] in PROBES:
             result["tau"] = read(folder / "update_2.json")["direct"]["probe_tau"]
         if result["step"] == 200:
             result["selection"] = read(root / "best_validation.json")

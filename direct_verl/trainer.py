@@ -69,6 +69,9 @@ class Trainer(MOPDTrainer):
         super().init_workers()
         c = self.config.mopd
         self.folder = Path(c.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
+        if c.get("scale_nodes") in (3, 4):
+            from . import scale_reward
+            scale_reward.init_replica(self)
         self.sampler = self.train_dataloader.sampler
         need(self.sampler.identity == c.sampler_identity and len(self.train_dataloader) == 200
              and self.total_training_steps == 200 and self.train_dataloader.num_workers == 0,
@@ -139,9 +142,14 @@ class Trainer(MOPDTrainer):
         record = check_batch(batch, c.effective_spec, c.arm, step, self.sampler.pending_ids,
                              expected_counts=self.sampler.counts)
         kl = domain_kl(batch)
-        is_probe = c.direct_arm == "probe"
-        with self.phase_runtime.recorder.stage("training_verifier", step=step):
-            verifier = reward.attach_rewards(batch, self.tokenizer, c.manifest_path, self.folder, step)
+        scale = c.get("scale_nodes") in (3, 4)
+        is_probe = c.direct_arm == "probe" and not scale
+        if scale:
+            from . import scale_scoring, scale_reward
+            verifier = scale_scoring.attach_rewards(batch, self.tokenizer, c.manifest_path, self.folder, step)
+        else:
+            with self.phase_runtime.recorder.stage("training_verifier", step=step):
+                verifier = reward.attach_rewards(batch, self.tokenizer, c.manifest_path, self.folder, step)
         weights = batch.batch["influence_reward"]
         need(tuple(weights.shape) == (2048,) and torch.isfinite(weights).all().item()
              and ((weights >= 0) & (weights <= 1)).all().item(), "Invalid verifier results")
@@ -149,7 +157,8 @@ class Trainer(MOPDTrainer):
         need((batch.batch["token_level_rewards"] == 0).all().item(), "Leaked verifier into MOPD loss")
         started = time.monotonic()
         with self.phase_runtime.recorder.stage("student_update", step=step):
-            result = RayPPOTrainer._update_actor(self, batch)
+            result = (scale_reward.update(self, batch) if scale
+                      else RayPPOTrainer._update_actor(self, batch))
         metrics = plain(result.meta_info["metrics"])
         checked = {k: v for k, v in metrics.items() if "grad_norm" in k or "distillation/loss" in k}
         need(any("grad_norm" in key for key in checked) and
@@ -193,9 +202,15 @@ class Runner(BaseTaskRunner):
              and (c.direct_arm in ("a", "b")
                   or (c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)),
              "Unregistered Direct execution layout")
-        with nullcontext() if single else topology.install():
+        if c.get("scale_nodes") is not None:
+            from . import scale_reward, scale_topology
+            need(c.scale_nodes in (3, 4) and c.direct_arm == "probe" and not single, "Invalid scale job")
+            context, workers = scale_topology.install(), scale_reward
+        else:
+            context, workers = (nullcontext() if single else topology.install()), engine
+        with context:
             _, group = self.add_actor_rollout_worker(config)
-            engine.install_worker(self)
+            workers.install_worker(self)
             self.add_teacher_model_resource_pool(config)
             self.add_reward_model_resource_pool(config)
             validate_config(config, use_reference_policy=False, use_critic=False)

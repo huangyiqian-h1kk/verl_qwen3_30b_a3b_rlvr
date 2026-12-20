@@ -1,0 +1,109 @@
+"""One asynchronous, bounded dispatch queue for the single-turn Direct probe.
+
+A native vLLM engine can run up to 16 sequences. Keep four additional requests
+ready at each engine and leave the rest unassigned until a slot frees up.
+All routing timestamps originate in one process, including the last completions.
+"""
+import asyncio
+import heapq
+import time
+from collections import Counter
+
+from d4_mopd import DOMAINS
+from d4_mopd.phase_runtime import _need
+
+BATCH = 2048
+WINDOW = 16 + 4
+# Even if all 2048 acquire RPCs arrive first, their release RPCs must run.
+CONCURRENCY = 2 * BATCH + 16
+
+
+class SlotRouter:
+    """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
+
+    def __init__(self, servers):
+        self.servers = list(servers)
+        _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
+        self.step = None
+        self.last = 0
+        self.means = {}
+
+    def begin(self, step, version, domains):
+        _need(self.step is None and step == self.last + 1 and version == step - 1,
+              "Unfinished draw or stale policy")
+        _need(len(domains) == BATCH and set(domains) == set(DOMAINS), "Incomplete Direct draw")
+        self.step, self.version, self.domains = step, version, domains
+        self.waiting, self.running = [], {}
+        self.unique, self.request_ids, self.finished = set(), set(), {}
+        self.slots = [dict(active=0, work=0, peak=0, prompts=0, prompt_tokens=0, response_tokens=0,
+                           first_s=None, last_s=None) for _ in self.servers]
+        self.started, self.deferred, self.high_water = time.monotonic(), 0, 0
+
+    def _dispatch(self):
+        while self.waiting:
+            rank = min(range(len(self.slots)), key=lambda i: (self.slots[i]["active"],
+                       self.slots[i]["work"], self.slots[i]["prompts"], i))
+            slot = self.slots[rank]
+            if slot["active"] == WINDOW:
+                break
+            cost, idx, key, prompt, limit, ready = heapq.heappop(self.waiting)
+            _need(not ready.done(), "Abandoned rollout request")
+            if slot["first_s"] is None:
+                slot["first_s"] = time.monotonic() - self.started
+            slot["active"] += 1
+            slot["work"] -= cost
+            slot["peak"] = max(slot["peak"], slot["active"])
+            self.running[key] = (idx, rank, prompt, limit, cost)
+            ready.set_result((rank, self.servers[rank]))
+
+    async def acquire(self, request_id, index, prompt, limit):
+        _need(self.step is not None and request_id and request_id not in self.request_ids
+              and type(index) is int and 0 <= index < BATCH and index not in self.unique
+              and 0 < prompt < prompt + limit <= 65536, "Missing, duplicate or invalid Direct request")
+        self.request_ids.add(request_id)
+        self.unique.add(index)
+        # Start expensive work early. Initially use the per-record budget.
+        # Later use the previous draw's observed decode lengths by domain.
+        estimate = prompt + min(limit, self.means.get(self.domains[index], limit))
+        ready = asyncio.get_running_loop().create_future()
+        heapq.heappush(self.waiting, (-estimate, index, request_id, prompt, limit, ready))
+        self._dispatch()
+        if not ready.done():
+            self.deferred += 1
+            self.high_water = max(self.high_water, len(self.waiting))
+        return await ready
+
+    def complete(self, request_id, rank, response, version):
+        _need(request_id in self.running, "Unassigned or duplicate completion")
+        index, owner, prompt, limit, cost = self.running[request_id]
+        _need(owner == rank and type(response) is int and 0 < response <= limit
+              and version == self.version, "Foreign, empty, over-budget or stale response")
+        del self.running[request_id]
+        slot = self.slots[rank]
+        slot["active"] -= 1
+        slot["work"] += cost
+        slot["prompts"] += 1
+        slot["prompt_tokens"] += prompt
+        slot["response_tokens"] += response
+        slot["last_s"] = time.monotonic() - self.started
+        self.finished[index] = (prompt, response, rank)
+        self._dispatch()
+
+    def finish(self, step):
+        _need(self.step == step and not self.waiting and not self.running
+              and len(self.finished) == BATCH and all(s["prompts"] > 0 and s["work"] == s["active"] == 0
+                                                     for s in self.slots), "Undrained or idle rollout server")
+        rows = [self.finished[i] for i in range(BATCH)]
+        counts, totals = Counter(self.domains), Counter()
+        for d, (_, r, _) in zip(self.domains, rows, strict=True):
+            totals[d] += r
+        prediction = self.means
+        self.means = {d: round(totals[d] / counts[d]) for d in DOMAINS}
+        self.last, self.step = step, None
+        times = [s["last_s"] for s in self.slots]
+        report = dict(step=step, weight_step=self.version, window=WINDOW, deferred=self.deferred,
+                      queue_peak=self.high_water, prior_mean_response=prediction,
+                      prompts_by_replica=[s["prompts"] for s in self.slots],
+                      by_replica=[dict(rank=i, **s) for i, s in enumerate(self.slots)],
+                      response_tokens=sum(totals.values()), finish_gap_s=max(times)-min(times))
+        return rows, report

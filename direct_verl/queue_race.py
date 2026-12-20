@@ -12,7 +12,7 @@ import time
 
 from d3_mopd import pbs
 from d3_mopd.pbs import active, check, event, lock, now, read, sha, stamp, write
-from direct_verl import calibration
+from direct_verl import calibration, SCALE
 from direct_verl.campaign import spawn
 from direct_verl.control import Guardian
 from direct_verl.control_worker import NAMES, SPOT_NAMES, process, render
@@ -24,6 +24,8 @@ QUEUED = ("Q","H")
 def race_arms(base):
     # The repaired pair owns an independent arbiter. It must never arbitrate
     # the original two-node jobs or reuse the failed single-node attempts.
+    if base.name == "speed_check":
+        return tuple(SCALE)
     return ("single_probe",) if base.name == "repair_v1" else ("probe", "single_probe")
 
 
@@ -71,12 +73,17 @@ def bound(root,arm,shadow):
     state=read(root/"guardian"/"state.json") or {}
     if not plan or not state:
         return None
-    check(root.resolve()==root and root.name==arm and arm in calibration.LAYOUTS and
+    check(root.resolve()==root and root.name==arm and arm in (calibration.LAYOUTS | SCALE) and
           state["identity"]==plan["identity"] and plan["arm"]==arm and plan["root"]==str(root)
           and state["plan_sha"]==sha(root/"plan.json") and state["stage"]=="probe"
           and state["checkpoint"]==0,"unbound diagnostic state")
     base = root.parent.parent if shadow else root.parent
-    if base.name == "repair_v1":
+    if arm in SCALE or base.name == "speed_check":
+        check(base.name == "speed_check" and arm in SCALE and (root.parent.name == "spot") == shadow
+              and plan["revision"] == calibration.recipe.RELEASE.name
+              and plan["release"] == str(calibration.recipe.RELEASE)
+              and plan["sources"] == calibration.recipe.sources(), "foreign scale diagnostic")
+    elif base.name == "repair_v1":
         check(arm == "single_probe" and (root.parent.name == "spot") == shadow
               and plan["release"] == str(calibration.recipe.RELEASE)
               and plan["revision"] == calibration.recipe.RELEASE.name
@@ -101,7 +108,7 @@ def bound(root,arm,shadow):
     check(all(req[k]==v for k,v in plan.items()) and req["folder"]==str(f) and
           req["plan_sha"]==state["plan_sha"] and req["stage"]=="probe" and
           req["queue"]==j["queue"] and req["job_name"]==j["name"] and
-          (req["start"],req["limit"],req["nodes"])==(0,2,calibration.LAYOUTS[arm])
+          (req["start"],req["limit"],req["nodes"])==(0,2,(calibration.LAYOUTS | SCALE)[arm])
           and render(req)==(f/"stage.pbs").read_text(),"wrong diagnostic inputs")
     owner=read(f/"owner.json")
     if owner:

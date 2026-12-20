@@ -8,10 +8,10 @@ import sys
 from d4_teachers.common import digest, file_sha, need, now, read, write
 from d4_mopd import DOMAINS, assets, phase_runtime, spec
 from d3_verl import plan as joint, topology
-from . import ARMS, JOINT_ARMS, PROBES
+from . import ARMS, JOINT_ARMS, PROBES, SCALE
 
 RELEASE = Path(__file__).resolve().parents[1]
-RESERVE = {"single_probe": 150_000_000_000, "probe": 150_000_000_000,
+RESERVE = {**dict.fromkeys(SCALE, 150_000_000_000), "single_probe": 150_000_000_000, "probe": 150_000_000_000,
            "a": 2_400_000_000_000, "b": 2_400_000_000_000}
 PINS = {
     "workers/engine_workers.py":"23c8053c2b3c555de5b37fbe27b7be664cf5b884e6c64ea7be1cd85402b30dfe",
@@ -36,6 +36,8 @@ def pins(verl_src):
 
 
 def schema(arm):
+    if arm in SCALE:
+        return f"direct-verl-speed-{SCALE[arm]}n-r1-v1"
     if arm in ("a", "b"):
         return "direct-verl-flex-r1-v2"
     return "direct-verl-single-probe-r1-v1" if arm == "single_probe" else "direct-verl-joint-r1-v1"
@@ -43,6 +45,8 @@ def schema(arm):
 
 def layouts(arm):
     need(arm in ARMS, "Unknown Direct arm")
+    if arm in SCALE:
+        return (SCALE[arm],)
     return {"single_probe": (1,), "probe": (2,)}.get(arm, (1, 2))
 
 
@@ -112,11 +116,17 @@ def compose(m, req):
     need(actor.loss_agg_mode == "seq-mean-token-mean" and actor.optim.lr == 1e-6
          and actor.use_dynamic_bsz and not actor.shuffle and loss.loss_mode == "k1"
          and not loss.use_task_rewards and loss.loss_max_clamp == 5.0, "Changed actor recipe")
+    if req["arm"] in SCALE:
+        from . import scale_topology
+        need((req["start"], req["limit"], req["tau"]) == (0, 2, None), "Scale diagnostics require two fresh steps")
+        scale_topology.configure(c, request_nodes(req))
     return c
 
 
 def roots(base, arm="probe"):
-    names = {"single_probe": ("single_probe",), "probe": JOINT_ARMS}.get(arm, ARMS)
+    if arm in SCALE:
+        return {arm + "_root": str(base / arm)}
+    names = {"single_probe": ("single_probe",), "probe": JOINT_ARMS}.get(arm, (*JOINT_ARMS, "single_probe"))
     return {a + "_root": str(base / a) for a in names}
 
 
@@ -150,6 +160,12 @@ def verify_plan(root, plan):
          receipt["replay"]["sampler_identity"] == plan["sampler_identity"] and
          receipt["reward"]["status"] == "PASS" and receipt["pins"] == pins(plan["verl_src"]),
          "Missing bound preflight")
+    if arm in SCALE:
+        cfg = receipt["configs"]["2"]
+        need(cfg["physical_nodes"] == SCALE[arm] and cfg["student_replicas"] == SCALE[arm] * 2
+             and cfg["reward_gpus"] == cfg["student_gpus"] == cfg["teacher_gpus"] == 8
+             and receipt["replay"]["arm"] == "probe" and receipt["replay"]["steps"] == 2,
+             "Wrong scale CPU evidence")
     if arm not in PROBES:
         from .calibration import validate_training
         validate_layouts(receipt["configs"])
@@ -171,12 +187,21 @@ def validate_configs(m, registration, root):
     arm = registration["arm"]
     configs = {}
     for nodes in layouts(arm):
-        with nullcontext() if nodes == 1 else topology.install():
+        if arm in SCALE:
+            from . import scale_topology
+            context = scale_topology.install()
+        else:
+            context = nullcontext() if nodes == 1 else topology.install()
+        with context:
             for start, limit in (((0,2),) if arm in PROBES else ((0,4),(4,8),(8,200))):
                 key = str(limit) if arm in PROBES else f"{nodes}n_{limit}"
                 r = dict(registration, nodes=nodes, start=start, limit=limit, folder=str(root / f"cpu_config_{key}"))
                 c = compose(m, r)
                 configs[key] = validate_native_config(c)
+                if arm in SCALE:
+                    need(c.mopd.scale_nodes == nodes and c.mopd.direct_arm == "probe"
+                         and c.trainer.save_freq == c.trainer.test_freq == -1, "Scale isolation lost")
+                    configs[key].update(physical_nodes=nodes, student_replicas=2*nodes, reward_gpus=8)
                 if arm not in PROBES:
                     # Only rollout placement, orchestration and the sync backend may vary.
                     configs[key]["recipe"] = digest({
@@ -198,6 +223,9 @@ def prepare(root, manifest, upstream, peer):
     arm = root.name
     need(arm in ARMS and not (root / "plan.json").exists() and not (root / "attempts").exists(),
          "Unexpected arm or existing campaign")
+    if arm in SCALE:
+        base = root.parents[1] if root.parent.name == "spot" else root.parent
+        need(base.name == "speed_check", "Only the isolated speed campaign can register scale probes")
     cfg = binding(root, arm)
     root.mkdir(parents=True, exist_ok=True)
     write(root / "cpu_preflight.json", dict(status="RUNNING", at_utc=now()))
@@ -213,8 +241,7 @@ def prepare(root, manifest, upstream, peer):
     sys.path.insert(1, m["verl_src"])
     reward = preflight(m["manifest_path"], root / "reward_preflight")
     need(reward["status"] == "PASS", "Real verifier regression failed")
-    single = arm == "single_probe"
-    checks = replay(m, upstream, "probe" if single else arm, cfg["tau"] if arm == "a" else 0.0)
+    checks = replay(m, upstream, "probe" if arm in PROBES else arm, cfg["tau"] if arm == "a" else 0.0)
     dry_run = {}
     if arm == "probe":
         for name, scale in (("a",1e-7),("b",0.0)):
@@ -234,7 +261,12 @@ def prepare(root, manifest, upstream, peer):
     if 1 in layouts(arm):
         need(CheckpointEngineRegistry.get("naive") is not None, "Missing native checkpoint engine")
         phase_runtime._load_adapters()
-    if 2 in layouts(arm):
+    if arm in SCALE:
+        from . import scale_engine, scale_reward, scale_scoring, scale_topology
+        need(all(callable(fn) for fn in (scale_engine.verify_metrics, scale_reward.init_replica,
+             scale_reward.install_worker, scale_reward.update, scale_scoring.verify_receipt,
+             scale_scoring.attach_rewards, scale_topology.verify_trace)), "Missing scale adapter")
+    if 2 in layouts(arm) or arm in SCALE:
         from d3_verl.weight_sync import _remote_group
         from verl.checkpoint_engine.base import RayWorkerGroup, RayClassWithInitArgs, _worker_cls
         need(CheckpointEngineRegistry.get("nccl") is not None, "Missing NCCL checkpoint engine")

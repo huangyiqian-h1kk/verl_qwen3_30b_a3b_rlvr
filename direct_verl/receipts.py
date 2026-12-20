@@ -9,7 +9,7 @@ from d3_verl.runtime import verify_trace as verify_generation
 from d4_mopd import DOMAINS, checkpoints
 from d4_mopd.metrics import SELECTION_KEY
 from d4_teachers.common import digest, need, read
-from . import PROBES
+from . import PROBES, SCALE
 from .plan import request_nodes
 
 
@@ -93,7 +93,22 @@ def check_update(folder, req, step, previous):
         need(obs["ratios"] == previous, "Wrong effective curriculum step")
     arm = req["arm"]
     diag = obs["diagnostic"]
-    if arm in PROBES and step == 1:
+    if arm in SCALE:
+        from . import scale_scoring, scale_engine
+        scale_scoring.verify_receipt(folder, step)
+        metrics = actor["metrics"]
+        scale_engine.verify_metrics(metrics, step)
+        if step == 1:
+            repeat = metrics["packing_mixed_repeat"]
+            need(0 <= repeat <= .035 and metrics["packing_mixed_to_aligned"] >= 0
+                 and metrics["packing_microbatches"] >= 4 and math.isclose(
+                     metrics["packing_tolerance"], min(.10, max(.025, repeat * 5)), rel_tol=1e-6)
+                 and 0 <= metrics["packing_merged_relative"] <= metrics["packing_tolerance"],
+                 "Invalid packing control or merge error")
+        replay = read(Path(req["root"]) / "cpu_preflight.json")["replay"]
+        need(obs["ordered_ids"] == replay["ordered_draws"][step-1] and actor.get("probe_tau") is None,
+             "Incorrect scale draw or unexpected calibration")
+    if arm in PROBES and arm not in SCALE and step == 1:
         need(actor["status"] == "PRIMED" and actor["influence"] is None,
              "Probe must prime Adam with a native update")
     else:
@@ -157,7 +172,11 @@ def _verify_single_generation(folder, req, sync_end):
 
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    if request_nodes(req) == 1:
+    if req["arm"] in SCALE:
+        from . import scale_topology
+        need((start, end, sync_end) == (0, 2, None), "Invalid scale diagnostic segment")
+        scale_topology.verify_trace(folder, req["identity"], start, end, nodes=request_nodes(req))
+    elif request_nodes(req) == 1:
         if req["arm"] == "single_probe":
             need((start, end, sync_end) == (0, 2, None), "Invalid single-node diagnostic segment")
         _verify_single_generation(folder, req, sync_end)
@@ -186,6 +205,11 @@ def verify_pass(req):
     need(len(nodes) == request_nodes(req) and all(len(n["devices"]) == 8 for n in nodes),
          "Missing GPU telemetry")
     verify_trace(folder, dict(req, limit=end))
+    if req["arm"] in SCALE:
+        need(result["scale_nodes"] == request_nodes(req) and latest(root, req) == 0 and
+             "tau" not in result and not handoff and not (root / "best_validation.json").exists(),
+             "Scale diagnostic cannot change training or calibration")
+        return
     if req["arm"] in PROBES:
         measured = read(folder / "update_2.json")["direct"]
         need(start == 0 and end == 2 and latest(root,req) == 0 and

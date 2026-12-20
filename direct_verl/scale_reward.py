@@ -1,0 +1,379 @@
+"""Independent REINFORCE replica for the isolated 3/4-node Direct diagnostic.
+
+Node 1 alone owns the student optimizer. Node 3 is synchronized from the live
+student before each backward. Both use the same verl dispatch and Megatron
+topology. Pairing is by *global* rank, with parameter, shard and data checks.
+"""
+from __future__ import annotations
+
+import math
+import time
+
+import torch
+import torch.distributed as dist
+
+from . import engine, scale_engine as wire
+from .gradients import (BATCH, DOMAINS, bank, blocks, inventory, require, shards_for, snapshot,
+                        squared_norm, sum_world)
+from .probe import RNG
+
+
+def _reserve(update, banks):
+    available = torch.tensor(engine.psutil.virtual_memory().available, dtype=torch.int64, device="cuda")
+    dist.all_reduce(available, op=dist.ReduceOp.MIN)
+    needed = banks * update.details["bank_bytes_per_node"] + 48 * engine.GIB
+    require(available.item() >= needed, f"insufficient host RAM for {banks} scale buffers")
+
+
+def _sync(u, data, sock, source):
+    # Copy only the current model tensors, excluding the optimizer's FP32
+    # masters. This happens while both Megatron groups are in train mode.
+    named = [(f"{i}.{key}", p) for i, chunk in enumerate(u.engine.module)
+             for key, p in chunk.named_parameters()]
+    require(named and all(p.is_cuda and p.is_contiguous() for _, p in named),
+            "weights not resident on the expected worker")
+    digest = wire.fingerprint(data, dist.get_rank(), u.step, u.engine.get_data_parallel_rank(),
+                              named, u.shards)
+    wire.check_layout(sock, digest)
+    size = wire.transfer(sock, (p for _, p in named), source)
+    return int(sum_world(torch.tensor(size, device="cuda", dtype=torch.int64)).item())
+
+
+def _relative(diff, norm):
+    require(math.isfinite(diff) and math.isfinite(norm) and norm > 0, "empty or nonfinite reference")
+    return math.sqrt(diff / norm)
+
+
+@torch.no_grad()
+def merge(shards, counts, lr, saved, h, baseline_h=None):
+    """Consume three CPU snapshots and the final live GPU gradient.
+
+    The loss already uses the global denominator. Undo that scaling for
+    influence only. Keep the native sum for the single Adam step.
+    """
+    require(len(saved) == len(DOMAINS)-1 and len(counts) == len(DOMAINS) and min(counts) > 0,
+            "missing local domain")
+    device = shards[0].grad.device
+    stats = torch.zeros((len(DOMAINS), 3), dtype=torch.float64, device=device)
+    ref = torch.zeros(2, dtype=torch.float64, device=device)
+    for shard, local, flat in blocks(shards):
+        target = shard.grad[local]
+        reward = h[flat].to(device)
+        if shard.unique and baseline_h is not None:
+            expected = baseline_h[flat].to(device)
+            ref[0] += (reward - expected).square().sum(dtype=torch.float64)
+            ref[1] += expected.square().sum(dtype=torch.float64)
+        total = None
+        for d in range(len(DOMAINS)):
+            g = saved[d][flat].to(device) if d < len(saved) else target
+            if shard.unique:
+                stats[d, 0] += g.square().sum(dtype=torch.float64)
+                stats[d, 1 + int(shard.expert)] += (g * reward).sum(dtype=torch.float64)
+            if total is None:
+                total = g.clone()
+            else:
+                total.add_(g)
+        target.copy_(total)
+    metrics, influence = {}, {}
+    if baseline_h is not None:
+        metrics["scale_reward_relative"] = _relative(*sum_world(ref).tolist())
+    for d, (norm, dense, expert) in enumerate(sum_world(stats).tolist()):
+        require(all(math.isfinite(x) for x in (norm, dense, expert)), "bad distributed norm or dot")
+        scale = sum(counts) / counts[d]
+        name = DOMAINS[d]
+        metrics["domain_norm_" + name] = math.sqrt(norm) * scale
+        metrics["dense_dot_" + name] = lr * scale * dense
+        metrics["expert_dot_" + name] = lr * scale * expert
+        influence[name] = lr * scale * (dense + expert)
+    return metrics, influence
+
+
+class Student(engine.ActorUpdate):
+    """Override grouped backward only. The native Direct optimizer remains in charge."""
+    def __init__(self, actor, step, sock):
+        super().__init__(actor, step, False)
+        self.sock = sock
+        self.reference_h = None
+
+    def _macro(self, data):
+        # Called only by the serial baseline on the very first step.
+        require(self.step == 1 and self.reference_h is None, "unexpected reference calculation")
+        self.reference_h = super()._macro(data)
+        return self.reference_h
+
+    def _grouped(self, data, counts, tag, *, reward=True):
+        require(tag == "direct" and reward, "unexpected scale mode")
+        _reserve(self, 6 if self.step == 1 else 4)
+        sock = self.sock
+        self.details.update(scale_weight_step=self.step - 1, scale_baseline=int(self.step == 1),
+                            scale_reward_world=8, scale_reward_optimizer_steps=0,
+                            scale_reward_scheduler_steps=0)
+        with self.clock.phase("scale_sync"):
+            self.details["scale_weight_bytes"] = _sync(self, data, sock, True)
+        if self.step == 1:
+            initial = RNG(self.tracker)
+            from . import scale_packing
+            packing, packed = scale_packing.compare(self, data, counts)
+            self.details.update(packing)
+            initial.restore()
+            start_reference = time.monotonic()
+            serial_out, serial = super()._grouped(data, counts, "serial")
+            del serial_out
+            self.details["packing_merged_relative"] = squared_norm(self.shards, packed)[1]
+            del packed
+            reference_merged = snapshot(self.shards)
+            serial_end = RNG(self.tracker)
+            torch.cuda.synchronize()
+            elapsed = torch.tensor(time.monotonic() - start_reference, dtype=torch.float64, device="cuda")
+            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+            self.details["scale_reference_seconds"] = elapsed.item()
+            initial.restore()
+
+        dist.barrier()
+        calibrated = wire.start_reward(sock)
+        saved = []
+        output = {"loss": [], "metrics": {}, "model_output": {}}
+        start = time.monotonic()
+        for d, name in enumerate(DOMAINS):
+            with self.clock.phase("scale_mopd_" + name):
+                item = self._backward(engine._select(data, data["di_domain"] == d), self.loss)
+                engine._append_output(output, item)
+                del item
+                if d < len(DOMAINS)-1:
+                    saved.append(snapshot(self.shards))
+        end = time.monotonic()
+        with self.clock.phase("scale_wait"):
+            times = wire.get_timing(sock, calibrated, start, end)
+            for key in times:
+                value = torch.tensor(times[key], dtype=torch.float64, device="cuda")
+                op = dist.ReduceOp.MIN if key == "scale_overlap_seconds" else dist.ReduceOp.MAX
+                dist.all_reduce(value, op=op)
+                self.details[key] = value.item()
+        with self.clock.phase("scale_receive"):
+            h = bank(self.shards)
+            n = wire.transfer(sock, [h], False)
+            size = int(sum_world(torch.tensor(n, dtype=torch.int64, device="cuda")).item())
+            require(size == self.details["bank_bytes_per_node"], "incorrect transmitted gradient size")
+            self.details.update(scale_reward_bytes=size, scale_transport_verified=1)
+        with self.clock.phase("scale_merge"):
+            metrics, influence = merge(self.shards, counts, self.lr, saved, h, self.reference_h)
+            self.details.update(metrics)
+            del saved, h
+            self.reference_h = None
+        if self.step == 1:
+            require(serial_end.same(), "parallel execution changed training RNG")
+            self.details["scale_merged_relative"] = squared_norm(self.shards, reference_merged)[1]
+            peak = max(abs(x) for x in serial.values())
+            require(peak > 0, "empty influence reference")
+            delta = max(abs(serial[d] - influence[d]) for d in DOMAINS)
+            self.details["scale_influence_relative"] = delta / peak
+            if dist.get_rank() == 0:
+                print("[direct] scale comparisons", {key: self.details[key] for key in
+                      (*wire.LIMITS, "packing_merged_relative", "packing_tolerance")}, flush=True)
+            for key, bound in wire.LIMITS.items():
+                require(0 <= self.details[key] <= bound, f"{key}={self.details[key]} exceeds {bound}")
+        return output, influence
+
+
+class Reward(engine.ActorUpdate):
+    """An actor-only group with the native macro estimator, no parameter updates."""
+    def __init__(self, actor, step, sock):
+        super().__init__(actor, step, False)
+        self.sock = sock
+        self.called = False
+
+    def optimizer_step(self):
+        raise RuntimeError("Reward replica cannot step Adam")
+
+    def scheduler_step(self):
+        # TrainingWorker requests a step after the last mini-batch. Suppress
+        # the call to the native scheduler entirely on this replica.
+        require(self.called, "reward scheduler request before backward")
+        return None
+
+    def _backward(self, data, fn):
+        self.last_output = super()._backward(data, fn)
+
+    def train(self, data, loss_function):
+        from verl.utils import tensordict_utils as tu
+
+        require(self.entered and not self.called and len(data) == BATCH // 2
+                and tu.get(data, "global_batch_size") == BATCH and tu.get(data, "use_dynamic_bsz")
+                and tu.get(data, "max_token_len_per_gpu") == 65536
+                and self.engine.get_data_parallel_size() == 2
+                and not self.engine.engine_config.dynamic_context_parallel
+                and self.engine.tf_config.finalize_model_grads_func is not None, "wrong reward engine")
+        self.called = True
+        self.shards = shards_for(self.engine.optimizer)
+        self.details.update(inventory(self.shards))
+        self.details.update(engine._memory_guard(self.shards, False))
+        data, _ = engine._draw(data, self.engine.get_data_parallel_group())
+        with self.clock.phase("reward_sync"):
+            self.weight_bytes = _sync(self, data, self.sock, False)
+        wire.wait_for_signal(self.sock)
+        with self.clock.phase("reward_macro"):
+            start = time.monotonic()
+            h = self._macro(data)
+            torch.cuda.synchronize()
+            end = time.monotonic()
+        wire.send_timing(self.sock, start, end, self.clock.stats["reward_macro"][1])
+        self.reward_bytes = wire.transfer(self.sock, [h], True)
+        # The native wrapper postprocesses its final microbatch and releases
+        # model/grad storage on context exit. No reward loss enters the actor.
+        return self.last_output
+
+    def backward_only(self, call, data):
+        require(self.engine.is_optimizer_offload_enabled and self.engine.is_param_offload_enabled
+                and dist.get_world_size() == 8, "expected isolated reward world")
+        with engine._override(self.engine, to=self.move_tensors, train_batch=self.train,
+                              optimizer_step=self.optimizer_step, lr_scheduler_step=self.scheduler_step):
+            call(data)
+        require(self.called and "offload" in self.clock.stats and
+                self.details["optimizer_steps"] == self.details["scheduler_steps"] == 0,
+                "reward offload or no-update check failed")
+        return dict(rank=dist.get_rank(), step=self.step, optimizer_steps=0, scheduler_steps=0,
+                    weight_bytes=self.weight_bytes, reward_bytes=self.reward_bytes)
+
+
+def _step(data, worker):
+    step = int(data["di_step"][0])
+    require(step in (1, 2) and (data["di_step"] == step).all().item()
+            and not data["di_probe"].any().item() and not worker.enable_routing_replay,
+            "incorrect Direct scale update")
+    return step
+
+
+def install_worker(runner):
+    import ray
+    from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
+    from verl.trainer.ppo.ray_trainer import Role
+    from verl.workers.engine_workers import ActorRolloutRefWorker
+
+    class StudentWorker(ActorRolloutRefWorker):
+        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+        def open_replica_channel(self, step):
+            require(step == getattr(self, "scale_done", 0) + 1
+                    and not hasattr(self, "scale_listener"), "overlapping reward RPC")
+            self.scale_listener, self.scale_endpoint = wire.listen(
+                ray.util.get_node_ip_address(), step, dist.get_rank())
+            return self.scale_endpoint
+
+        @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+        def update_actor(self, data):
+            step = _step(data, self)
+            with self.scale_listener as listener:
+                del self.scale_listener
+                with wire.channel(self.scale_endpoint, step, dist.get_rank(), listener) as sock:
+                    result = Student(self.actor.engine, step, sock).run(super().update_actor, data)
+            self.scale_done = step
+            del self.scale_endpoint
+            return result
+
+    require(Role.ActorRollout in runner.role_worker_mapping
+            and Role.ActorRolloutRef not in runner.role_worker_mapping, "unexpected actor role")
+    runner.role_worker_mapping[Role.ActorRollout] = ray.remote(StudentWorker)
+
+
+def _reward_class():
+    import ray
+    from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
+    from verl.workers.engine_workers import ActorRolloutRefWorker
+
+    dispatch = make_nd_compute_dataproto_dispatch_fn(mesh_name="actor")
+    # Preserve *all eight* references from the asynchronous reward RPC.
+    dispatch["collect_fn"] = lambda wg, refs: refs
+
+    class RewardWorker(ActorRolloutRefWorker):
+        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+        def pair_replica(self, endpoints):
+            step = getattr(self, "scale_done", 0) + 1
+            rank = dist.get_rank()
+            require(len(endpoints) == 8 and endpoints[rank][:2] == (step, rank)
+                    and not hasattr(self, "scale_endpoint"), "incorrect reward peer")
+            self.scale_endpoint = endpoints[rank]
+
+        @register(dispatch_mode=dispatch, blocking=False)
+        def reward_backward(self, data):
+            step = _step(data, self)
+            with wire.channel(self.scale_endpoint, step, dist.get_rank()) as sock:
+                stats = Reward(self.actor.engine, step, sock).backward_only(super().update_actor, data)
+            self.scale_done = step
+            del self.scale_endpoint
+            return stats
+
+    return ray.remote(RewardWorker)
+
+
+def init_replica(trainer):
+    import ray
+    from verl.single_controller.ray.base import RayClassWithInitArgs
+    from d3_verl.topology import _worker_location
+
+    c = trainer.config
+    pool = trainer.resource_pool_manager.resource_pool_dict["reward_pool"]
+    manager = trainer.checkpoint_manager
+    require(c.mopd.scale_nodes in (3, 4) and c.mopd.direct_arm == "probe"
+            and c.mopd.segment_start == 0 and c.mopd.segment_limit == 2
+            and pool.world_size == 8 and pool.pgs and manager.student_asleep
+            and len(manager.replicas) == c.mopd.scale_nodes * 2,
+            "expected sleeping student and dedicated scale pool")
+    cls = RayClassWithInitArgs(cls=_reward_class(), config=c.actor_rollout_ref,
+                               distillation_config=c.get("distillation"), role="actor")
+    reward = trainer.ray_worker_group_cls(resource_pool=pool, ray_cls_with_init=cls,
+                                         device_name=trainer.device_name)
+    trainer.reward_replica_wg = reward
+    witnesses = [w for r in manager.replicas[4:6] for w in r.workers]
+    require(len(witnesses) == reward.world_size == trainer.actor_rollout_wg.world_size == 8,
+            "expected two TP4 replicas on reward pool")
+    devices = ray.get([w.__ray_call__.remote(_worker_location)
+                       for w in list(reward.workers) + witnesses + list(trainer.actor_rollout_wg.workers)],
+                      timeout=120)
+    check_placement(devices)
+    trainer.phase_runtime.recorder.event("reward_replica", "VERIFIED", devices=devices[:8])
+    with trainer.phase_runtime.recorder.stage("reward_replica_init"):
+        reward.init_model()
+
+
+def check_placement(devices):
+    require(len(devices) == 24 and len(set(devices[:8])) == 8 and set(devices[:8]) == set(devices[8:16])
+            and len({node for node, _ in devices[:8]}) == 1 and len(set(devices[16:])) == 8
+            and len({node for node, _ in devices[16:]}) == 1 and devices[0][0] != devices[16][0],
+            "reward actor must occupy precisely the third rollout node")
+
+
+def confirm(rows, metrics, step):
+    require(len(rows) == 8 and sorted(r["rank"] for r in rows) == list(range(8))
+            and all(r["step"] == step and r["optimizer_steps"] == r["scheduler_steps"] == 0
+                    and r["weight_bytes"] == metrics["scale_weight_bytes"] for r in rows)
+            and sum(r["reward_bytes"] for r in rows) == metrics["scale_reward_bytes"],
+            "unconfirmed reward replica or unexpected optimizer call")
+
+
+def update(trainer, batch):
+    """Use the original verl conversion exactly once for both actor groups."""
+    import ray
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+    actor, replica = trainer.actor_rollout_wg, trainer.reward_replica_wg
+    step = trainer.global_steps
+    require(trainer.checkpoint_manager.student_asleep and step in (1, 2),
+            "unexpected active rollout or update version")
+    endpoints = actor.open_replica_channel(step)
+    require(len(endpoints) == 8 and [e[:2] for e in endpoints] == [(step, i) for i in range(8)],
+            "invalid rank pairing")
+    replica.pair_replica(tuple(endpoints))
+
+    class Both:
+        def update_actor(self, data):
+            self.pending = replica.reward_backward(data)
+            return actor.update_actor(data)
+
+    proxy = Both()
+    trainer.actor_rollout_wg = proxy
+    try:
+        result = RayPPOTrainer._update_actor(trainer, batch)
+    finally:
+        trainer.actor_rollout_wg = actor
+    rows = ray.get(proxy.pending, timeout=300)
+    confirm(rows, engine.read_result(result)["metrics"], step)
+    return result

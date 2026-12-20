@@ -10,24 +10,28 @@ import socket
 import subprocess
 import time
 
+from . import SCALE
 from d3_mopd import pbs
 from d3_mopd.pbs import check, event, read, sha, stamp, write
 
 # Resource declarations follow the layout. Never use a global node count.
 RESOURCES = {"single_node": (1, 8), "joint_rollout": (2, 24)}
-LAYOUT = {"single_probe": "single_node", "probe": "joint_rollout",
+for _n in SCALE.values():
+    RESOURCES[f"scale_{_n}"] = (_n, 4)
+LAYOUT = {**{a: f"scale_{n}" for a,n in SCALE.items()}, "single_probe": "single_node", "probe": "joint_rollout",
           "a": "joint_rollout", "b": "joint_rollout"}
 RELEASE = Path(__file__).resolve().parents[1]
 NAMES = {
+    **{a: {"probe": f"0390_di_{n}p_r"} for a, n in SCALE.items()},
     "single_probe": {"probe": "0390_di_sprobe"},
     "probe": {"probe": "0390_di_probe"},
     "a": {"qualify4": "0390_di_a1q1", "qualify8": "0390_di_a1q2", "train": "0390_di_a1"},
     "b": {"qualify4": "0390_di_b1q1", "qualify8": "0390_di_b1q2", "train": "0390_di_b1"},
 }
-SPOT_NAMES = {"single_probe": "0390_di_spr_sp", "probe": "0390_di_pr_sp"}
+SPOT_NAMES = {**{a: f"0390_di_{n}p_s" for a,n in SCALE.items()}, "single_probe": "0390_di_spr_sp", "probe": "0390_di_pr_sp"}
 SPOT_HEARTBEAT_GRACE = 300
 # Submit once to the first admissible queue. Never race copies of an update.
-ROUTES = {"single_probe": ("reserved",), "probe": ("reserved", "spot"),
+ROUTES = {**dict.fromkeys(SCALE, ("reserved",)), "single_probe": ("reserved",), "probe": ("reserved", "spot"),
           "a": ("spot", "reserved"), "b": ("reserved",)}
 
 
@@ -46,7 +50,7 @@ def job_name(arm, stage, nodes):
     check(isinstance(arm, str) and arm in NAMES and isinstance(stage, str) and stage in NAMES[arm],
           "unknown Direct arm or stage")
     training = arm in ("a", "b")
-    check(type(nodes) is int and nodes in (1, 2) and (training or nodes == nodes_for_arm(arm)),
+    check(type(nodes) is int and (nodes in (1, 2) if training else nodes == nodes_for_arm(arm)),
           "invalid Direct node count")
     return NAMES[arm][stage] + ("s" if training and nodes == 1 else "")
 
@@ -60,6 +64,11 @@ def allocation(request):
     check(type(flex) is bool and (not flex or arm in ("a", "b")), "invalid Direct standby request")
     root = request.get("root")
     shadow = arm in SPOT_NAMES and isinstance(root, str) and Path(root).parent.name == "spot"
+    if arm in SCALE:
+        check(isinstance(root, str) and Path(root).name == arm and
+              (Path(root).parents[1] if shadow else Path(root).parent).name == "speed_check"
+              and not flex and stage == "probe" and (request.get("start"), request.get("limit")) == (0, 2),
+              "scale probes require an isolated 0->2 run")
     if shadow:
         check(queue == "spot" and Path(root).name == arm and Path(root).is_absolute()
               and ".." not in Path(root).parts and isinstance(request.get("folder"), str)
@@ -77,7 +86,7 @@ def allocation(request):
         name = SPOT_NAMES[arm]
     check(request.get("job_name") == name, "wrong Direct job name")
     # The original dual-node requests omit both resource fields.
-    if shadow or flex or arm == "single_probe" or "nodes" in request or "hours" in request:
+    if shadow or flex or arm in SCALE or arm == "single_probe" or "nodes" in request or "hours" in request:
         check("nodes" in request and type(request.get("hours")) is int and request["hours"] == hours,
               "unexpected Direct allocation size or duration")
     return nodes, hours
