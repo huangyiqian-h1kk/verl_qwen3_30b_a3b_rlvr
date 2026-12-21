@@ -41,12 +41,20 @@ def validate_config(config):
           and roll.checkpoint_manager_class == CHECKPOINT, "Invalid scale managers")
     start, limit = c.segment_start, c.segment_limit
     replay = c.get("validation_only", False)
+    fast = c.get("fast_validation", False)
+    _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
+    if fast:
+        _need(c.get("three_spot") and c.direct_arm in ("a", "b") and 8 <= start <= limit == 200
+              and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
+              "Unsafe live validation")
     if replay:
-        _need(start == 10 and limit == 200 and c.direct_arm == "a" and c.test_checkpoint is None
-              and config.trainer.val_only and not config.trainer.del_local_ckpt_after_load
+        _need(start == 10 and limit == 200 and c.direct_arm == "a" and config.trainer.val_only,
+              "Unsafe isolated evaluation")
+    if replay or fast:
+        _need(c.test_checkpoint is None and not config.trainer.del_local_ckpt_after_load
               and config.reward.custom_reward_function.path == "pkg://direct_verl.val_verifier"
               and config.reward.num_workers == 8 and not config.data.validation_shuffle
-              and roll.val_kwargs.temperature == 0, "Unsafe isolated evaluation")
+              and roll.val_kwargs.temperature == 0, "Unsafe validation settings")
     if c.direct_arm == "probe":
         _need((start, limit) == (0, 2) and config.trainer.save_freq == config.trainer.test_freq == -1
               and not config.trainer.val_before_train, "Unexpected scale diagnostic")
@@ -56,7 +64,8 @@ def validate_config(config):
               and config.trainer.total_training_steps == 200 and config.trainer.test_freq == 10
               and config.trainer.save_freq == (4 if limit <= 8 else 5)
               and (start % 10 != 0 or config.trainer.val_before_train)
-              and config.data.val_batch_size == (1024 if replay else VALIDATION_BATCH) and roll.agent.num_workers == 8
+              and config.data.val_batch_size == (1024 if replay or fast else VALIDATION_BATCH)
+              and roll.agent.num_workers == 8
               and c.effective_spec.validation_per_domain * len(DOMAINS) == VALIDATION_BATCH * VALIDATION_BATCHES
               and roll.val_kwargs.n == 1 and not roll.val_kwargs.do_sample,
               "Unexpected three-node training segment or validation recipe")
@@ -244,7 +253,8 @@ def _load_adapters():
             c = self.config.mopd
             self.global_load_balancer = ray.remote(num_cpus=0, max_concurrency=CONCURRENCY)(
                 SlotRouter).remote(self.server_handles, c.segment_start, _resume_means(c),
-                                   validation_batch=self.config.data.val_batch_size)
+                                   validation_batch=self.config.data.val_batch_size,
+                                   fast_validation=c.get("fast_validation", False))
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -280,8 +290,9 @@ def _load_adapters():
             version = runtime.checkpoint.published_step
             validation = bool(prompts.meta_info.get("validate", False))
             replay = getattr(self, "validation_only", False)
+            fast = getattr(self, "fast_validation", False)
             _need(not replay or validation, "No training draws during replay")
-            size = (1024 if replay else VALIDATION_BATCH) if validation else BATCH
+            size = (1024 if replay or fast else VALIDATION_BATCH) if validation else BATCH
             _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
                   and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
                   and (not validation or (runtime.checkpoint.nodes == 3 and runtime.checkpoint.limit != 2
@@ -291,9 +302,10 @@ def _load_adapters():
 
             async def generation():
                 await self.router.begin.remote(step, version, domains, validation)
-                if replay:
+                if validation and (replay or fast):
                     from .val_kv import monitor
-                    async with monitor(runtime.checkpoint.replicas, self.scale_folder / "val_kv.jsonl"):
+                    filename = "val_kv.jsonl" if replay else f"val_kv_{step}.jsonl"
+                    async with monitor(runtime.checkpoint.replicas, self.scale_folder / filename):
                         batch = await AgentLoopManager.generate_sequences(self, prompts)
                 else:
                     batch = await AgentLoopManager.generate_sequences(self, prompts)
@@ -347,6 +359,7 @@ def _bind(trainer, observer=None):
     checkpoint.limit = trainer.config.mopd.segment_limit
     agent.router = manager.global_load_balancer
     agent.validation_only = trainer.config.mopd.get("validation_only", False)
+    agent.fast_validation = trainer.config.mopd.get("fast_validation", False)
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
     if observer is not None:
@@ -406,13 +419,16 @@ def install():
             yield
 
 
-def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False):
+def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False,
+                 fast_validation=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
         nodes = read(folder / "request.json")["nodes"]
     last = end if sync_end is None else sync_end
-    val_size = 1024 if replay else VALIDATION_BATCH
+    _need(type(fast_validation) is bool and (not fast_validation or (training and not replay and start >= 8)),
+          "Unexpected live validation trace")
+    val_size = 1024 if replay or fast_validation else VALIDATION_BATCH
     if replay:
         _need(training and start == end == last == 10, "Replay must have no update")
     if training:
@@ -464,6 +480,14 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
                   and len(counts) == nodes*2 and all(type(n) is int and n >= 0 for n in counts)
                   and sum(counts) == val_size and d["response_tokens"] >= val_size,
                   "Stale or misplaced evaluation batch")
+            if fast_validation:
+                replicas = d["by_replica"]
+                _need(d["window"] == WINDOW and 0 < d["queue_peak"] <= d["deferred"] <= val_size
+                      and [r["rank"] for r in replicas] == list(range(nodes*2))
+                      and [r["prompts"] for r in replicas] == counts and min(counts) > 0
+                      and all(0 < r["peak"] <= WINDOW and r["work"] == r["active"] == 0 for r in replicas)
+                      and sum(r["response_tokens"] for r in replicas) == d["response_tokens"],
+                      "Unverified live validation dispatch")
         if training and version % 10 == 0 and version <= last:
             # A verified canonical validation can be reused on restart. Such a
             # cache hit produces no local generation or validation receipt.

@@ -99,7 +99,13 @@ def main():
         return
     req = read(a.request)
     root, folder = Path(req["root"]), Path(req["folder"])
-    if req.get("validation_only"):
+    if req.get("fast_validation"):
+        from .val_execution import verify_request
+        from .val_continue import verify_grant
+        verify_request(req)
+        verify_grant(req)
+        plan = {}
+    elif req.get("validation_only"):
         from .val_replay import verify_replay
         verify_replay(req)
         plan = {}

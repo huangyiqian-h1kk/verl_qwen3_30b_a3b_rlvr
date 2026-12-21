@@ -1,4 +1,4 @@
-"""Limit the validation-only replay to two live verifier children per reward worker."""
+"""Limit validation to two live verifier children per reward worker."""
 import asyncio
 from functools import lru_cache
 

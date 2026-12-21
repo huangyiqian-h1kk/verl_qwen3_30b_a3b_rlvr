@@ -23,12 +23,17 @@ CONCURRENCY = 2 * BATCH + 16
 class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
-    def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH):
+    def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH, fast_validation=False):
         _need(validation_batch in (VALIDATION_BATCH, 1024), "Unsupported validation window")
         self.validation_batch = validation_batch
         self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
         _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
+        # A standalone 1024-prompt replay must still reject any training draw.
+        _need(type(fast_validation) is bool and
+              (not fast_validation or (validation_batch == 1024 and len(self.servers) == 6)),
+              "Invalid live validation window")
+        self.fast_validation = fast_validation
         _need(type(start) is int and 0 <= start <= 200 and
               (not means if not start else set(means or {}) == set(DOMAINS) and
                all(type(v) is int and 0 < v < 65536 for v in means.values())),
@@ -44,9 +49,12 @@ class SlotRouter:
         if validation:
             _need(step % 10 == 0 and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
                   and self.validation_batches < self.validation_rounds, "Unexpected validation draw")
+            if self.fast_validation:
+                _need(Counter(domains) == dict.fromkeys(DOMAINS, 256), "Wrong validation domain counts")
         else:
             _need(step <= 200 and len(domains) == BATCH and set(domains) == set(DOMAINS)
-                  and self.validation_batch == VALIDATION_BATCH and self.validation_batches in (0, VALIDATION_BATCHES), "Incomplete Direct draw or validation")
+                  and (self.validation_batch == VALIDATION_BATCH or self.fast_validation)
+                  and self.validation_batches in (0, self.validation_rounds), "Incomplete Direct draw or validation")
         self.validation = validation
         self.step, self.version, self.domains = step, version, domains
         self.waiting, self.running = [], {}
@@ -103,7 +111,7 @@ class SlotRouter:
         slot["response_tokens"] += response
         slot["last_s"] = time.monotonic() - self.started
         self.finished[index] = (prompt, response, rank)
-        if self.validation_batch == 1024 and len(self.finished) % 64 == 0:
+        if self.validation and self.validation_batch == 1024 and len(self.finished) % 64 == 0:
             print(f"[val1024] decoded={len(self.finished)} queued={len(self.waiting)} "
                   f"assigned={len(self.running)}", flush=True)
         self._dispatch()

@@ -208,7 +208,8 @@ def verify_trace(folder, req, *, sync_end=None):
         training = req["arm"] in ("a", "b")
         need(training or (start, end, sync_end) == (0, 2, None), "Invalid three-node calibration")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=request_nodes(req),
-                                    sync_end=sync_end, training=training)
+                                    sync_end=sync_end, training=training,
+                                    fast_validation=req.get("fast_validation", False))
     elif req["arm"] in SCALE:
         from . import scale_topology
         need((start, end, sync_end) == (0, 2, None), "Invalid scale diagnostic segment")

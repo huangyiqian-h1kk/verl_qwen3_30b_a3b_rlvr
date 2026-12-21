@@ -115,6 +115,13 @@ def _single(m, req):
 
 
 def compose(m, req):
+    fast = req.get("fast_validation", False)
+    need(type(fast) is bool and (not fast or (
+        not req.get("validation_only") and three_spot(req) and req.get("nodes") == 3
+        and req["arm"] in ("a", "b") and req.get("stage") == "train" and req.get("limit") == 200
+        and type(req.get("start")) is int
+        and (req["start"] == 8 or 10 <= req["start"] <= 200 and req["start"] % 5 == 0))),
+        "Fast validation requires a three-node Direct A/B training segment")
     # The single-node diagnostic replays the very same probe draws. Its PBS
     # identity, run directory and receipts remain independent of the joint run.
     c = _single(m, req) if request_nodes(req) == 1 else joint.compose(m, req)
@@ -133,19 +140,22 @@ def compose(m, req):
     need(actor.loss_agg_mode == "seq-mean-token-mean" and actor.optim.lr == 1e-6
          and actor.use_dynamic_bsz and not actor.shuffle and loss.loss_mode == "k1"
          and not loss.use_task_rewards and loss.loss_max_clamp == 5.0, "Changed actor recipe")
+    if fast or req.get("validation_only"):
+        c.data.val_batch_size = 1024
+        c.reward.custom_reward_function.path = "pkg://direct_verl.val_verifier"
+        c.reward.num_workers = 8
+        c.actor_rollout_ref.rollout.disable_log_stats = False
     if req.get("validation_only"):
         from . import scale_topology
         c.mopd.validation_only = True
         c.mopd.three_spot = True  # select the qualified 3-node topology, independent of PBS queue
-        c.data.val_batch_size = 1024
         c.trainer.val_only = True
-        c.reward.custom_reward_function.path = "pkg://direct_verl.val_verifier"
-        c.reward.num_workers = 8
-        c.actor_rollout_ref.rollout.disable_log_stats = False
         scale_topology.configure(c, 3)
     elif three_spot(req):
         from . import scale_topology
         c.mopd.three_spot = True
+        if fast:
+            c.mopd.fast_validation = True
         if arm == "probe":
             need((req["start"], req["limit"], req["tau"]) == (0, 2, None), "Invalid calibration segment")
         else:
