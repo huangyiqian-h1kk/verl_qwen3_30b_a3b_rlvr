@@ -183,7 +183,7 @@ def render(request):
         "exec " + shlex.join(argv), ""])
 
 
-def run_mpi(folder, request, lease, client):
+def run_mpi(folder, request, lease, client, *, on_heartbeat=None):
     nodes, _ = allocation(request)
     log = folder / "commands.jsonl"
     storage = client.storage()
@@ -208,6 +208,8 @@ def run_mpi(folder, request, lease, client):
         failures = 0
         while proc.poll() is None:
             write(folder / "worker_heartbeat.json", dict(mpi_pid=proc.pid, **process()))
+            if on_heartbeat is not None:
+                on_heartbeat()
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:

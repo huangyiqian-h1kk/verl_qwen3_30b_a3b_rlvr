@@ -66,12 +66,14 @@ def bind_script(job, *, create=False):
     return dict(job, script_sha=sha(path))
 
 
-def submit(root, client):
+def submit(root, client, *, spot_only=False):
     jobs = inputs(root)
     result = {}
     with pbs.lock(root / "attempts/gate.lock", wait=True):
         check(not (root / "winner.json").exists() and not (root / "STOP").exists(), "already claimed or stopped")
         for q, item in jobs.items():
+            if spot_only and q != "spot":
+                continue
             job = bind_script(item, create=True)
             folder = Path(job["folder"])
             if (folder / "rejected.json").exists():
@@ -95,6 +97,37 @@ def submit(root, client):
     return result
 
 
+def _lost_reserved(root, previous, jobs, client):
+    """A queued SPOT may replace a confirmed external loss before validation completes."""
+    job = bind_script(jobs["reserved"])
+    folder = Path(job["folder"])
+    ticket = read(folder / "submitted.json") or {}
+    if (not ticket or previous != read(folder / "owner.json")
+            or previous.get("id") != ticket.get("id")
+            or not all(previous.get(k) == val for k, val in job.items())
+            or (read(folder / "intent.json") or {}).get("job") != job
+            or pbs.active(root / "val_mpi.lock")
+            or any((folder / name).exists() for name in
+                   ("driver_done.json", "paired.json", "worker_error.json", "validation_generations/10.jsonl"))
+            or (read(folder / "result.json") or {}).get("status") not in (None, "RUNNING")):
+        return False
+    row = client.observe(dict(job, id=ticket["id"]))
+    return (row["job_state"] == "F" and str(row.get("Exit_status")) == "271"
+            and "terminated by root@" in str(row.get("comment", "")))
+
+
+def _halfway(folder):
+    # Only a completed decode contributes to this count. If Ray drops its
+    # progress lines, conservatively keep the backup until a successful exit.
+    path = folder / "pbs.log"
+    if not path.is_file():
+        return False
+    with path.open("rb") as log:
+        log.seek(max(0, path.stat().st_size - 1024 * 1024))
+        return any(512 <= int(n) <= 1024 for n in
+                   re.findall(rb"\[val1024\] decoded=(\d+) queued=", log.read()))
+
+
 def worker(root, q, client):
     jobs = inputs(root)
     folder = Path(jobs[q]["folder"])
@@ -113,7 +146,9 @@ def worker(root, q, client):
             job = bind_script(jobs[q])
             check(read(folder / "intent.json")["job"] == job and client.reconcile(job) == jid,
                   "validation job id/intent mismatch")
-            if any(p.exists() for p in [root / "winner.json", root / "STOP", folder / "revoked.json"]):
+            previous = read(root / "winner.json")
+            if ((root / "STOP").exists() or (folder / "revoked.json").exists()
+                    or (previous and (q != "spot" or not _lost_reserved(root, previous, jobs, client)))):
                 write(folder / "skipped.json", dict(id=jid, **stamp()))
                 return 0
             lease = stack.enter_context(pbs.lock(root / "val_mpi.lock"))
@@ -122,20 +157,36 @@ def worker(root, q, client):
             write(folder / "hosts", "".join(h + "\n" for h in hosts))
             write(folder / "python.txt", request["python"] + "\n")
             owner = dict(job, id=jid, **cw.process())
+            if previous:
+                write(folder / "replaced_reserved.json", previous)
             write(root / "winner.json", owner)
             write(folder / "owner.json", owner)
+        checked = False
+
+        def retire_sibling(completed=False):
+            nonlocal checked
+            if checked or previous:
+                return
+            try:
+                if q == "reserved" and not completed and not _halfway(folder):
+                    return
+                other = jobs["spot" if q == "reserved" else "reserved"]
+                sibling = Path(other["folder"])
+                ticket = read(sibling / "submitted.json")
+                if ticket and ticket["id"] != jid:
+                    candidate = dict(bind_script(other), id=ticket["id"])
+                    client.cancel_queued(candidate, authorize=lambda: read(root / "winner.json") == owner
+                                         and read(sibling / "intent.json")["job"] == bind_script(other))
+                checked = True
+            except (pbs.Unknown, OSError, ValueError, KeyError, TypeError) as exc:
+                event(folder / "commands.jsonl", "SIBLING_FENCED", error=str(exc))
         try:
-            other = jobs["spot" if q == "reserved" else "reserved"]
-            sibling = Path(other["folder"])
-            ticket = read(sibling / "submitted.json")
-            if ticket and ticket["id"] != jid:
-                candidate = dict(bind_script(other), id=ticket["id"])
-                client.cancel_queued(candidate, authorize=lambda: read(root / "winner.json") == owner
-                                     and read(sibling / "intent.json")["job"] == bind_script(other))
-        except (pbs.Unknown, OSError, ValueError, KeyError, TypeError) as exc:
-            event(folder / "commands.jsonl", "SIBLING_FENCED", error=str(exc))
-        try:
-            return cw.run_mpi(folder, request, lease, client)
+            if q == "spot":
+                retire_sibling()
+            rc = cw.run_mpi(folder, request, lease, client, on_heartbeat=retire_sibling)
+            if rc == 0:
+                retire_sibling(completed=True)
+            return rc
         except Exception as exc:
             write(folder / "worker_error.json", dict(error=repr(exc), id=jid, **stamp()))
             raise
@@ -146,10 +197,11 @@ def main():
     parser.add_argument("action", choices=("submit", "worker"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--queue", choices=("reserved", "spot"))
+    parser.add_argument("--spot-only", action="store_true")
     opts = parser.parse_args()
     client = pbs.PBS(opts.root / "commands.jsonl")
     if opts.action == "submit":
-        submit(opts.root, client)
+        submit(opts.root, client, spot_only=opts.spot_only)
         return 0
     check(opts.queue, "worker queue required")
     return worker(opts.root, opts.queue, client)

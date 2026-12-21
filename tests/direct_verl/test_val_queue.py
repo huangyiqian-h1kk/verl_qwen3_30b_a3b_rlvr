@@ -45,7 +45,7 @@ def replay(tmp_path, monkeypatch):
     monkeypatch.setenv("PBS_O_LOGNAME", pbs.ACCOUNT)
     calls = []
 
-    def mpi(folder, req, lease, c):
+    def mpi(folder, req, lease, c, *, on_heartbeat=None):
         assert not lease.closed and c == client
         assert (folder / "hosts").read_text() == (base / "nodes").read_text()
         assert (folder / "python.txt").read_text().strip() == sys.executable
@@ -114,3 +114,61 @@ def test_qsub_reconciliation(replay):
     client.ambiguous = False
     ids = v.submit(root, client)
     assert set(ids.values()) == set(client.jobs) and len(client.calls) == 2
+
+
+def test_spot_only(replay):
+    root, client, paths, calls, start = replay
+    ids = v.submit(root, client, spot_only=True)
+    assert set(ids) == {"spot"} and not (paths["reserved"] / "intent.json").exists()
+    assert start("spot", ids["spot"]) == 0
+    assert calls == ["spot"] and len(client.calls) == 1
+
+
+def test_wait_for_halfway_before_retiring_spot(replay, monkeypatch):
+    root, client, paths, calls, start = replay
+    ids = v.submit(root, client)
+
+    def mpi(folder, req, lease, c, *, on_heartbeat):
+        on_heartbeat()
+        assert len(c.calls) == 2
+        for n in [64, 448, 512, 1024]:
+            (folder / "pbs.log").write_text(f"[val1024] decoded={n} queued=0")
+            on_heartbeat()
+            assert len(c.calls) == (2 if n < 512 else 3)
+        return 0
+    monkeypatch.setattr(v.cw, "run_mpi", mpi)
+    assert start("reserved", ids["reserved"]) == 0
+    assert client.calls[2:] == [["qdel", ids["spot"]]]
+
+
+@pytest.mark.parametrize("case", ["external", "busy", "failed", "outputs", "live", "no_root"])
+def test_spot_replaces_only_confirmed_loss(replay, monkeypatch, case):
+    root, client, paths, calls, start = replay
+    ids = v.submit(root, client)
+
+    def mpi(folder, req, lease, c, *, on_heartbeat):
+        calls.append(req["queue"])
+        on_heartbeat()
+        assert len(c.calls) == 2
+        return 143 if req["queue"] == "reserved" else 0
+    monkeypatch.setattr(v.cw, "run_mpi", mpi)
+    assert start("reserved", ids["reserved"]) == 143
+    old = pbs.read(root / "winner.json")
+    job = client.jobs[ids["reserved"]]
+    job.update(job_state="R" if case == "live" else "F",
+               Exit_status=1 if case == "failed" else 271,
+               comment="" if case == "no_root" else "terminated by root@login2")
+    if case == "outputs":
+        pbs.write(paths["reserved"] / "driver_done.json", {"step": 10})
+    if case == "busy":
+        with pbs.lock(root / "val_mpi.lock"):
+            assert start("spot", ids["spot"]) == 0
+    else:
+        assert start("spot", ids["spot"]) == 0
+    if case == "external":
+        assert calls == ["reserved", "spot"]
+        assert pbs.read(paths["spot"] / "replaced_reserved.json") == old
+        assert pbs.read(root / "winner.json")["id"] == ids["spot"]
+    else:
+        assert calls == ["reserved"]
+        assert pbs.read(root / "winner.json") == old
