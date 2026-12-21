@@ -591,9 +591,14 @@ class Guardian:
         if not waiting or self.stopped():
             return
         used = self.pbs.storage()
-        live = self.pbs.live()
-        counts, points, reserved = account(live, states)
-        check(all(n <= 3 for n in counts.values()), "queue cap already reached")
+        # Only the two explicitly registered formal runs can opt in. Their
+        # candidates already carry their own PBS IDs and resource reservations.
+        # Retain the original queue policy for qualification and older runs.
+        formal_only = False
+        if self.registrations and (self.control / "prefer_t4.json").exists():
+            from . import handoff
+            formal_only = handoff.options(self).get("admission_mode") == "d3_formal_only"
+        counts, points, reserved = account({} if formal_only else self.pbs.live(), states)
         point_room = None
         ready = {}
         busy_lanes = {lane_for(self.root,s) for s in states if s["jobs"]}
@@ -603,11 +608,11 @@ class Guardian:
             if not st["jobs"] and (lane in busy_lanes or active(lane)):
                 continue
             for q in spec["queues"]:
-                if (q == "reserved" and st.get("challenge") and spec["task"] == "r1"
+                if (not formal_only and q == "reserved" and st.get("challenge") and spec["task"] == "r1"
                         and self.formal_state("r4")["status"] != "DONE"):
                     # Do not take R4's only two slots during a retry backoff.
                     continue
-                if q in st["jobs"] or counts[q]+spec["nodes"] > 3:
+                if q in st["jobs"] or (not formal_only and counts[q]+spec["nodes"] > 3):
                     continue
                 refusal = st.get("refusals", {}).get(q)
                 if refusal and now() < dt.datetime.fromisoformat(refusal["retry_after"]):
