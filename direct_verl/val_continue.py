@@ -314,6 +314,81 @@ def worker(folder, client):
         return cw.run_mpi(folder, req, lease, client)
 
 
+SAVE_SLOT = 500_000_000_000
+
+
+def incremental_storage(arm):
+    """Account for in-place saves, never credit a shared or uncommitted checkpoint."""
+    from d4_mopd import checkpoints
+
+    plan = read(arm / "plan.json")
+    fallback = plan["reserve_bytes"]
+    journal = read(arm / "retention.json")
+    if not journal or (arm / "receipt.json").exists():
+        return fallback
+    label = "direct_" + arm.name
+    steps = journal["retained_steps"]
+    identity = plan["identity"]
+    if not (
+        journal["status"] == "PASS"
+        and journal["identity"] == identity
+        and journal["arm"] == label
+        and journal["keep_recent"] == 2
+        and journal["final_step"] == 200
+        and steps == sorted(set(steps))
+        and 2 <= len(steps) <= 3
+        and read(Path(plan["manifest"]))["spec"]["checkpoint_keep_recent"] == 2
+    ):
+        return fallback
+    ckpts = arm / "checkpoints"
+    dirs = {ckpts / f"global_step_{i}" for i in steps}
+    if ckpts.is_symlink() or set(ckpts.glob("global_step_*")) != dirs:
+        return fallback
+    for step in steps:
+        folder = ckpts / f"global_step_{step}"
+        if folder.is_symlink():
+            return fallback
+        receipts.boundary(arm, plan, step)
+        checkpoints.evaluation_reference(ckpts, identity, label, step, plan["sampler_identity"])
+        used = 0
+        for path in folder.rglob("*"):
+            if path.is_symlink():
+                return fallback
+            if path.is_file():
+                st = path.stat()
+                if st.st_nlink != 1:
+                    return fallback
+                used += st.st_blocks * 512
+        if not 420_000_000_000 <= used < SAVE_SLOT:
+            return fallback
+    # At most two recent states, the validation best, and a new save being written.
+    return (4 - len(steps)) * SAVE_SLOT
+
+
+def storage_budget(root, client, reserve):
+    roots = [root.parent / a for a in OLD]
+
+    def snapshot():
+        return [
+            (read(r / "retention.json"), sorted((r / "checkpoints").glob("global_step_*"))) for r in roots
+        ]
+
+    before = snapshot()
+    extra = sum(incremental_storage(r) for r in roots)
+    free = client.storage()["headroom"]
+    check(before == snapshot(), "Retention changed during quota check")
+    # The worker's original startup floor is an independent free-space test.
+    # It is not additional data written by a second copy of the same arm.
+    floor = max(read(r / "plan.json")["reserve_bytes"] for r in roots)
+    return dict(
+        headroom=free,
+        needed=max(floor, reserve + extra),
+        incremental=extra,
+        peer=reserve,
+        startup_floor=floor,
+    )
+
+
 def budget(root, p, live, reserve):
     """show_point already includes R job reservations. Budget unstarted tickets once."""
     used, group = p.points()
@@ -326,32 +401,14 @@ def budget(root, p, live, reserve):
         0,
     )
     cost = 3 * 24 * pbs.RATE
-    free = p.storage()["headroom"]
-    # In-place resumes share existing files. Reserve the unoccupied part of each
-    # arm's rolling footprint. Credit only full, distinct, singly linked files.
-    extra = 0
-    for a in OLD:
-        arm = root.parent / a
-        assigned = read(arm / "plan.json")["reserve_bytes"]
-        allocated = 0
-        for d in (arm / "checkpoints").glob("global_step_*"):
-            if not d.is_symlink() and (d / "mopd_complete.json").is_file():
-                for x in d.rglob("*"):
-                    if x.is_file() and not x.is_symlink():
-                        st = x.stat()
-                        if st.st_nlink == 1:
-                            allocated += st.st_blocks * 512
-        extra += max(assigned - allocated, 500_000_000_000)
-    need = max(extra, read(root / "plan.json")["reserve_bytes"]) + reserve
+    disk = storage_budget(root, p, reserve)
     return dict(
         used=str(used),
         group=str(group),
         pending=str(pending),
         ceiling=str(cost),
-        headroom=free,
-        needed=need,
-        peer=reserve,
-        allowed=(free >= need and min(pbs.POINT_LIMIT - used, group) >= pending + cost),
+        **disk,
+        allowed=(disk["headroom"] >= disk["needed"] and min(pbs.POINT_LIMIT - used, group) >= pending + cost),
     )
 
 
@@ -582,8 +639,17 @@ def tick(execution, client):
         )
     if not val_handoff._standby(job):
         return dict(state, pbs="R", waiting="standby boot")
-    if client.storage()["headroom"] < read(old / a / "plan.json")["reserve_bytes"]:
+    peer = Path(read(old / a / "plan.json")["peer_root"]) / "guardian"
+    with lock(peer / "controller.lock"):
+        reserve, missing = peer_usage(peer, client.live())
+        check(not missing, "Incomplete shared quota observation")
+        disk = storage_budget(old / a, client, reserve)
+        write(folder / "standby_storage.json", dict(disk, **stamp()))
+    if disk["headroom"] < disk["startup_floor"]:
         return dict(state, status="BLOCKED", reason="storage reserve lost while queued")
+    if disk["headroom"] < disk["needed"]:
+        # Do not interrupt an in-flight save while retention is changing.
+        return dict(state, pbs="R", waiting="fresh rolling storage check")
     drained = fence(accepted)
     write(folder / "standby_ack.json", dict(id=job["id"], **stamp()))
     if not drained:

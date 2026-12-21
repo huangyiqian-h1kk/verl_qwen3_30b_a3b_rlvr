@@ -327,3 +327,46 @@ def test_step_200_requires_terminal_verification_and_does_not_requeue(campaign, 
     verify.assert_called_once_with(read(folder / "request.json"))
     assert read(folder / "terminal.json")["checkpoint"] == 200
     assert len(c.client.calls) == 1
+
+
+def test_rolling_resume_storage_is_incremental(campaign, monkeypatch):
+    c = campaign
+    c.client.headroom = 8707580555264
+    peer = 7500000000000
+    assert not vc.budget(c.old / "a", c.client, {}, peer)["allowed"]
+    monkeypatch.setattr(vc,"incremental_storage",lambda arm:vc.SAVE_SLOT)
+    b = vc.budget(c.old / "a", c.client, {}, peer)
+    assert b["needed"] == 8500000000000 and b["allowed"]
+    assert b["peer"] == peer and b["incremental"] == 10**12
+    c.client.headroom = b["needed"] - 1
+    assert not vc.budget(c.old / "b", c.client, {}, peer)["allowed"]
+    assert vc.budget(c.old / "a", c.client, {}, 0)["needed"] == 2 * 10**12
+
+
+def test_complete_private_rolling_states_only(campaign,monkeypatch):
+    from d4_mopd import checkpoints
+    c = campaign
+    r = c.old / "a"
+    plan = read(r/"plan.json")
+    plan.update(manifest=str(c.home/"manifest.json"),sampler_identity="a1")
+    write(c.home/"manifest.json",dict(spec=dict(checkpoint_keep_recent=2)))
+    write(r/"plan.json",plan)
+    write(r/"retention.json",dict(status="PASS",identity="a",arm="direct_a",keep_recent=2,final_step=200,
+                                   retained_steps=[20,25,30]))
+    monkeypatch.setattr(vc.receipts, "boundary", Mock())
+    monkeypatch.setattr(checkpoints, "evaluation_reference", Mock())
+    real_stat = Path.stat
+    def stat(path,*args,**kwargs):
+        result = real_stat(path,*args,**kwargs)
+        if path.name=="weights" and not kwargs:
+            return SimpleNamespace(st_blocks=835335152,st_nlink=result.st_nlink,st_mode=result.st_mode)
+        return result
+    for step in [20,25,30]:
+        write(r/f"checkpoints/global_step_{step}/weights","fake")
+    monkeypatch.setattr(Path,"stat",stat)
+    assert vc.incremental_storage(r)==vc.SAVE_SLOT
+    (r/"diagnostic_reference").hardlink_to(r/"checkpoints/global_step_20/weights")
+    assert vc.incremental_storage(r)==plan["reserve_bytes"]
+    (r/"diagnostic_reference").unlink()
+    (r/"checkpoints/global_step_35").mkdir()
+    assert vc.incremental_storage(r)==plan["reserve_bytes"]
