@@ -68,8 +68,8 @@ def replay(tmp_path, monkeypatch):
 @pytest.mark.parametrize("state", ["Q", "R", "mismatch"])
 def test_one_winner(replay, first, other, state):
     root, client, paths, calls, start = replay
-    ids = v.submit(root, client)
-    assert ids == v.submit(root, client)
+    ids = v.submit(root, client, spot_only=False)
+    assert ids == v.submit(root, client, spot_only=False)
     assert len(client.calls) == 2
     for q, path in paths.items():
         script = path / "stage.pbs"
@@ -87,7 +87,7 @@ def test_one_winner(replay, first, other, state):
     assert not (paths[other] / "owner.json").exists()
     assert client.calls[2:] == ([["qdel", ids[other]]] if state == "Q" else [])
     with pytest.raises(pbs.Unknown):
-        v.submit(root, client)
+        v.submit(root, client, spot_only=False)
 
 
 def test_preflight_and_budget(replay):
@@ -96,7 +96,7 @@ def test_preflight_and_budget(replay):
     with pytest.raises(pbs.Unknown):
         v.inputs(root.parent)
     assert not client.calls
-    ids = v.submit(root, client)
+    ids = v.submit(root, client, spot_only=False)
     assert len(client.calls) == 1 and "headroom" in ids["spot"]
     with pytest.raises(pbs.Unknown):
         start("reserved", "777.pbs1")
@@ -110,15 +110,15 @@ def test_qsub_reconciliation(replay):
     root, client, _, _, _ = replay
     client.ambiguous = True
     with pytest.raises(pbs.Unknown):
-        v.submit(root, client)
+        v.submit(root, client, spot_only=False)
     client.ambiguous = False
-    ids = v.submit(root, client)
+    ids = v.submit(root, client, spot_only=False)
     assert set(ids.values()) == set(client.jobs) and len(client.calls) == 2
 
 
 def test_spot_only(replay):
     root, client, paths, calls, start = replay
-    ids = v.submit(root, client, spot_only=True)
+    ids = v.submit(root, client)
     assert set(ids) == {"spot"} and not (paths["reserved"] / "intent.json").exists()
     assert start("spot", ids["spot"]) == 0
     assert calls == ["spot"] and len(client.calls) == 1
@@ -126,7 +126,7 @@ def test_spot_only(replay):
 
 def test_wait_for_halfway_before_retiring_spot(replay, monkeypatch):
     root, client, paths, calls, start = replay
-    ids = v.submit(root, client)
+    ids = v.submit(root, client, spot_only=False)
 
     def mpi(folder, req, lease, c, *, on_heartbeat):
         on_heartbeat()
@@ -144,7 +144,7 @@ def test_wait_for_halfway_before_retiring_spot(replay, monkeypatch):
 @pytest.mark.parametrize("case", ["external", "busy", "failed", "outputs", "live", "no_root"])
 def test_spot_replaces_only_confirmed_loss(replay, monkeypatch, case):
     root, client, paths, calls, start = replay
-    ids = v.submit(root, client)
+    ids = v.submit(root, client, spot_only=False)
 
     def mpi(folder, req, lease, c, *, on_heartbeat):
         calls.append(req["queue"])

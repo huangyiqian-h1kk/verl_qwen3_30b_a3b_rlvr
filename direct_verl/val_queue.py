@@ -1,4 +1,4 @@
-"""Two PBS tickets, one immutable validation replay, no campaign controller."""
+"""SPOT-only validation submissions. Keep previous two-queue receipts readable."""
 from contextlib import ExitStack
 from pathlib import Path
 import argparse
@@ -66,7 +66,7 @@ def bind_script(job, *, create=False):
     return dict(job, script_sha=sha(path))
 
 
-def submit(root, client, *, spot_only=False):
+def submit(root, client, *, spot_only=True):
     jobs = inputs(root)
     result = {}
     with pbs.lock(root / "attempts/gate.lock", wait=True):
@@ -197,7 +197,8 @@ def main():
     parser.add_argument("action", choices=("submit", "worker"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--queue", choices=("reserved", "spot"))
-    parser.add_argument("--spot-only", action="store_true")
+    parser.add_argument("--spot-only", action="store_true", default=True,
+                        help="Only submit to SPOT (default for this validation replay).")
     opts = parser.parse_args()
     client = pbs.PBS(opts.root / "commands.jsonl")
     if opts.action == "submit":
