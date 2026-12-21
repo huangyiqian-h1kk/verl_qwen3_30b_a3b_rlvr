@@ -3,6 +3,8 @@ import asyncio
 import contextlib
 import importlib
 import inspect
+import os
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -15,6 +17,14 @@ def main():
     sys.path[:0] = [str(root / "runtime"), str(root)]
     with contextlib.redirect_stdout(sys.stderr):
         module = importlib.import_module("md_reward_roundoff_0390")
+        diagnostics = os.environ.get("D4_VAL_REPLAY_MATH")
+        if diagnostics:
+            original = module.math_score
+            if not (isinstance(original, partial) and original.func is module._db_math_score
+                    and not original.args and original.keywords == {
+                        "diagnostics_dir": str(root.parent / "math_diagnostics")}):
+                raise RuntimeError("Frozen math binding changed")
+            module.math_score = partial(original.func, diagnostics_dir=diagnostics)
         payload = json.load(sys.stdin)
         if payload.get("import_only"):
             result = {"status": "PASS", "module": module.__file__, "python": sys.executable}

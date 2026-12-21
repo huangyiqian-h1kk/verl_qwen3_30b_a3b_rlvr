@@ -229,6 +229,10 @@ class Runner(BaseTaskRunner):
                               ray_worker_group_cls=group, train_dataset=train, val_dataset=val,
                               collate_fn=collate_fn, train_sampler=sampler)
             trainer.init_workers()
+            if c.get("validation_only"):
+                from .val_replay import evaluate
+                evaluate(trainer, folder)
+                return
             end, evidence = c.segment_limit, {}
             try:
                 trainer.fit()

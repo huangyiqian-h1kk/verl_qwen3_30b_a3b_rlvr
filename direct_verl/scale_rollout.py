@@ -23,7 +23,10 @@ CONCURRENCY = 2 * BATCH + 16
 class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
-    def __init__(self, servers, start=0, means=None):
+    def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH):
+        _need(validation_batch in (VALIDATION_BATCH, 1024), "Unsupported validation window")
+        self.validation_batch = validation_batch
+        self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
         _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
         _need(type(start) is int and 0 <= start <= 200 and
@@ -39,11 +42,11 @@ class SlotRouter:
         _need(self.step is None and version == self.last and step == version + int(not validation),
               "Unfinished draw or stale policy")
         if validation:
-            _need(step % 10 == 0 and len(domains) == VALIDATION_BATCH and set(domains) <= set(DOMAINS)
-                  and self.validation_batches < VALIDATION_BATCHES, "Unexpected validation draw")
+            _need(step % 10 == 0 and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
+                  and self.validation_batches < self.validation_rounds, "Unexpected validation draw")
         else:
             _need(step <= 200 and len(domains) == BATCH and set(domains) == set(DOMAINS)
-                  and self.validation_batches in (0, VALIDATION_BATCHES), "Incomplete Direct draw or validation")
+                  and self.validation_batch == VALIDATION_BATCH and self.validation_batches in (0, VALIDATION_BATCHES), "Incomplete Direct draw or validation")
         self.validation = validation
         self.step, self.version, self.domains = step, version, domains
         self.waiting, self.running = [], {}
@@ -100,6 +103,9 @@ class SlotRouter:
         slot["response_tokens"] += response
         slot["last_s"] = time.monotonic() - self.started
         self.finished[index] = (prompt, response, rank)
+        if self.validation_batch == 1024 and len(self.finished) % 64 == 0:
+            print(f"[val1024] decoded={len(self.finished)} queued={len(self.waiting)} "
+                  f"assigned={len(self.running)}", flush=True)
         self._dispatch()
 
     def finish(self, step):
@@ -113,6 +119,8 @@ class SlotRouter:
             # Validation never changes the training cursor or its predictors.
             self.validation_batches += 1
             return rows, dict(step=step, weight_step=self.version, batch=self.validation_batches,
+                              window=WINDOW, deferred=self.deferred, queue_peak=self.high_water,
+                              by_replica=[dict(rank=i, **s) for i,s in enumerate(self.slots)],
                               prompts_by_replica=[s["prompts"] for s in self.slots],
                               response_tokens=sum(s["response_tokens"] for s in self.slots))
         counts, totals = Counter(self.domains), Counter()

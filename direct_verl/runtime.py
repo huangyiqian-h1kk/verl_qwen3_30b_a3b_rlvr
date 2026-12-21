@@ -20,7 +20,8 @@ def execute(req):
         try:
             write(folder / "result.json", dict(status="RUNNING", identity=req["identity"], at_utc=now()))
             _execute(req, root, folder)
-            verify_pass(req)
+            if not req.get("validation_only"):
+                verify_pass(req)
         except BaseException as exc:
             write(folder / "result.json", failure_record(exc, req["identity"]))
             raise
@@ -46,6 +47,10 @@ def _execute(req, root, folder):
     OmegaConf.save(cfg, folder / "resolved.yaml")
     env = {k:os.environ[k] for k in ("PYTHONPATH","D4_MOPD_ATTEMPT","HF_HUB_OFFLINE","TRANSFORMERS_OFFLINE",
                                       "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
+    if req.get("validation_only"):
+        diagnostics = folder / "math_diagnostics"
+        diagnostics.mkdir(exist_ok=True)
+        env["D4_VAL_REPLAY_MATH"] = str(diagnostics)
     ray.init(address=os.environ["RAY_ADDRESS"], runtime_env={"env_vars":env})
     try:
         expected_nodes = request_nodes(req)
@@ -60,11 +65,15 @@ def _execute(req, root, folder):
         for rank in range(expected_nodes):
             proof = read(folder / f"gpu_node_{rank}.json")
             need(proof["status"] == "PASS" and proof["identity"] == m["identity"] and
-                 proof["versions"] == read(root / "cpu_preflight.json")["versions"], "GPU preflight missing")
+                 proof["versions"] == read(root / ("preflight_" + req["revision"][:8] + ".json"
+                      if req.get("validation_only") else "cpu_preflight.json"))["versions"], "GPU preflight missing")
         run_ppo(cfg, Runner)
         driver = read(folder / "driver_done.json")
         result = dict(status="PASS", identity=req["identity"], step=driver["step"], start=req["start"],
                       at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
+        if req.get("validation_only"):
+            from .val_replay import finalize
+            result.update(finalize(req, driver))
         if "handoff_to_nodes" in driver:
             result["handoff_to_nodes"] = driver["handoff_to_nodes"]
         if req["arm"] in SCALE:
@@ -90,13 +99,20 @@ def main():
         return
     req = read(a.request)
     root, folder = Path(req["root"]), Path(req["folder"])
-    plan = read(root / "plan.json")
-    verify_plan(root, plan)
+    if req.get("validation_only"):
+        from .val_replay import verify_replay
+        verify_replay(req)
+        plan = {}
+    else:
+        plan = read(root / "plan.json")
+        verify_plan(root, plan)
     owner = read(folder / "owner.json")
     need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
          os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
-    if three_spot(req):
+    if req.get("validation_only"):
+        need(request_nodes(req) == 3, "Expected three validation nodes")
+    elif three_spot(req):
         need(request_nodes(req) == 3 and req["queue"] == "spot", "Wrong three-node execution")
     elif req["arm"] not in PROBES:
         from .calibration import eligible

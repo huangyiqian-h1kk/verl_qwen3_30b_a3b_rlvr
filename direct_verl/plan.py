@@ -59,6 +59,10 @@ def layouts(arm):
 
 
 def request_nodes(req):
+    if req.get("validation_only"):
+        from .val_replay import check_request
+        check_request(req)
+        return 3
     if three_spot(req):
         nodes = req.get("nodes")
         need(type(nodes) is int and nodes == 3 and req.get("queue", "spot") == "spot",
@@ -129,7 +133,17 @@ def compose(m, req):
     need(actor.loss_agg_mode == "seq-mean-token-mean" and actor.optim.lr == 1e-6
          and actor.use_dynamic_bsz and not actor.shuffle and loss.loss_mode == "k1"
          and not loss.use_task_rewards and loss.loss_max_clamp == 5.0, "Changed actor recipe")
-    if three_spot(req):
+    if req.get("validation_only"):
+        from . import scale_topology
+        c.mopd.validation_only = True
+        c.mopd.three_spot = True  # select the qualified 3-node topology, independent of PBS queue
+        c.data.val_batch_size = 1024
+        c.trainer.val_only = True
+        c.reward.custom_reward_function.path = "pkg://direct_verl.val_verifier"
+        c.reward.num_workers = 8
+        c.actor_rollout_ref.rollout.disable_log_stats = False
+        scale_topology.configure(c, 3)
+    elif three_spot(req):
         from . import scale_topology
         c.mopd.three_spot = True
         if arm == "probe":

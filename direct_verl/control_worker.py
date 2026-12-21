@@ -101,6 +101,10 @@ def job_name(arm, stage, nodes):
 
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
+    if request.get("validation_only"):
+        from .val_replay import check_request
+        check_request(request)
+        return 3, 3
     arm, stage, queue = request.get("arm"), request.get("stage"), request.get("queue")
     check(isinstance(arm, str) and arm in ROUTES
           and isinstance(stage, str) and stage in NAMES[arm], "forbidden Direct arm, stage or queue")
