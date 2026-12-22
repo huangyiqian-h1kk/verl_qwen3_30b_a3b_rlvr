@@ -19,13 +19,13 @@ import runpy
 operator=Path(__file__).resolve().parent
 overlay=runpy.run_path(str(operator/'direct_handoff_overlay.py'))
 digests=sys.argv[2:]
-sup, watcher = 3465908, 3466141
-ticks = {sup: 165526344, watcher: 165526396}
+sup, watcher = 3483915, 3483935
+ticks = {sup: 165541195, watcher: 165541255}
 roles = {sup: ('supervise', 1), watcher: ('watch', sup)}
-slots = {'a': '3270788.pbs1', 'b': '3276816.pbs1'}
-old_overlay='22db7828c448f849dc790b57fda5c1a67db1d0cf'
+slots = {'a': '3270788.pbs1', 'b': '3277331.pbs1'}
+old_overlay='4550bc31610c92d5a34f5043269db51a40700b59'
 old_dir=pc.EXEC/'operators'/old_overlay
-old_sources=['1caf43a43571fba6ce8e2eab2eaa57dd08a7d99d72e6726c0509ab464178bdc7', '809d634a4424ab8b3638efdf4e85bac41e77ccdeef2f1ce921103e87f63a7f21', 'f30cdb656a2ba314651f75f9383b80ed102f528c10cf8dbdb6c2ced027121516']
+old_sources=['b3342c7a4a243dafbf445d6a901f689bff58de8b699ed90964bbb01307f9c900', '4dace98f7e83df59b18ffc3b287bffef26436c9e266c1d66c353b07b30d7d3fe', 'd65dc7d4697f06fdf4401ad700964bcb600ab997890f88373099b1aca8e77a15', '6b0311eb0bb91365f932d72a6db723f5feaea4f27801e9f890b46d67ddda9389']
 def command(role):
     return overlay['argv'](role,old_dir,old_sources)
 oldsha = 'a1c2e944ba0a0c2fa1d746259a94dc7165190d924cb64e4bc7189b31d0e5fe69'
@@ -214,7 +214,7 @@ def main(mode):
           and pc.PRIOR == '50b238dbcf56033def2f60dce27c4d0c5b88bedd'
           and pw.REV==overlay['release'], 'Wrong host, account or release')
     with lock(base / 'launch.lock'):
-        check([sha(old_dir/(s+'.py')) for s in ('direct_handoff_overlay','ab_planned_ray_exit','direct_handoff_switch')]==old_sources, 'prior operator changed')
+        check([sha(old_dir/(s+'.py')) for s in ('direct_handoff_overlay','ab_planned_ray_exit','direct_handoff_switch','ab_socket_exit')]==old_sources, 'prior operator changed')
         overlay['start']('check',operator,digests)
         for pid in roles:
             fds[pid] = os.pidfd_open(pid)
@@ -229,10 +229,14 @@ def main(mode):
             h = previous()
             current=ledgers()
             if states!=current:
-                if all([x.get('job') for x in states[a]]==[x.get('job') for x in current[a]] for a in slots):
-                    states=current
-                else:
+                if any(
+                    prev.get('job')!=cur.get('job') or prev.get('status')!=cur.get('status')
+                    or prev.get('pbs')!=cur.get('pbs')
+                    for arm in slots for prev,cur in zip(states[arm],current[arm])
+                ):
                     states, evidence = verify(client)
+                else:
+                    states=current
             if agrees(h, states, evidence) and previous() == h and idle(h):
                 break
             time.sleep(1)
