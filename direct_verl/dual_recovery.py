@@ -1,4 +1,4 @@
-"""SPOT-only, one-shot Direct A recovery diagnostic. No production controller."""
+"""Reserved-only, one-shot Direct A recovery diagnostic. No production controller."""
 import argparse
 import json
 import os
@@ -13,8 +13,11 @@ from d3_mopd.pbs import check, lock, read, sha, stamp, write
 from . import control_worker as cw, plan, receipts, val_execution as ve
 
 SCHEMA = 'direct-isolated-dual-recovery-v1'
-NAME = '0390_di_a2test'
+NAME = '0390_di_a2tr'
 SPACE = 50_000_000_000
+SPOT_REV = '01bbe33a805f3f210cf4936121a67876e64b9b4a'
+SPOT_ID = '3275991.pbs1'
+SPOT_REQUEST = 'bb2ce7d9cd99203358929d95ef02b58dd502c33b05e9514771011b0a289ba3bf'
 
 
 def paths():
@@ -36,7 +39,7 @@ def build(p):
                            'manifest_sha', 'python', 'upstream', 'verl_src', 'tau', 'probe_result_sha')}
     return dict(r, schema=SCHEMA, revision=cw.RELEASE.name, release=str(cw.RELEASE),
                 sources=plan.sources(), arm='a', stage='recovery', start=55, limit=56,
-                folder=str(folder), root=str(root), nodes=2, hours=3, queue='spot',
+                folder=str(folder), root=str(root), nodes=2, hours=3, queue='reserved',
                 fast_validation=True, dual_recovery=True, reserve_bytes=SPACE, job_name=NAME)
 
 
@@ -48,10 +51,10 @@ def check_request(req):
           and req.get('arm') == 'a' and req.get('stage') == 'recovery'
           and all(type(req.get(k)) is int and req[k] == v for k, v in
                   dict(start=55, limit=56, nodes=2, hours=3, reserve_bytes=SPACE).items())
-          and req.get('queue') == 'spot' and req.get('job_name') == NAME
+          and req.get('queue') == 'reserved' and req.get('job_name') == NAME
           and req.get('dual_recovery') is True and req.get('fast_validation') is True
           and not any(req.get(k) for k in ('validation_only', 'three_spot', 'flex', 'preflight_race')),
-          'Only the isolated SPOT A55 to 56 recovery is allowed')
+          'Only the isolated Reserved A55 to 56 recovery is allowed')
 
 
 def preview(m, req):
@@ -142,42 +145,57 @@ def inputs():
           and sha(req['manifest']) == req['manifest_sha'] and cw.render(req) == (folder / 'stage.pbs').read_text()
           and not (root / 'STOP').exists(), 'Unverified diagnostic release, source or request')
     dual_snapshot.verify(root, req)
-    job = dict(name=NAME, queue='spot', folder=str(folder), request_sha=proof['request_sha'],
+    job = dict(name=NAME, queue='reserved', folder=str(folder), request_sha=proof['request_sha'],
                script_sha=proof['script_sha'], revision=req['revision'], identity=req['identity'])
     return job, req
+
+
+def check_spot(client, diagnostics, req):
+    """Observe the original slot without rewriting its script, ledger or place in queue."""
+    old = read(diagnostics / 'direct_a55_recovery.json') or {}
+    job = old.get('job') or {}
+    f = diagnostics / ('dual_recovery_' + SPOT_REV) / 'a' / 'attempts' / ('restore_' + SPOT_REV[:12])
+    check(f.resolve() == f and job.get('folder') == str(f) and job.get('revision') == SPOT_REV
+          and job.get('queue') == 'spot' and job.get('name') == '0390_di_a2test'
+          and job.get('identity') == req['identity'] and job.get('request_sha') == SPOT_REQUEST
+          and not (f / 'stage.pbs').is_symlink() and sha(f / 'stage.pbs') == job['script_sha']
+          and sha(f / 'request.json') == SPOT_REQUEST and read(f / 'intent.json')['job'] == job
+          and read(f / 'submitted.json')['id'] == SPOT_ID, 'Unbound original SPOT test')
+    row = client.observe(dict(job, id=SPOT_ID))
+    check(row['job_state'] == 'Q' and pbs.nodes_for(row) == 2
+          and not any((f / name).exists() for name in
+                      ('boot.json', 'owner.json', 'accepted.json', 'result.json', 'worker_error.json')),
+          'Original SPOT test has advanced')
+    return True
+
+
+def check_enabled(client):
+    name = pbs.QUEUES['reserved']
+    reply = client.command(['qstat', '-Qf', name])
+    check(re.search(r'^Queue:\s*' + re.escape(name) + r'\s*$', reply, re.M)
+          and re.search(r'^\s*enabled\s*=\s*True\s*$', reply, re.M | re.I),
+          'Reserved queue is not enabled')
 
 
 def submit():
     _, root, folder = paths()
     client = pbs.PBS(root / 'commands.jsonl')
-    with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
+    with lock(root.parent.parent / 'direct_a55_reserved.lock', wait=True):
         job, req = inputs()
-        ledger = root.parent.parent / 'direct_a55_recovery.json'
+        ledger = root.parent.parent / 'direct_a55_reserved.json'
         old = read(ledger)
-        if old and old['job'] != job:
-            prev = old['job']
-            check(Path(prev['folder']).resolve().parents[3] == root.parent.parent and
-                  prev['name'] == NAME and prev['queue'] == 'spot', 'Unexpected earlier test')
-            prior = client.observe(dict(prev, id=client.reconcile(prev)))
-            check(prior['job_state'] in pbs.TERMINAL and str(prior.get('Exit_status')) not in ('0','None')
-                  and not (Path(prev['folder']) / 'update_56.json').exists(), 'Previous test needs review')
+        check(old is None or old['job'] == job, 'Previous Reserved recovery needs review')
         if not (folder / 'intent.json').exists():
             live = client.live()
             check(not any(row['Job_Name'] == NAME for row in live.values()), 'Another recovery test is active')
-            from d3_mopd.guardian import wall_hours
-            used, group = client.points()
-            pending = sum(wall_hours(v) * pbs.nodes_for(v) * pbs.RATE for v in live.values()
-                          if v['queue'] == pbs.QUEUES['spot'] and v['job_state'] not in ('R','E','S','F','C'))
-            ceiling = req['hours'] * req['nodes'] * pbs.RATE
-            write(folder / 'budget.json', dict(used=str(used), group_left=str(group),
-                  pending=str(pending), ceiling=str(ceiling), **stamp()))
-            check(min(pbs.POINT_LIMIT - used, group) >= pending + ceiling, 'Insufficient SPOT headroom')
+            check_enabled(client)
             disk = client.storage()
             write(folder / 'storage_admission.json', dict(disk, **stamp()))
             check(disk['headroom'] >= SPACE, 'Insufficient diagnostic space')
             write(ledger, dict(job=job, **stamp()))
         check(read(ledger)['job'] == job, 'Unbound test submission')
-        jid = client.submit(job, continuation=lambda j: j == job and inputs() == (job, req))
+        jid = client.submit(job, continuation=lambda j: j == job and inputs() == (job, req)
+                            and check_spot(client, root.parent.parent, req))
         print('SUBMITTED', jid, json.dumps(job), flush=True)
     row = client.observe(dict(job, id=jid))
     check(pbs.nodes_for(row) == 2, 'Unexpected node count')
@@ -200,7 +218,7 @@ def worker():
     client = pbs.PBS(folder / 'commands.jsonl')
     jid = os.environ['PBS_JOBID']
     check(pbs.ID.fullmatch(jid) and os.environ['PBS_JOBNAME'] == NAME
-          and os.environ['PBS_QUEUE'] == pbs.QUEUES['spot']
+          and os.environ['PBS_QUEUE'] == pbs.QUEUES['reserved']
           and pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
           and os.environ.get('PBS_O_LOGNAME', pbs.ACCOUNT) == pbs.ACCOUNT, 'Wrong owner or queue')
     hosts = list(dict.fromkeys(Path(os.environ['PBS_NODEFILE']).read_text().split()))
@@ -209,10 +227,10 @@ def worker():
           'Need two exclusive physical nodes')
     write(folder / 'boot.json', dict(id=jid, **cw.process()))
     with lock(root / 'mpi.lock') as lease:
-        with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
+        with lock(root.parent.parent / 'direct_a55_reserved.lock', wait=True):
             job, req = inputs()
             check(read(folder / 'intent.json')['job'] == job and client.reconcile(job) == jid
-                  and read(root.parent.parent / 'direct_a55_recovery.json')['job'] == job
+                  and read(root.parent.parent / 'direct_a55_reserved.json')['job'] == job
                   and not (folder / 'owner.json').exists(), 'Wrong or repeated diagnostic owner')
             write(folder / 'hosts', ''.join(h + '\n' for h in hosts))
             write(folder / 'python.txt', req['python'] + '\n')

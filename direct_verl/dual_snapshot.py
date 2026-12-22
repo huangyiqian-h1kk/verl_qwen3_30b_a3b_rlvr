@@ -145,7 +145,7 @@ def verify(root, req=None):
          and all(record[k] == v for k, v in _evidence(root, source).items()), "Two-node snapshot changed")
     if req is not None:
         need(req["root"] == str(root) and req["start"] == 55 and req.get("dual_recovery") is True
-             and req["nodes"] == 2 and req["queue"] == "spot"
+             and req["nodes"] == 2 and req["queue"] == "reserved"
              and all(req[k] == record[k] for k in ("identity", "arm", "sampler_identity")),
              "Request does not match the isolated Direct A snapshot")
     return record

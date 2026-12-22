@@ -48,7 +48,7 @@ def tree(tmp_path, monkeypatch):
         domains={d: dict(prompts=512, response_tokens=512*600) for d in DOMAINS}))
     write(src / "validation/step_55.json", {"cached": True})
     write(src / "guardian/state.json", {"state": "live"})
-    req = dict(p, root=str(root), start=55, nodes=2, queue="spot", dual_recovery=True)
+    req = dict(p, root=str(root), start=55, nodes=2, queue="reserved", dual_recovery=True)
     return src, root, req
 
 

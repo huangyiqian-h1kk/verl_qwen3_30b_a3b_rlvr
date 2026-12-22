@@ -101,7 +101,7 @@ def test_recovery_uses_fast_scoring_serial_actor_and_stops_after_sync(tmp_path, 
 def test_dual_proof_checks_restoration_and_forbids_another_save(tmp_path, monkeypatch):
     root, folder = tmp_path, tmp_path/"attempts/trial"
     checkpoint = root/"checkpoints/global_step_55"
-    req = dict(root=str(root), folder=str(folder), dual_recovery=True, fast_validation=True, queue="spot",
+    req = dict(root=str(root), folder=str(folder), dual_recovery=True, fast_validation=True, queue="reserved",
                arm="a", tau=.25, identity="run", nodes=2, start=55, limit=56, sampler_identity="sampler",
                manifest=str(folder/"manifest.json"))
     monkeypatch.setattr(receipts,"request_nodes",lambda r: r["nodes"])
@@ -152,7 +152,7 @@ def test_dual_proof_checks_restoration_and_forbids_another_save(tmp_path, monkey
     write(folder/"driver_done.json",dict(identity="run",step=56,start=55,sampler=after["sha256"],
                                           sampler_after=after,dual_recovery=True))
     receipts.verify_pass(req)
-    for change in [dict(tau=0), dict(arm="b"), dict(queue="reserved"), dict(start=50)]:
+    for change in [dict(tau=0), dict(arm="b"), dict(queue="spot"), dict(start=50)]:
         with pytest.raises(RuntimeError):
             receipts.verify_pass(dict(req, **change))
     with pytest.raises(RuntimeError,match="calibrated"):

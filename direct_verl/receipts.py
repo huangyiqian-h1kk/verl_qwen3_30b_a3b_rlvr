@@ -248,7 +248,7 @@ def verify_trace(folder, req, *, sync_end=None):
     if req.get("dual_recovery"):
         from . import scale_topology
         need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "a"
-             and req["queue"] == "spot" and request_nodes(req) == 2
+             and req["queue"] == "reserved" and request_nodes(req) == 2
              and type(req["tau"]) in (float, int) and 0 < req["tau"] < math.inf
              and (start, end, sync_end) == (55, 56, None), "Invalid dual recovery segment")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
