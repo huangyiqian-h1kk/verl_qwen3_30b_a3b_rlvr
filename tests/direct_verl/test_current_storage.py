@@ -9,7 +9,7 @@ import pytest
 
 from d3_mopd import pbs
 from direct_verl import val_continue as vc
-from scripts import direct_current_storage as op
+from direct_verl.priority_control import policy as op
 from test_val_continue import campaign  # noqa: F401
 
 

@@ -10,9 +10,17 @@ import uuid
 
 from d3_mopd import pbs
 from d3_mopd.pbs import active, check, event, lock, read, sha, stamp, write
-from scripts import direct_current_storage as policy
+import importlib.util
 from . import priority_worker as pw, priority_handoff as hand, receipts
 from .priority_worker import BASE, ROOT, EXEC, REV, APPROVAL, cw, ve
+
+# The ABCI native environment also provides a top-level scripts package.
+_policy_path = cw.RELEASE / "scripts/direct_current_storage.py"
+check(sha(_policy_path) == "c76d90a6e06b5daef0f1e2595c1c8823332cafdd65792ecd37d68a76829d9308",
+      "Changed storage operator")
+_spec = importlib.util.spec_from_file_location("_direct_admission", _policy_path)
+policy = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(policy)
 
 OP = sha(Path(__file__))
 LOG = BASE / "actions.jsonl"
