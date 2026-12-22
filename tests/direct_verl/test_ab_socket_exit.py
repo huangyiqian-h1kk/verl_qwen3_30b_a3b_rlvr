@@ -27,6 +27,7 @@ ray.exceptions.ActorUnavailableError: The actor 968d29677f168cb79900f75801000000
 @pytest.fixture
 def blocked(run, monkeypatch):
     r, f, ex = run, run.f, run.state
+    r.req["manifest_id"]="base"
     r.train()
     r.locks.close()
     r.rows[r.old["id"]] = dict(job_state="F", Exit_status=271, comment="terminated by root@login3")
@@ -48,9 +49,10 @@ def blocked(run, monkeypatch):
                                    status="PASS", replicas=6))
     for i in range(3):
         for kind in ("gpu_node", "cuda_runtime"):
-            write(f / f"{kind}_{i}.json", dict(identity=r.arm, status="PASS"))
+            write(f / f"{kind}_{i}.json", dict(identity="base" if kind=="gpu_node" else r.arm, status="PASS"))
     write(f / "pbs.log", "WARNING:flash_attn.cute (FlashAttention-4) Cause: AttributeError: module "
                          "'cutlass.cute.core' has no attribute 'ThrMma'\n")
+    write(f/"pbs.log", (f/"pbs.log").read_text()+'/ray/_private/worker.py:2051: FutureWarning: Tip: In future versions of Ray, Ray will no longer override accelerator visible devices env var if num_gpus=0 or num_gpus=None (default). To enable this behavior and turn off this error message, set RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0\n')
     r.start = dict(stage="validation_generation", event="START", utc="2026-12-22T14:35:20+00:00")
     r.error = dict(stage="validation_generation", event="ERROR", utc="2026-12-22T14:39:52.36+00:00",
                    error_type="RayTaskError(ActorUnavailableError)", error=ERROR)

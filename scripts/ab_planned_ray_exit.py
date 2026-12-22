@@ -12,6 +12,7 @@ import re
 from d3_mopd import pbs
 from d3_mopd.pbs import event, lock, read, sha
 
+_RAY_WARNING = '/ray/_private/worker.py:2051: FutureWarning: Tip: In future versions of Ray, Ray will no longer override accelerator visible devices env var if num_gpus=0 or num_gpus=None (default). To enable this behavior and turn off this error message, set RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0'
 _JST = timezone(timedelta(hours=9))
 _RPC = re.compile(
     r"ray\.exceptions\.ActorUnavailableError: The actor [0-9a-f]{32} is unavailable: "
@@ -94,6 +95,8 @@ def _check_log(path):
         for line in stream:
             if _BAD.search(line):
                 clean = _ANSI.sub("", line).rstrip()
+                if clean.endswith(_RAY_WARNING) and len(_BAD.findall(clean)) == 1:
+                    continue
                 _need("WARNING:" in clean and "flash_attn.cute (FlashAttention-4)" in clean
                       and len(_BAD.findall(clean)) == 1
                       and re.search(r"Cause: AttributeError: module 'cutlass\.cute\.core' has no attribute "
@@ -124,7 +127,7 @@ def _verify(pc, a, job, successor, f, req, intent, row, trace):
     for i in range(req["nodes"]):
         for kind in ("gpu_node", "cuda_runtime"):
             probe = read(f / f"{kind}_{i}.json")
-            _need(probe and probe["status"] == "PASS" and probe["identity"] == ident, "unverified GPU probe")
+            _need(probe and probe["status"] == "PASS" and probe["identity"] == (req["manifest_id"] if kind=="gpu_node" else ident), "unverified GPU probe")
     resume, curriculum, sync = (read(f / name) for name in (
         "resume.json", "curriculum_resume.json", f"sync_{done}.json"))
     val = read(root / "validation" / f"step_{done // 10 * 10}.json")

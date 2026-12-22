@@ -10,6 +10,7 @@ import re
 from d3_mopd.pbs import check, lock, read, sha, stamp, write
 
 _CONFLICT = "Conflicting Reserved phase failure"
+_RAY_WARNING = '/ray/_private/worker.py:2051: FutureWarning: Tip: In future versions of Ray, Ray will no longer override accelerator visible devices env var if num_gpus=0 or num_gpus=None (default). To enable this behavior and turn off this error message, set RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0'
 _JST = timezone(timedelta(hours=9))
 _RPC = re.compile(
     r"ray\.exceptions\.ActorUnavailableError: The actor [0-9a-f]{32} is unavailable: "
@@ -85,7 +86,7 @@ def _evidence(pc, root, f, job, req, row, trace):
     for rank in range(req["nodes"]):
         for kind in ("gpu_node", "cuda_runtime"):
             probe = read(f / f"{kind}_{rank}.json")
-            check(probe and probe["status"] == "PASS" and probe["identity"] == identity,
+            check(probe and probe["status"] == "PASS" and probe["identity"] == (req["manifest_id"] if kind=="gpu_node" else identity),
                   "Unverified or failed node preflight")
     start, err = _ray_error(pc.hand.vh._phases(f))
     killed, lines = _delete_time(row, trace, j)
@@ -98,8 +99,11 @@ def _evidence(pc, root, f, job, req, row, trace):
     with (f / "pbs.log").open() as stream:
         for line in stream:
             if _BAD_LOG.search(line):
+                clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()
+                if clean.endswith(_RAY_WARNING) and len(_BAD_LOG.findall(clean)) == 1:
+                    continue
                 check("WARNING:" in line and "flash_attn.cute (FlashAttention-4)" in line
-                      and line.rstrip().endswith("Cause: AttributeError: module 'cutlass.cute.core' "
+                      and re.sub(r" \[repeated \d+x across cluster\]$", "", clean).endswith("Cause: AttributeError: module 'cutlass.cute.core' "
                                                 "has no attribute 'ThrMma'")
                       and len(_BAD_LOG.findall(line)) == 1, "Independent failure in PBS output")
     return lines, err

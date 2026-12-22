@@ -45,14 +45,18 @@ def start(mode,folder,digests):
     folder=Path(folder)
     check(folder.parent==pc.EXEC/'operators' and folder.resolve(strict=True)==folder
           and pc.REV==release and pc.OP==controller_sha and Path.cwd()==pc.cw.RELEASE
-          and not pc.stopped() and dual_gate.require()==cert and len(digests)==3, 'operator binding')
-    for name,digest in zip(('direct_handoff_overlay','ab_planned_ray_exit','direct_handoff_switch'),digests):
+          and not pc.stopped() and dual_gate.require()==cert and len(digests)==4, 'operator binding')
+    for name,digest in zip(('direct_handoff_overlay','ab_planned_ray_exit','direct_handoff_switch','ab_socket_exit'),digests):
         path=folder/(name+'.py')
         check(not path.is_symlink() and sha(path)==digest,'operator drift')
     h=folder/'ab_planned_ray_exit.py'
     spec=importlib.util.spec_from_file_location('_direct_post_signal',h)
     fix=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fix)
+    spec=importlib.util.spec_from_file_location('_direct_external_signal',folder/'ab_socket_exit.py')
+    external=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(external)
+    reserved_policy.socket_exit=external
     old=pc.previous()
     for module in (old,pc):
         module.hand.advance=guarded(module,module.hand.advance,fix.reconcile_handoff)

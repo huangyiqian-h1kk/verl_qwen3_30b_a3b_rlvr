@@ -19,11 +19,15 @@ import runpy
 operator=Path(__file__).resolve().parent
 overlay=runpy.run_path(str(operator/'direct_handoff_overlay.py'))
 digests=sys.argv[2:]
-sup, watcher = 2576227, 2576365
-ticks = {sup: 164914440, watcher: 164914493}
+sup, watcher = 3465908, 3466141
+ticks = {sup: 165526344, watcher: 165526396}
 roles = {sup: ('supervise', 1), watcher: ('watch', sup)}
 slots = {'a': '3270788.pbs1', 'b': '3276816.pbs1'}
-command = [sys.executable, '-B', '-E', '-s', '-u', '-m', 'direct_verl.priority_control']
+old_overlay='22db7828c448f849dc790b57fda5c1a67db1d0cf'
+old_dir=pc.EXEC/'operators'/old_overlay
+old_sources=['1caf43a43571fba6ce8e2eab2eaa57dd08a7d99d72e6726c0509ab464178bdc7', '809d634a4424ab8b3638efdf4e85bac41e77ccdeef2f1ce921103e87f63a7f21', 'f30cdb656a2ba314651f75f9383b80ed102f528c10cf8dbdb6c2ced027121516']
+def command(role):
+    return overlay['argv'](role,old_dir,old_sources)
 oldsha = 'a1c2e944ba0a0c2fa1d746259a94dc7165190d924cb64e4bc7189b31d0e5fe69'
 locks = [base / 'supervisor.lock', base / 'watch.lock']
 log = exe / 'planned_ray_handoff_switch.jsonl'
@@ -44,7 +48,7 @@ def process(pid, orphan=False):
     stat = (here / 'stat').read_text().split()
     check(here.stat().st_uid == os.getuid() and int(stat[3]) == (1 if orphan else parent)
           and (here / 'cwd').resolve(strict=True) == old and (here / 'exe').samefile(sys.executable)
-          and (here / 'cmdline').read_bytes().decode().split(chr(0))[:-1] == command + [role]
+          and (here / 'cmdline').read_bytes().decode().split(chr(0))[:-1] == command(role)
           and int(stat[21]) == ticks[pid], 'Old controller identity changed: ' + str(pid))
 
 
@@ -59,7 +63,7 @@ def previous():
         process(pid)
     s, h = [read(base / name) for name in ('supervisor.json', 'heartbeat.json')]
     check(s['pid'] == sup and s['child'] == h['pid'] == watcher
-          and all(r['revision'] == pc.REV and not r.get('handoff_revision') and r['host'] == 'login5' and r['operator_sha'] == oldsha
+          and all(r['revision'] == pc.REV and r.get('handoff_revision')==old_overlay and r.get('handoff_sources')==old_sources and r['host'] == 'login5' and r['operator_sha'] == oldsha
                   and r['admission_sha'] == pw.APPROVAL and v.fresh(r, 240) for r in (s, h))
           and all(active(path) for path in locks), 'Unrecognized controller or stale heartbeat')
     return h
@@ -164,14 +168,14 @@ def retire(pid):
     poller = select.poll()
     poller.register(fds[pid], select.POLLIN)
     event(log, 'RETIRE_IDLE_CONTROLLER', pid=pid, start_tick=ticks[pid], host='login5',
-          signal='SIGTERM', argv=command + [roles[pid][0]], revision=pc.REV)
+          signal='SIGTERM', argv=command(roles[pid][0]), revision=pc.REV)
     signal.pidfd_send_signal(fds[pid], signal.SIGTERM)
     check(poller.poll(5000), 'Previous process still active')
     event(log, 'CONTROLLER_EXIT', pid=pid)
 
 
 def launch(cwd, original=False):
-    argv = command + ['supervise'] if original else overlay['argv']('supervise',operator,digests)
+    argv = command('supervise') if original else overlay['argv']('supervise',operator,digests)
     event(log, 'LAUNCH', argv=argv, cwd=str(cwd), revision=cwd.name)
     with (base / 'priority_supervision.log').open('ab') as out:
         child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out,
@@ -210,6 +214,7 @@ def main(mode):
           and pc.PRIOR == '50b238dbcf56033def2f60dce27c4d0c5b88bedd'
           and pw.REV==overlay['release'], 'Wrong host, account or release')
     with lock(base / 'launch.lock'):
+        check([sha(old_dir/(s+'.py')) for s in ('direct_handoff_overlay','ab_planned_ray_exit','direct_handoff_switch')]==old_sources, 'prior operator changed')
         overlay['start']('check',operator,digests)
         for pid in roles:
             fds[pid] = os.pidfd_open(pid)
