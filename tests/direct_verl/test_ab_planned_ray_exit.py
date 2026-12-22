@@ -143,3 +143,65 @@ def test_rpc_cancellation_requires_successful_deletion(planned):
     r.log[1]['rc'] = 1
     r.save()
     assert r.go()['decision'] == 'BLOCKED'
+
+
+def _guarded(r, original, verify):
+    overlay = Path(__file__).resolve().parents[2] / "scripts/direct_handoff_overlay.py"
+    advance = runpy.run_path(str(overlay))["guarded"](r.pc, original, verify)
+    return advance(r.root, r.client, r.old, r.new, r.state)
+
+
+@pytest.mark.parametrize("run", ["a", "b"], indirect=True)
+@pytest.mark.parametrize("cancelled,reason", [
+    (True, "Unexpected exit during Reserved retirement: UNCLASSIFIED"),
+    (False, "Conflicting Reserved phase failure"),
+])
+def test_guarded_live_handoff_after_two_unsaved_updates(planned, cancelled, reason):
+    r = planned
+    for step in (21, 22):
+        write(r.f / f"update_{step}.json", dict(step=step, identity=r.arm, verifier=dict(status="PASS"),
+                                               direct=dict(status="PASS"), optimizer_updates_per_rollout_batch=1))
+        write(r.f / f"sync_{step}.json", dict(read(r.f / "sync_20.json"), step=step))
+    write(r.path, dict(read(r.path), completed=22))
+    err = dict(r.error, error_type="CancelledError", error="") if cancelled else r.error
+    r.events(r.sync, dict(r.sync, step=21), dict(r.sync, step=22), r.start, err)
+    original = Mock(wraps=hand.advance)
+    assert hand.advance(r.root, r.client, r.old, r.new, r.state)["reason"] == reason
+    assert _guarded(r, original, reconcile) == dict(decision="READY", reason="retired_for_spot",
+                                                  checkpoint=20, exit_status=271)
+    original.assert_called_once()
+    r.client.command.assert_called_once_with(["tracejob", "-n", "1", r.old["id"]])
+    assert not (r.target / "grant.json").exists()
+
+
+@pytest.mark.parametrize("reason", ["Unexpected exit during Reserved retirement: FAILED",
+                                     "Unconfirmed Reserved termination attribution",
+                                     "Conflicting Reserved phase failure (another condition)"])
+def test_other_blocks_remain_intact(planned, reason):
+    result = dict(decision="BLOCKED", reason=reason, checkpoint=20)
+    verify = Mock()
+    assert _guarded(planned, Mock(return_value=result), verify) == result
+    verify.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["message", "prior", "early", "late", "qdel", "other"])
+def test_cancelled_generation_still_needs_clean_deletion(planned, case):
+    r = planned
+    err = dict(r.error, error_type="CancelledError", error="")
+    if case == "message":
+        err["error"] = "CUDA error"
+    if case == "early":
+        err["utc"] = "2026-12-22T14:39:48.500+00:00"
+    if case == "late":
+        err["utc"] = "2026-12-22T14:40:12+00:00"
+    if case == "qdel":
+        r.log[1]["rc"] = 1
+        r.save()
+    if case == "other":
+        write(r.f / "pbs.log", "RuntimeError: independent worker error\n")
+    if case == "prior":
+        r.events(r.sync, r.error, r.start, err)
+    else:
+        r.events(r.sync, r.start, err)
+    assert r.go()["decision"] == "BLOCKED"
+    assert not (r.target / "grant.json").exists()

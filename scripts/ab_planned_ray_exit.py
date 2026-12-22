@@ -76,10 +76,15 @@ def _isolated_error(events, intent, start_step):
     start, err = events[-2:]
     _need(start["event"] == "START" and err["event"] == "ERROR"
           and start["stage"] == err["stage"] == intent["phase"] == "student_generation"
-          and start["utc"] == intent["generation_utc"]
-          and err["error_type"] == "RayTaskError(ActorUnavailableError)", "unrelated phase error")
+          and start["utc"] == intent["generation_utc"], "unrelated phase error")
     syncs = [e["step"] for e in events if (e["stage"], e["event"]) == ("student_weight_sync", "FINISH")]
     _need(syncs == list(range(start_step, intent["completed"] + 1)), "unverified weight publication")
+    # An interrupted asyncio generation may record only cancellation. This
+    # identifies the phase signature; _verify still requires positive evidence
+    # of the controller's own qdel, PBS attribution, timing and a clean log.
+    if err["error_type"] == "CancelledError" and err["error"] == "":
+        return err
+    _need(err["error_type"] == "RayTaskError(ActorUnavailableError)", "unrelated phase error")
     lines = _ANSI.sub("", err["error"]).splitlines()
     _need(len(lines) >= 3 and lines[0].startswith("ray::PhasedAgentLoopWorker.generate_sequences() (pid=")
           and all(s.startswith("  ") for s in lines[1:-1])
@@ -158,7 +163,7 @@ def _verify(pc, a, job, successor, f, req, intent, row, trace):
           <= _time(intent["generation_utc"]) < _time(intent["utc"]) <= began <= ended
           and began < killed + timedelta(seconds=1) and ended >= killed
           and 1 <= (error - killed).total_seconds() <= 15 and 0 <= (closed - error).total_seconds() <= 30,
-          "unproven qdel-to-RPC ordering")
+          "unproven qdel-to-generation-error ordering")
     _check_log(f / "pbs.log")
     return dict(deletion=lines, qdel_call=issued["call"], phase_error_utc=err["utc"])
 

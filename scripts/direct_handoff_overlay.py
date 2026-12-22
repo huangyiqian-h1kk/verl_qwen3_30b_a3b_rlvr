@@ -12,12 +12,14 @@ release='f53e79dca5a765ceec4eabfd8af5e49a9c6295e6'
 cert='076d7a6f3ae321809b3713e2294034a503ab50d4a15ad7ba1449ac89c4c2b636'
 controller_sha='a1c2e944ba0a0c2fa1d746259a94dc7165190d924cb64e4bc7189b31d0e5fe69'
 conflict='Conflicting Reserved phase failure'
+unknown_writer_exit='Unexpected exit during Reserved retirement: UNCLASSIFIED'
 
 
 def guarded(current, original, reconcile):
     def advance(root, client, job, successor, base):
         result=original(root,client,job,successor,base)
-        if (not successor or result.get('decision')!='BLOCKED' or result.get('reason')!=conflict
+        if (not successor or result.get('decision')!='BLOCKED'
+                or result.get('reason') not in (conflict, unknown_writer_exit)
                 or not current.hand.retirement_path(base,job).is_file()):
             return result
         rs=read(base/'reserved.json')
