@@ -376,6 +376,16 @@ class Guardian:
         except (OSError, KeyError, TypeError, ValueError, pbs.Unknown):
             return False
 
+    def route_allowed(self, st, queue):
+        if queue not in st["spec"]["queues"]:
+            return False
+        if self.registrations and (self.control / "prefer_t4.json").exists():
+            from . import handoff
+            if handoff.options(self).get("r1_reserved_only"):
+                # Old grants can finish, but never admit another job on their spec.
+                return queue == "reserved" and not handoff.draining(self, st)
+        return True
+
     def continuation_allowed(self, job):
         folder = Path(job["folder"])
         request = read(folder / "request.json")
@@ -386,7 +396,7 @@ class Guardian:
             state = handoff.bound_candidate(self, state)
         return (state["registration"] == request["registration"] and state["spec"] == spec
                 and state["status"] == "OPEN" and state["jobs"].get(job["queue"]) == job
-                and job["queue"] in spec["queues"] and request["job"] == job
+                and self.route_allowed(state, job["queue"]) and request["job"] == job
                 and folder.parent == Path(state["pair"])
                 and folder.parent.parent == self.root / "pairs" / spec["task"]
                 and not (self.root / "STOP").exists())
@@ -411,6 +421,11 @@ class Guardian:
             if owner.get("folder") == str(folder):
                 check(not active(lane_for(self.root, st)), "ended writer still holds lock")
             reason = classify(job, row)
+            if (reason == "UNCLASSIFIED" and q == "spot" and spec["task"] == "r1"
+                    and self.registrations and (folder/"reserved_retire.json").exists()):
+                from . import handoff
+                if handoff.reserved_retirement(self, st, job, row, owner):
+                    reason = "RESERVED_RETIRE"
             retirement = read(folder/"t4_retire.json",{})
             if (spec["nodes"] == 1 and retirement.get("job") == job["id"]
                     and retirement.get("candidate") and retirement.get("trial") and retirement.get("fallback")
@@ -438,7 +453,7 @@ class Guardian:
                 st["consecutive"] += 1
                 delay = min(1800, 30 * 2**min(6, st["consecutive"] - 1))
                 st["next_after"] = (now() + dt.timedelta(seconds=delay)).isoformat()
-            elif reason not in ("SKIPPED","T4_RETIRE") and st["status"] in ("OPEN","RETIRING"):
+            elif reason not in ("SKIPPED","T4_RETIRE","RESERVED_RETIRE") and st["status"] in ("OPEN","RETIRING"):
                 st.update(status="BLOCKING", error=report)
             self.save(st)
             if owner.get("folder") == str(folder):
@@ -550,7 +565,7 @@ class Guardian:
         task = spec["task"]
         if self.stopped():
             return
-        check(q in spec["queues"] and (task != "r4" or q == "reserved"), "forbidden route")
+        check(self.route_allowed(st, q) and (task != "r4" or q == "reserved"), "forbidden route")
         check(st["status"] in ("READY","OPEN") and q not in st["jobs"], "duplicate task route")
         check(sha(spec["payload"]) == spec["payload_sha"], "payload drift")
         if st["status"] == "READY":
@@ -608,6 +623,8 @@ class Guardian:
             if not st["jobs"] and (lane in busy_lanes or active(lane)):
                 continue
             for q in spec["queues"]:
+                if not self.route_allowed(st, q):
+                    continue
                 if (not formal_only and q == "reserved" and st.get("challenge") and spec["task"] == "r1"
                         and self.formal_state("r4")["status"] != "DONE"):
                     # Do not take R4's only two slots during a retry backoff.

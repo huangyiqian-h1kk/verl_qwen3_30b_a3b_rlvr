@@ -16,6 +16,7 @@ def options(ctrl):
     check(cfg and cfg["registrations"] == ctrl.registrations and ctrl.registrations
           and cfg["release"] == g.RELEASE.name and cfg["mode"] == "prefer_t4_v1",
           "stale layout policy")
+    check(type(cfg.get("r1_reserved_only", False)) is bool, "invalid R1 route")
     return cfg
 
 
@@ -23,12 +24,26 @@ def spec_for(ctrl, name, nodes):
     cfg = options(ctrl)
     rel = g.RELEASE
     path = rel/"d3_mopd/payload.sh"
-    queues = ["reserved"] if name == "r4" else ["reserved", "spot"]
+    queues = ["reserved"] if name == "r4" or cfg.get("r1_reserved_only") else ["reserved", "spot"]
     check(name in ctrl.registrations and nodes in (1,2), "invalid topology")
     return dict(root=str(ctrl.root), task=name, release=str(rel), nodes=nodes,
                 payload=str(path), payload_sha=sha(path), python=cfg["python"], hours=24,
                 guardian_sha=sha(rel/"d3_mopd/guardian.py"), pbs_sha=sha(rel/"d3_mopd/pbs.py"),
                 reserve_bytes=2500000000000, queues=queues)
+
+
+def draining(ctrl, state):
+    """Recognize one exact, already granted T4 segment during a control upgrade."""
+    name = state["spec"]["task"]
+    cfg = options(ctrl)
+    grant = state.get("handoff") or {}
+    pinned = cfg.get("draining_t4", {}).get(name)
+    return bool(pinned and cfg.get("r1_reserved_only") and grant
+                and state["spec"]["nodes"] == 2 and not state.get("challenge")
+                and grant["registration"] == ctrl.registrations[name] == state["registration"]
+                and pinned == digest(dict(spec=state["spec"], handoff=grant))
+                and all(j.get("id") == grant["id"] and j["folder"] == grant["folder"]
+                        for j in state["jobs"].values()))
 
 
 def accepted(ctrl, state):
@@ -38,7 +53,7 @@ def accepted(ctrl, state):
     name = state["spec"]["task"]
     if (not h or state.get("challenge") or h.get("registration") != state["registration"]
             or h.get("status") != "PASS" or h.get("task") != name
-            or state["spec"] != spec_for(ctrl,name,2)
+            or (state["spec"] != spec_for(ctrl,name,2) and not draining(ctrl,state))
             or h.get("identity") != options(ctrl)["identities"][name]):
         return False
     if h.get("direct"):
@@ -130,6 +145,52 @@ def covered(proof, trial, folder):
         n += 1
     return (not any(int(f.stem.split("_")[-1]) > n for f in folder.glob("rollout_*.json"))
             and not any(int(f.name.split("-")[0]) >= n for f in (folder/"optimizer").glob("*.json")))
+
+
+def retire_spot(ctrl, job_id, checkpoint_id):
+    """Operator-only cutover. The ordinary guardian never initiates this cancellation."""
+    with lock(ctrl.control/"controller.lock", wait=True):
+        st = ctrl.formal_state("r1")
+        check(draining(ctrl, st) and st["status"] == "OPEN" and set(st["jobs"]) == {"spot"}
+              and not ctrl.stopped(), "not a draining R1 SPOT grant")
+        with lock(Path(st["pair"])/"gate.lock", wait=True):
+            owner, job = owner_job(st)
+            check(owner and owner["id"] == job_id and owner["generation"] == st["handoff"]["generation"]
+                  and owner["queue"] == "spot" and job["name"] == "0390_d3_r1_s",
+                  "R1 owner changed")
+            f = Path(job["folder"])
+            marker = f/"reserved_retire.json"
+            check(not marker.exists() and ctrl.pbs.ready("reserved"), "already requested or queue unavailable")
+            row = ctrl.pbs.observe(job)
+            check(row["job_state"] == "R" and pbs.nodes_for(row) == 2
+                  and live_owner(ctrl, st, owner, job), "SPOT allocation changed")
+            proof = latest(ctrl, "r1")
+            check(proof["checkpoint_identity"] == checkpoint_id and validated(ctrl, "r1", proof)
+                  and covered(proof, None, f), "unsealed update or checkpoint changed")
+            rec = dict(job=job_id, generation=owner["generation"], registration=st["registration"],
+                       fallback=checkpoint_id, sealed=proof["next_rollout_id"], **stamp())
+            write(marker, rec)
+            event(ctrl.log, "R1_RETIRE_SPOT", receipt=rec)
+            ctrl.pbs.command(["qdel", job_id])
+            write(marker, dict(rec, ack=True))
+            return rec
+
+
+def reserved_retirement(ctrl, st, job, row, owner):
+    """Match our explicit PBS cancellation without masking application failures."""
+    f = Path(job["folder"])
+    rec = read(f/"reserved_retire.json", {})
+    if not (draining(ctrl, st) and rec.get("ack") is True
+            and owner.get("queue") == job["queue"] == "spot"
+            and owner.get("id") == rec.get("job") == job["id"]
+            and owner.get("generation") == rec.get("generation") == st["handoff"]["generation"]
+            and rec.get("registration") == st["registration"]
+            and str(row.get("Exit_status")) in ("265", "271", "143", "-15")
+            and ("terminated by " + pbs.ACCOUNT + "@") in (row.get("comment") or "")):
+        return False
+    proof = latest(ctrl, "r1")
+    return (rec.get("fallback") == proof["checkpoint_identity"]
+            and rec.get("sealed") == proof["next_rollout_id"] and covered(proof, None, f))
 
 
 def journal(ctrl, name, state, token):
