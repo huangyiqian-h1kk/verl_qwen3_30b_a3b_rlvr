@@ -1,4 +1,4 @@
-"""Reserved-only, one-shot Direct B recovery diagnostic. No production controller."""
+"""SPOT-only, one-shot Direct A recovery diagnostic. No production controller."""
 import argparse
 import json
 import os
@@ -13,7 +13,7 @@ from d3_mopd.pbs import check, lock, read, sha, stamp, write
 from . import control_worker as cw, plan, receipts, val_execution as ve
 
 SCHEMA = 'direct-isolated-dual-recovery-v1'
-NAME = '0390_di_b2test'
+NAME = '0390_di_a2test'
 SPACE = 50_000_000_000
 
 
@@ -23,8 +23,8 @@ def paths():
           and release.parent.name == 'releases' and release.resolve() == release,
           'Unbound diagnostic release')
     direct = release.parents[1]
-    src = direct / 'campaigns' / (cw.THREE_PREFIX + ve.SOURCE) / 'b'
-    root = direct / 'diagnostics' / ('dual_recovery_' + release.name) / 'b'
+    src = direct / 'campaigns' / (cw.THREE_PREFIX + ve.SOURCE) / 'a'
+    root = direct / 'diagnostics' / ('dual_recovery_' + release.name) / 'a'
     folder = root / 'attempts' / ('restore_' + release.name[:12])
     check(folder.resolve() == folder and src.resolve() == src, 'Diagnostic path alias')
     return src, root, folder
@@ -35,8 +35,8 @@ def build(p):
     r = {k: p[k] for k in ('identity', 'sampler_identity', 'manifest', 'manifest_id',
                            'manifest_sha', 'python', 'upstream', 'verl_src', 'tau', 'probe_result_sha')}
     return dict(r, schema=SCHEMA, revision=cw.RELEASE.name, release=str(cw.RELEASE),
-                sources=plan.sources(), arm='b', stage='recovery', start=50, limit=51,
-                folder=str(folder), root=str(root), nodes=2, hours=3, queue='reserved',
+                sources=plan.sources(), arm='a', stage='recovery', start=55, limit=56,
+                folder=str(folder), root=str(root), nodes=2, hours=3, queue='spot',
                 fast_validation=True, dual_recovery=True, reserve_bytes=SPACE, job_name=NAME)
 
 
@@ -45,13 +45,13 @@ def check_request(req):
     check(req.get('schema') == SCHEMA and req.get('root') == str(root)
           and req.get('folder') == str(folder) and req.get('revision') == cw.RELEASE.name
           and req.get('release') == str(cw.RELEASE) and req.get('python') == sys.executable
-          and req.get('arm') == 'b' and req.get('stage') == 'recovery'
+          and req.get('arm') == 'a' and req.get('stage') == 'recovery'
           and all(type(req.get(k)) is int and req[k] == v for k, v in
-                  dict(start=50, limit=51, nodes=2, hours=3, reserve_bytes=SPACE).items())
-          and req.get('queue') == 'reserved' and req.get('job_name') == NAME
+                  dict(start=55, limit=56, nodes=2, hours=3, reserve_bytes=SPACE).items())
+          and req.get('queue') == 'spot' and req.get('job_name') == NAME
           and req.get('dual_recovery') is True and req.get('fast_validation') is True
           and not any(req.get(k) for k in ('validation_only', 'three_spot', 'flex', 'preflight_race')),
-          'Only the isolated Reserved B50 to 51 recovery is allowed')
+          'Only the isolated SPOT A55 to 56 recovery is allowed')
 
 
 def preview(m, req):
@@ -59,13 +59,13 @@ def preview(m, req):
     from d3_mopd.curriculum import digest
     from .sampler import DirectSampler
     rows = _rows(m, 'train')
-    s = DirectSampler(rows, m['spec'], req['upstream'], arm='b', tau=0.0)
-    proof = receipts.boundary(req['root'], req, 50)
+    s = DirectSampler(rows, m['spec'], req['upstream'], arm='a', tau=req['tau'])
+    proof = receipts.boundary(req['root'], req, 55)
     s.load_state_dict(proof['sampler'])
     before = s.state_dict()
     indices = s._draw()
     check(s.identity == req['sampler_identity'] and len(indices) == len(s.pending_ids) == 2048 and
-          s.pending_ids == [rows[i]['sample_id'] for i in indices], 'Incorrect B51 CPU replay')
+          s.pending_ids == [rows[i]['sample_id'] for i in indices], 'Incorrect A56 CPU replay')
     return dict(cursor=before['cursor'], sampler=before['sha256'], ratios=s.ratios,
                 counts=s.counts, ordered_ids=digest(s.pending_ids))
 
@@ -80,7 +80,7 @@ def prepare():
         check((cw.RELEASE / 'RELEASE_SHA').read_text().strip() == cw.RELEASE.name
               and not (root / 'ready.json').exists() and not folder.exists(), 'Already prepared or wrong release')
         p, cpu = ve._original(src, cw.RELEASE.parents[1] / 'campaigns' /
-                              ('fast_validation_' + cw.RELEASE.name) / 'b')
+                              ('fast_validation_' + cw.RELEASE.name) / 'a')
         req = build(p)
         check_request(req)
         compiler_runtime()
@@ -95,8 +95,8 @@ def prepare():
         if not (root / 'dual_snapshot.json').exists():
             dual_snapshot.prepare(src, root)
         dual_snapshot.verify(root, req)
-        check(receipts.latest(root, req) == 50 and not (root / 'validation').exists(),
-              'Need exactly one B50 restore with fresh validation')
+        check(receipts.latest(root, req) == 55 and not (root / 'validation').exists(),
+              'Need exactly one A55 restore with fresh validation')
         replay = preview(m, req)
         with scale_topology.install():
             cfg = plan.compose(m, req)
@@ -138,11 +138,11 @@ def inputs():
           and proof['revision'] == req['revision'] == (cw.RELEASE / 'RELEASE_SHA').read_text().strip()
           and proof['snapshot_sha'] == sha(root / 'dual_snapshot.json')
           and proof['cpu_sha'] == sha(root / 'cpu_preflight.json')
-          and sha(src / 'plan.json') == ve.PLAN_SHA['b'] and req == build(read(src / 'plan.json'))
+          and sha(src / 'plan.json') == ve.PLAN_SHA['a'] and req == build(read(src / 'plan.json'))
           and sha(req['manifest']) == req['manifest_sha'] and cw.render(req) == (folder / 'stage.pbs').read_text()
           and not (root / 'STOP').exists(), 'Unverified diagnostic release, source or request')
     dual_snapshot.verify(root, req)
-    job = dict(name=NAME, queue='reserved', folder=str(folder), request_sha=proof['request_sha'],
+    job = dict(name=NAME, queue='spot', folder=str(folder), request_sha=proof['request_sha'],
                script_sha=proof['script_sha'], revision=req['revision'], identity=req['identity'])
     return job, req
 
@@ -150,20 +150,28 @@ def inputs():
 def submit():
     _, root, folder = paths()
     client = pbs.PBS(root / 'commands.jsonl')
-    with lock(root.parent.parent / 'direct_b50_recovery.lock', wait=True):
+    with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
         job, req = inputs()
-        ledger = root.parent.parent / 'direct_b50_recovery.json'
+        ledger = root.parent.parent / 'direct_a55_recovery.json'
         old = read(ledger)
         if old and old['job'] != job:
             prev = old['job']
             check(Path(prev['folder']).resolve().parents[3] == root.parent.parent and
-                  prev['name'] == NAME and prev['queue'] == 'reserved', 'Unexpected earlier test')
+                  prev['name'] == NAME and prev['queue'] == 'spot', 'Unexpected earlier test')
             prior = client.observe(dict(prev, id=client.reconcile(prev)))
             check(prior['job_state'] in pbs.TERMINAL and str(prior.get('Exit_status')) not in ('0','None')
-                  and not (Path(prev['folder']) / 'update_51.json').exists(), 'Previous test needs review')
+                  and not (Path(prev['folder']) / 'update_56.json').exists(), 'Previous test needs review')
         if not (folder / 'intent.json').exists():
             live = client.live()
             check(not any(row['Job_Name'] == NAME for row in live.values()), 'Another recovery test is active')
+            from d3_mopd.guardian import wall_hours
+            used, group = client.points()
+            pending = sum(wall_hours(v) * pbs.nodes_for(v) * pbs.RATE for v in live.values()
+                          if v['queue'] == pbs.QUEUES['spot'] and v['job_state'] not in ('R','E','S','F','C'))
+            ceiling = req['hours'] * req['nodes'] * pbs.RATE
+            write(folder / 'budget.json', dict(used=str(used), group_left=str(group),
+                  pending=str(pending), ceiling=str(ceiling), **stamp()))
+            check(min(pbs.POINT_LIMIT - used, group) >= pending + ceiling, 'Insufficient SPOT headroom')
             disk = client.storage()
             write(folder / 'storage_admission.json', dict(disk, **stamp()))
             check(disk['headroom'] >= SPACE, 'Insufficient diagnostic space')
@@ -192,7 +200,7 @@ def worker():
     client = pbs.PBS(folder / 'commands.jsonl')
     jid = os.environ['PBS_JOBID']
     check(pbs.ID.fullmatch(jid) and os.environ['PBS_JOBNAME'] == NAME
-          and os.environ['PBS_QUEUE'] == pbs.QUEUES['reserved']
+          and os.environ['PBS_QUEUE'] == pbs.QUEUES['spot']
           and pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
           and os.environ.get('PBS_O_LOGNAME', pbs.ACCOUNT) == pbs.ACCOUNT, 'Wrong owner or queue')
     hosts = list(dict.fromkeys(Path(os.environ['PBS_NODEFILE']).read_text().split()))
@@ -201,10 +209,10 @@ def worker():
           'Need two exclusive physical nodes')
     write(folder / 'boot.json', dict(id=jid, **cw.process()))
     with lock(root / 'mpi.lock') as lease:
-        with lock(root.parent.parent / 'direct_b50_recovery.lock', wait=True):
+        with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
             job, req = inputs()
             check(read(folder / 'intent.json')['job'] == job and client.reconcile(job) == jid
-                  and read(root.parent.parent / 'direct_b50_recovery.json')['job'] == job
+                  and read(root.parent.parent / 'direct_a55_recovery.json')['job'] == job
                   and not (folder / 'owner.json').exists(), 'Wrong or repeated diagnostic owner')
             write(folder / 'hosts', ''.join(h + '\n' for h in hosts))
             write(folder / 'python.txt', req['python'] + '\n')
@@ -214,11 +222,11 @@ def worker():
             if rc == 0:
                 verify_worker(req)
                 receipts.verify_pass(req)
-                obs = read(folder / 'update_51.json')['curriculum']
+                obs = read(folder / 'update_56.json')['curriculum']
                 expected = read(root / 'ready.json')['preview']
                 check(all(obs[k] == expected[k] for k in ('ordered_ids', 'counts', 'ratios')),
-                      'B51 curriculum diverged from CPU replay')
-                write(folder / 'accepted.json', dict(id=jid, status='PASS', step=51, revision=req['revision'],
+                      'A56 curriculum diverged from CPU replay')
+                write(folder / 'accepted.json', dict(id=jid, status='PASS', step=56, revision=req['revision'],
                       result_sha=sha(folder / 'result.json'), sampler_match=True, **stamp()))
             return rc
         except BaseException as exc:

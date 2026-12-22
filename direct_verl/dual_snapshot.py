@@ -1,4 +1,4 @@
-"""Pin Direct B step 50 for one isolated two-node restore.
+"""Pin Direct A step 55 for one isolated two-node restore.
 
 Only committed checkpoint data are hardlinked. No lock, new validation or
 temporary path is created on the training side. The private tree can outlive
@@ -16,8 +16,8 @@ from . import plan, receipts, val_execution
 from .control_worker import THREE_PREFIX
 from .scale_topology import _means
 
-SCHEMA = "direct-b-dual-restore-snapshot-v1"
-CP = Path("checkpoints/global_step_50")
+SCHEMA = "direct-a-dual-restore-snapshot-v1"
+CP = Path("checkpoints/global_step_55")
 RECEIPT = "dual_snapshot.json"
 
 
@@ -26,9 +26,9 @@ def _paths(root):
     base = release.parents[1]
     need(release.parent.name == "releases" and re.fullmatch("[0-9a-f]{40}", release.name)
          and (release / "RELEASE_SHA").read_text().strip() == release.name
-         and root == base / "diagnostics" / ("dual_recovery_" + release.name) / "b"
+         and root == base / "diagnostics" / ("dual_recovery_" + release.name) / "a"
          and root.resolve() == root, "Unsafe two-node diagnostic destination")
-    return base / "campaigns" / (THREE_PREFIX + val_execution.SOURCE) / "b"
+    return base / "campaigns" / (THREE_PREFIX + val_execution.SOURCE) / "a"
 
 
 def _file(path):
@@ -69,20 +69,20 @@ def _link_checkpoint(source, stage):
 def _inputs(folder, source):
     p = read(_file(folder / "source_plan.json"))
     cpu = read(_file(folder / "cpu_preflight.json"))
-    need(file_sha(folder / "source_plan.json") == val_execution.PLAN_SHA["b"]
-         and p["revision"] == val_execution.SOURCE and p["arm"] == "b" and p["root"] == str(source)
+    need(file_sha(folder / "source_plan.json") == val_execution.PLAN_SHA["a"]
+         and p["revision"] == val_execution.SOURCE and p["arm"] == "a" and p["root"] == str(source)
          and p["identity"] == digest({k: v for k, v in p.items() if k != "identity"})
          and cpu["status"] == "PASS" and cpu["identity"] == p["identity"]
          and cpu["replay"]["sampler_identity"] == p["sampler_identity"]
          and _file(folder / "agent.yaml").read_text() == plan.joint.AGENT,
-         "Unbound Direct B source or CPU preparation")
+         "Unbound Direct A source or CPU preparation")
     return p
 
 
 def _update_path(proof):
     name = proof["source_attempt"]
-    need(re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name), "Invalid step 50 source attempt")
-    return Path("attempts") / name / "update_50.json"
+    need(re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name), "Invalid step 55 source attempt")
+    return Path("attempts") / name / "update_55.json"
 
 
 def _evidence(folder, source):
@@ -90,18 +90,18 @@ def _evidence(folder, source):
     cp = folder / CP
     need(cp.resolve(strict=True) == cp and list(cp.parent.iterdir()) == [cp]
          and not any(x.is_symlink() for x in cp.rglob("*"))
-         and receipts.latest(folder, p) == 50, "Unexpected two-node checkpoint")
-    proof = receipts.boundary(folder, p, 50)
+         and receipts.latest(folder, p) == 55, "Unexpected two-node checkpoint")
+    proof = receipts.boundary(folder, p, 55)
     marker = read(cp / "mopd_complete.json")
     path = _file(folder / _update_path(proof))
     row = read(path)
-    means = _means(row, p["identity"], 50)
+    means = _means(row, p["identity"], 55)
     state = json.loads(proof["sampler"]["state_json"])
     obs = row["curriculum"]
-    need(obs["step"] == 50 and obs["next_ratios"] == state["ratios"]
+    need(obs["step"] == 55 and obs["next_ratios"] == state["ratios"]
          and all(obs[k] == state["history"][-1][k] for k in ("influence", "ordered_ids")),
-         "Step 50 update disagrees with checkpoint curriculum")
-    return dict(source=str(source), source_attempt=proof["source_attempt"], step=50, arm="b",
+         "Step 55 update disagrees with checkpoint curriculum")
+    return dict(source=str(source), source_attempt=proof["source_attempt"], step=55, arm="a",
                 identity=p["identity"], sampler_identity=p["sampler_identity"],
                 sampler_sha=proof["sampler"]["sha256"], checkpoint_identity=digest(marker),
                 plan_sha=file_sha(folder / "source_plan.json"), cpu_sha=file_sha(folder / "cpu_preflight.json"),
@@ -111,19 +111,19 @@ def _evidence(folder, source):
 def prepare(source, root):
     source, root = Path(source), Path(root)
     need(source == _paths(root) and source.resolve(strict=True) == source,
-         "Expected original Direct B training directory")
+         "Expected original Direct A training directory")
     with lock(root.parent / "dual_snapshot.lock"):
         need(not root.exists() or (root.is_dir() and not any(root.iterdir())), "Existing diagnostic data")
         # Publish all files together. A failed link or concurrent source prune
         # leaves no usable half-checkpoint and only our private names are removed.
-        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".pin_b50_") as tmp:
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".pin_a55_") as tmp:
             stage = Path(tmp)
             for name in ("plan.json", "agent.yaml", "cpu_preflight.json"):
                 _private(source / name, stage / ("source_plan.json" if name == "plan.json" else name))
             p = _inputs(stage, source)
-            ref = checkpoints.evaluation_reference(source / "checkpoints", p["identity"], "direct_b",
-                                                   50, p["sampler_identity"])
-            proof = receipts.boundary(source, p, 50)
+            ref = checkpoints.evaluation_reference(source / "checkpoints", p["identity"], "direct_a",
+                                                   55, p["sampler_identity"])
+            proof = receipts.boundary(source, p, 55)
             update = _update_path(proof)
             _private(source / update, stage / update)
             links = _link_checkpoint(source, stage)
@@ -144,8 +144,8 @@ def verify(root, req=None):
          and record["checkpoint_bytes_copied"] == 0 and record["hardlinks"] > 0
          and all(record[k] == v for k, v in _evidence(root, source).items()), "Two-node snapshot changed")
     if req is not None:
-        need(req["root"] == str(root) and req["start"] == 50 and req.get("dual_recovery") is True
-             and req["nodes"] == 2 and req["queue"] == "reserved"
+        need(req["root"] == str(root) and req["start"] == 55 and req.get("dual_recovery") is True
+             and req["nodes"] == 2 and req["queue"] == "spot"
              and all(req[k] == record[k] for k in ("identity", "arm", "sampler_identity")),
-             "Request does not match the isolated Direct B snapshot")
+             "Request does not match the isolated Direct A snapshot")
     return record

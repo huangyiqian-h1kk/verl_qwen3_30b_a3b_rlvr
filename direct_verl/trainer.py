@@ -114,6 +114,12 @@ class Trainer(MOPDTrainer):
             # the exact committed state immediately, even for a validation-only retry.
             self.sampler.load_state_dict(proof["sampler"])
             need(self.sampler.cursor == self.global_steps * 2048, "Direct cursor not aligned")
+            if c.get("dual_recovery"):
+                # The parent disables validation off the regular ten-step cadence.
+                # Only this private diagnostic evaluates its restored A55 weights.
+                need(self.global_steps == 55 and c.segment_limit == 56 and c.direct_arm == "a"
+                     and self.sampler.tau == c.direct_tau > 0, "Unexpected A55 curriculum or boundary")
+                self.config.trainer.val_before_train = True
             if self.global_steps % 10 == 0:
                 need(self.config.trainer.val_before_train and self.config.trainer.test_freq == 10,
                      "Required validation disabled at checkpoint restart")
@@ -133,22 +139,22 @@ class Trainer(MOPDTrainer):
             return super()._validate()
         # The regular MOPD validation path writes canonical scores and prunes
         # checkpoints. Keep this one validation in the diagnostic attempt only.
-        need(self.global_steps == self.mopd_loaded_step == c.segment_start == 50
+        need(self.global_steps == self.mopd_loaded_step == c.segment_start == 55 and c.arm == "direct_a"
              and len(self.val_dataloader) == 1 and len(self.val_dataset) == 1024
              and Path(self.config.trainer.validation_data_dir) == self.folder / "validation_generations"
-             and not (self.folder / "validation_generations/50.jsonl").exists()
-             and not (self.folder / "validation_50.json").exists(), "Unexpected dual recovery validation")
+             and not (self.folder / "validation_generations/55.jsonl").exists()
+             and not (self.folder / "validation_55.json").exists(), "Unexpected dual recovery validation")
         before = self.sampler.state_dict()["sha256"]
         started = time.monotonic()
         metrics = plain(RayPPOTrainer._validate(self))
         for future in self._dump_futures:
             future.result()
         need(before == self.sampler.state_dict()["sha256"], "Validation changed the recovered curriculum")
-        row = dict(status="PASS", step=50, identity=c.identity, arm=c.arm, split="validation",
+        row = dict(status="PASS", step=55, identity=c.identity, arm=c.arm, split="validation",
                    dual_recovery=True, sampler=before, metrics=metrics, at_utc=now(),
                    seconds=time.monotonic()-started)
         verify_recovery_validation(self.folder, row, c.manifest_path, c.identity, before)
-        write(self.folder / "validation_50.json", row)
+        write(self.folder / "validation_55.json", row)
         return metrics
 
     def _save_sampler_evidence(self, folder):
@@ -170,8 +176,8 @@ class Trainer(MOPDTrainer):
         scale = c.get("scale_nodes") in (3, 4)
         dual = c.get("dual_recovery") is True
         if dual:
-            need(step == 51 and (self.folder / "validation_50.json").is_file()
-                 and not (self.folder / "update_51.json").exists(), "Expected one update after validation")
+            need(step == 56 and (self.folder / "validation_55.json").is_file()
+                 and not (self.folder / "update_56.json").exists(), "Expected one update after validation")
         # First use the production parallel path with a serial control. The
         # second draw estimates tau and verifies Adam on identical packings.
         aligned = bool(c.get("three_spot") and c.direct_arm == "probe" and step == 2)

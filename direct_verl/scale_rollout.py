@@ -30,7 +30,7 @@ class SlotRouter:
         self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
         # The four-server variant is confined to one isolated validation/update.
-        _need(type(dual_recovery) is bool and (len(self.servers) == 4 and start == 50 and fast_validation
+        _need(type(dual_recovery) is bool and (len(self.servers) == 4 and start == 55 and fast_validation
               if dual_recovery else len(self.servers) in (6, 8)), "Unexpected rollout fleet")
         self.dual_recovery = dual_recovery
         # A standalone 1024-prompt replay must still reject any training draw.
@@ -51,10 +51,10 @@ class SlotRouter:
         _need(self.step is None and version == self.last and step == version + int(not validation),
               "Unfinished draw or stale policy")
         if self.dual_recovery:
-            _need(version == 50 and (validation or self.validation_batches == 1),
-                  "Expected fresh validation at 50 followed by a single update at 51")
+            _need(version == 55 and (validation or self.validation_batches == 1),
+                  "Expected fresh validation at 55 followed by a single update at 56")
         if validation:
-            _need(step % 10 == 0 and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
+            _need((step == 55 if self.dual_recovery else step % 10 == 0) and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
                   and self.validation_batches < self.validation_rounds, "Unexpected validation draw")
             if self.fast_validation:
                 _need(Counter(domains) == dict.fromkeys(DOMAINS, 256), "Wrong validation domain counts")

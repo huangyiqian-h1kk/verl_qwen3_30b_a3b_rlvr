@@ -93,16 +93,16 @@ def verify_calibration(actor):
 
 
 def verify_recovery_validation(folder, row, manifest_path, identity, sampler):
-    """Recompute the B50 score from this attempt's 1,024 fresh completions."""
+    """Recompute the A55 score from this attempt's 1,024 fresh completions."""
     from d4_mopd.metrics import source_metrics
     from .val_compare import _load
 
-    answers = _load(Path(folder) / "validation_generations/50.jsonl", 256)
+    answers = _load(Path(folder) / "validation_generations/55.jsonl", 256)
     manifest = read(manifest_path)
-    need(row["status"] == "PASS" and row["identity"] == identity and row["arm"] == "direct_b"
-         and row["split"] == "validation" and row["step"] == 50 and row["dual_recovery"] is True
+    need(row["status"] == "PASS" and row["identity"] == identity and row["arm"] == "direct_a"
+         and row["split"] == "validation" and row["step"] == 55 and row["dual_recovery"] is True
          and row["sampler"] == sampler and 0 < row["seconds"] < math.inf
-         and all(r["step"] == 50 for r in answers.values())
+         and all(r["step"] == 55 for r in answers.values())
          and digest(list(answers)) == manifest["data_summary"]["validation"]["ids_sha256"],
          "Wrong validation inputs or checkpoint for dual recovery")
     computed = source_metrics({key: [r[key] for r in answers.values()]
@@ -115,7 +115,7 @@ def _verify_serial(actor, obs, verifier, rows):
     """Serial training has no third-node transfer or parallel timing metrics."""
     from . import gol_guard
     m = actor["metrics"]
-    required = dict(step=51, probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
+    required = dict(step=56, probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
     stages = ("direct_reinforce", *("direct_" + d for d in DOMAINS), "direct_restore", "load_optimizer", "adam")
     need(actor.get("probe_tau") is None and all(m.get(k) == v for k, v in required.items())
          and all(math.isfinite(v) for v in m.values()) and m["preclip_norm"] > 0
@@ -151,7 +151,7 @@ def check_update(folder, req, step, previous):
     three = three_spot(req)
     if req.get("dual_recovery"):
         from . import scale_scoring
-        need(not three and arm == "b" and step == 51, "Wrong dual recovery update")
+        need(not three and arm == "a" and step == 56, "Wrong dual recovery update")
         scale_scoring.verify_receipt(folder, step)
         _verify_serial(actor, obs, verifier, rows)
     elif arm in SCALE or three:
@@ -247,9 +247,10 @@ def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
     if req.get("dual_recovery"):
         from . import scale_topology
-        need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "b"
-             and req["queue"] == "reserved" and request_nodes(req) == 2
-             and (start, end, sync_end) == (50, 51, None), "Invalid dual recovery segment")
+        need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "a"
+             and req["queue"] == "spot" and request_nodes(req) == 2
+             and type(req["tau"]) in (float, int) and 0 < req["tau"] < math.inf
+             and (start, end, sync_end) == (55, 56, None), "Invalid dual recovery segment")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
                                     fast_validation=True, dual_recovery=True)
     elif three_spot(req):
@@ -293,24 +294,34 @@ def verify_pass(req):
          "Missing GPU telemetry")
     verify_trace(folder, dict(req, limit=end))
     if req.get("dual_recovery"):
-        checkpoint = root / "checkpoints/global_step_50"
+        checkpoint = root / "checkpoints/global_step_55"
         need(not handoff and driver.get("dual_recovery") is True and result["start"] == start
              and resume["checkpoint"] == str(checkpoint) and latest(root, req) == start
              and list((root / "checkpoints").glob("global_step_*")) == [checkpoint]
-             and list(folder.glob("update_*.json")) == [folder / "update_51.json"]
+             and list(folder.glob("update_*.json")) == [folder / "update_56.json"]
              and not any((root / "validation").glob("step_*.json"))
              and not (root / "best_validation.json").exists(), "Unexpected training artifact or checkpoint")
         source = boundary(root, req, start)["sampler"]
         before = json.loads(source["state_json"])
         after = json.loads(driver["sampler_after"]["state_json"])
-        update = read(folder / "update_51.json")["curriculum"]
+        update = read(folder / "update_56.json")["curriculum"]
+        from .sampler import _ema, probabilities
+        ema = _ema(before["ema"], update["influence"])
+        expected = probabilities(ema, req["tau"])
+        expected = {d: v / sum(expected.values()) for d, v in expected.items()}
         need(replay["sampler"] == source["sha256"] and replay["ratios"] == before["ratios"]
+             and before["next_refresh"] == 56 and after["next_refresh"] == 57
+             and before["windows"] == after["windows"] == []
+             and before["ema"] == before["scores"] and _finite(before["ema"])
+             and after["ema"] == after["scores"] == update["diagnostic"]["ema"] == ema
+             and driver["sampler_after"]["identity"] == after["identity"]
+             and driver["sampler_after"]["cursor"] == after["cursor"]
              and driver["sampler"] == driver["sampler_after"]["sha256"] == sampler_digest(after)
-             and after["identity"] == req["sampler_identity"] and after["cursor"] == 51 * 2048
+             and after["identity"] == req["sampler_identity"] and after["cursor"] == 56 * 2048
              and after["history"] == before["history"] + [dict(influence=update["influence"],
                                                              ordered_ids=update["ordered_ids"])]
-             and after["ratios"] == update["next_ratios"], "Dual recovery lost the step-50 curriculum")
-        verify_recovery_validation(folder, read(folder / "validation_50.json"), req["manifest"],
+             and after["ratios"] == update["next_ratios"] == expected, "Dual recovery lost the step-55 curriculum")
+        verify_recovery_validation(folder, read(folder / "validation_55.json"), req["manifest"],
                                    identity, source["sha256"])
         return
     if req["arm"] in SCALE:

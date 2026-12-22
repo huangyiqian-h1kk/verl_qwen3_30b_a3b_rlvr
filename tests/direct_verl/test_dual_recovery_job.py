@@ -15,7 +15,7 @@ def req(tmp_path, monkeypatch):
     release.mkdir(parents=True)
     monkeypatch.setattr(cw,'RELEASE',release)
     monkeypatch.setattr(plan,'sources',lambda: 'hash')
-    return dual.build(dict(identity='b', sampler_identity='sampler', manifest='file',
+    return dual.build(dict(identity='a', sampler_identity='sampler', manifest='file',
                            manifest_id='id', manifest_sha='sha', python=sys.executable, upstream='ref',
                            verl_src='verl',tau=0.1,probe_result_sha='probe'))
 
@@ -24,14 +24,14 @@ def test_render(req):
     assert cw.allocation(req) == (2,3)
     assert plan.request_nodes(req) == 2 and not cw.three_spot(req)
     text = cw.render(req)
-    assert '#PBS -q R9920261000\n' in text and '#PBS -l select=2\n' in text
-    assert '#PBS -l walltime=03:00:00\n' in text and '#PBS -N 0390_di_b2test\n' in text
+    assert '#PBS -q rt_HF\n' in text and '#PBS -l select=2\n' in text
+    assert '#PBS -l walltime=03:00:00\n' in text and '#PBS -N 0390_di_a2test\n' in text
     assert 'direct_verl.dual_recovery worker' in text
     assert 'priority_control' not in text and 'qdel' not in text and 'qsub' not in text
 
 
 @pytest.mark.parametrize('key,value', [
-    ('nodes',3),('hours',24),('start',55),('limit',200),('arm','a'),('queue','spot'),
+    ('nodes',3),('hours',24),('start',50),('limit',200),('arm','b'),('queue','reserved'),
     ('stage','train'),('fast_validation',False),('validation_only',True),('flex',True),
     ('job_name','0390_di_b3r'),('root','/private/b'),('folder','/private/b/attempts/x'),
     ('dual_recovery',1),('revision','1'*40),('schema',cw.THREE_SCHEMA)])
@@ -56,7 +56,7 @@ def test_compose_native(req,tmp_path):
         assert cfg.mopd.run_dir == req['root'] == cfg.mopd.control_root
         assert cfg.trainer.default_local_dir == req['root']+'/checkpoints'
         assert cfg.trainer.validation_data_dir == req['folder']+'/validation_generations'
-        assert cfg.mopd.direct_arm == 'b' and cfg.mopd.direct_tau == 0
+        assert cfg.mopd.direct_arm == 'a' and cfg.mopd.direct_tau == req['tau']
         assert cfg.data.val_batch_size == 1024 and cfg.data.train_batch_size == 2048
 
 

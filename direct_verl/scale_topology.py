@@ -47,9 +47,10 @@ def validate_config(config):
     fast = c.get("fast_validation", False)
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
     if dual:
-        _need(fast and not c.get("three_spot") and c.direct_arm == "b" and (start, limit) == (50, 51)
+        _need(fast and not c.get("three_spot") and c.direct_arm == "a" and (start, limit) == (55, 56)
+              and config.trainer.val_before_train
               and not config.trainer.val_only and not roll.disable_log_stats,
-              "Two-node scale layout is restricted to the B50 recovery test")
+              "Two-node scale layout is restricted to the A55 recovery test")
     elif fast:
         _need(c.get("three_spot") and c.direct_arm in ("a", "b") and 8 <= start <= limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
@@ -306,7 +307,7 @@ def _load_adapters():
             _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
                   and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
                   and (not validation or (runtime.checkpoint.nodes == (2 if dual else 3) and runtime.checkpoint.limit != 2
-                                          and step % 10 == 0)), "Wrong draw or stale student")
+                                          and (step == 55 if dual else step % 10 == 0))), "Wrong draw or stale student")
             if "priority" in prompts.non_tensor_batch:
                 _need(list(prompts.non_tensor_batch["priority"]) == list(range(size)), "Unexpected priority")
 
@@ -444,7 +445,7 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
         _need(training and start == end == last == 10, "Replay must have no update")
     _need(type(dual_recovery) is bool, "Invalid recovery flag")
     if dual_recovery:
-        _need(training and fast_validation and nodes == 2 and (start, end, last) == (50, 51, 51),
+        _need(training and fast_validation and nodes == 2 and (start, end, last) == (55, 56, 56),
               "Missing or unexpected dual recovery segment")
     elif training:
         _need(nodes == 3 and 0 <= start <= last <= end <= 200 and last in (end, end-1),
@@ -494,7 +495,7 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
             counts = d["prompts_by_replica"]
             batches += 1
             cursor += 1
-            _need(training and version <= last and version % 10 == 0 and d["stage"] == "joint_dispatch"
+            _need(training and version <= last and (version == 55 if dual_recovery else version % 10 == 0) and d["stage"] == "joint_dispatch"
                   and d["step"] == d["weight_step"] == version and d["batch"] == batches
                   and len(counts) == nodes*2 and all(type(n) is int and n >= 0 for n in counts)
                   and sum(counts) == val_size and d["response_tokens"] >= val_size,
@@ -507,7 +508,7 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
                       and all(0 < r["peak"] <= WINDOW and r["work"] == r["active"] == 0 for r in replicas)
                       and sum(r["response_tokens"] for r in replicas) == d["response_tokens"],
                       "Unverified live validation dispatch")
-        if training and version % 10 == 0 and version <= last:
+        if training and (version == 55 if dual_recovery else version % 10 == 0) and version <= last:
             # A verified canonical validation can be reused on restart. Such a
             # cache hit produces no local generation or validation receipt.
             if not batches:
