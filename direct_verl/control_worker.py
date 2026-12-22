@@ -105,6 +105,10 @@ def job_name(arm, stage, nodes):
 
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
+    if request.get("dual_recovery"):
+        from .dual_recovery import check_request
+        check_request(request)
+        return 2, 3
     if request.get("validation_only"):
         from .val_replay import check_request
         check_request(request)
@@ -172,7 +176,10 @@ def render(request):
     queue = request["queue"]
     argv = _standby_command(request) if request.get("flex") else command(request, "worker")
     folder = Path(request["folder"])
-    argv += ["--attempt", str(folder)]
+    if request.get("dual_recovery"):
+        argv = [request["python"], "-B", "-s", "-E", "-m", "direct_verl.dual_recovery", "worker"]
+    else:
+        argv += ["--attempt", str(folder)]
     return "\n".join([
         "#!/bin/bash", "#PBS -P " + pbs.PROJECT, "#PBS -q " + pbs.QUEUES[queue],
         *(["#PBS -v RTYPE=rt_HF"] if queue == "reserved" else []),

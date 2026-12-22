@@ -23,15 +23,19 @@ CONCURRENCY = 2 * BATCH + 16
 class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
-    def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH, fast_validation=False):
+    def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH, fast_validation=False,
+                 *, dual_recovery=False):
         _need(validation_batch in (VALIDATION_BATCH, 1024), "Unsupported validation window")
         self.validation_batch = validation_batch
         self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
-        _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
+        # The four-server variant is confined to one isolated validation/update.
+        _need(type(dual_recovery) is bool and (len(self.servers) == 4 and start == 50 and fast_validation
+              if dual_recovery else len(self.servers) in (6, 8)), "Unexpected rollout fleet")
+        self.dual_recovery = dual_recovery
         # A standalone 1024-prompt replay must still reject any training draw.
         _need(type(fast_validation) is bool and
-              (not fast_validation or (validation_batch == 1024 and len(self.servers) == 6)),
+              (not fast_validation or (validation_batch == 1024 and (dual_recovery or len(self.servers) == 6))),
               "Invalid live validation window")
         self.fast_validation = fast_validation
         _need(type(start) is int and 0 <= start <= 200 and
@@ -46,6 +50,9 @@ class SlotRouter:
     def begin(self, step, version, domains, validation=False):
         _need(self.step is None and version == self.last and step == version + int(not validation),
               "Unfinished draw or stale policy")
+        if self.dual_recovery:
+            _need(version == 50 and (validation or self.validation_batches == 1),
+                  "Expected fresh validation at 50 followed by a single update at 51")
         if validation:
             _need(step % 10 == 0 and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
                   and self.validation_batches < self.validation_rounds, "Unexpected validation draw")

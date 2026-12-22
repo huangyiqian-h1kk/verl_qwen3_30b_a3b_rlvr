@@ -59,6 +59,8 @@ def layouts(arm):
 
 
 def request_nodes(req):
+    if req.get("dual_recovery"):
+        return allocation(req)[0]
     if req.get("validation_only"):
         from .val_replay import check_request
         check_request(req)
@@ -118,8 +120,12 @@ def _single(m, req):
 
 
 def compose(m, req):
+    dual = req.get("dual_recovery", False)
+    need(type(dual) is bool, "Invalid diagnostic marker")
+    if dual:
+        allocation(req)
     fast = req.get("fast_validation", False)
-    need(type(fast) is bool and (not fast or (
+    need(type(fast) is bool and (not fast or dual or (
         not req.get("validation_only") and three_spot(req) and req.get("nodes") == 3
         and req["arm"] in ("a", "b") and req.get("stage") == "train" and req.get("limit") == 200
         and type(req.get("start")) is int
@@ -154,6 +160,11 @@ def compose(m, req):
         c.mopd.three_spot = True  # select the qualified 3-node topology, independent of PBS queue
         c.trainer.val_only = True
         scale_topology.configure(c, 3)
+    elif dual:
+        from . import scale_topology
+        c.mopd.dual_recovery = True
+        c.mopd.fast_validation = True
+        scale_topology.configure(c, 2)
     elif three_spot(req):
         from . import scale_topology
         c.mopd.three_spot = True

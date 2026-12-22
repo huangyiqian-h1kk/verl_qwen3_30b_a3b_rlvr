@@ -1,7 +1,8 @@
-"""Direct probes and three-node training. Eight ranks own the sole trainable actor.
+"""Direct probes, isolated dual recovery and three-node training with one 8-rank actor.
 
-Every node hosts two TP4 student engines. The teacher and reward pools reuse
-those exact GPUs, only after all rollout engines have acknowledged sleep.
+Every node hosts two TP4 student engines. The teacher and optional reward pools
+reuse their GPUs only after all rollout engines have acknowledged sleep. In the
+dual diagnostic the actor itself computes REINFORCE, before the MOPD backward.
 """
 import json
 import math
@@ -37,13 +38,19 @@ def validate_config(config):
     c = config.mopd
     nodes = c.scale_nodes
     roll = config.actor_rollout_ref.rollout
-    _need(type(nodes) is int and nodes in (3, 4) and roll.agent.agent_loop_manager_class == AGENT
+    dual = c.get("dual_recovery", False)
+    _need(type(dual) is bool and type(nodes) is int and (nodes == 2 if dual else nodes in (3, 4))
+          and roll.agent.agent_loop_manager_class == AGENT
           and roll.checkpoint_manager_class == CHECKPOINT, "Invalid scale managers")
     start, limit = c.segment_start, c.segment_limit
     replay = c.get("validation_only", False)
     fast = c.get("fast_validation", False)
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
-    if fast:
+    if dual:
+        _need(fast and not c.get("three_spot") and c.direct_arm == "b" and (start, limit) == (50, 51)
+              and not config.trainer.val_only and not roll.disable_log_stats,
+              "Two-node scale layout is restricted to the B50 recovery test")
+    elif fast:
         _need(c.get("three_spot") and c.direct_arm in ("a", "b") and 8 <= start <= limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
               "Unsafe live validation")
@@ -59,8 +66,9 @@ def validate_config(config):
         _need((start, limit) == (0, 2) and config.trainer.save_freq == config.trainer.test_freq == -1
               and not config.trainer.val_before_train, "Unexpected scale diagnostic")
     else:
-        _need(nodes == 3 and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
-              and 0 <= start <= limit and limit in (4, 8, 200)
+        _need((dual or nodes == 3 and limit in (4, 8, 200))
+              and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
+              and 0 <= start <= limit
               and config.trainer.total_training_steps == 200 and config.trainer.test_freq == 10
               and config.trainer.save_freq == (4 if limit <= 8 else 5)
               and (start % 10 != 0 or config.trainer.val_before_train)
@@ -68,7 +76,7 @@ def validate_config(config):
               and roll.agent.num_workers == 8
               and c.effective_spec.validation_per_domain * len(DOMAINS) == VALIDATION_BATCH * VALIDATION_BATCHES
               and roll.val_kwargs.n == 1 and not roll.val_kwargs.do_sample,
-              "Unexpected three-node training segment or validation recipe")
+              "Unexpected Direct training segment or validation recipe")
     # Apply the original pinned budgets and Megatron layout to a copy without
     # depending on any mutable global change to existing joint adapters.
     baseline = deepcopy(config)
@@ -101,7 +109,7 @@ def _resume_means(c):
 
 
 def check_replicas(actor, replicas, nodes):
-    _need(nodes in (3, 4) and actor.world_size == len(actor.workers) == 8,
+    _need(nodes in (2, 3, 4) and actor.world_size == len(actor.workers) == 8,
           "Expected one eight-rank Megatron actor")
     _need([r.replica_rank for r in replicas] == list(range(nodes * 2))
           and [r.rollout_mode.name for r in replicas] == ["HYBRID"] * 2 + ["COLOCATED"] * (nodes*2-2),
@@ -115,7 +123,7 @@ def check_replicas(actor, replicas, nodes):
 
 
 def check_placement(student, teachers, nodes):
-    _need(nodes in (3, 4) and len(student) == nodes * 8, "Incomplete student placement")
+    _need(nodes in (2, 3, 4) and len(student) == nodes * 8, "Incomplete student placement")
     proof = joint.check_placement(student[:8], student[8:16], teachers)
     hosts = []
     for i in range(nodes):
@@ -124,7 +132,7 @@ def check_placement(student, teachers, nodes):
         _need(host and host not in hosts and len(set(group)) == 8 and all(h == host for h, _ in group),
               "Student pools must map to distinct eight-GPU nodes")
         hosts.append(host)
-    proof.update(student_devices=student, node_ids=hosts, reward_pool_node=hosts[2])
+    proof.update(student_devices=student, node_ids=hosts, reward_pool_node=None if nodes == 2 else hosts[2])
     return proof
 
 
@@ -254,7 +262,8 @@ def _load_adapters():
             self.global_load_balancer = ray.remote(num_cpus=0, max_concurrency=CONCURRENCY)(
                 SlotRouter).remote(self.server_handles, c.segment_start, _resume_means(c),
                                    validation_batch=self.config.data.val_batch_size,
-                                   fast_validation=c.get("fast_validation", False))
+                                   fast_validation=c.get("fast_validation", False),
+                                   dual_recovery=c.get("dual_recovery", False))
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -291,11 +300,12 @@ def _load_adapters():
             validation = bool(prompts.meta_info.get("validate", False))
             replay = getattr(self, "validation_only", False)
             fast = getattr(self, "fast_validation", False)
+            dual = getattr(self, "dual_recovery", False)
             _need(not replay or validation, "No training draws during replay")
             size = (1024 if replay or fast else VALIDATION_BATCH) if validation else BATCH
             _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
                   and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
-                  and (not validation or (runtime.checkpoint.nodes == 3 and runtime.checkpoint.limit != 2
+                  and (not validation or (runtime.checkpoint.nodes == (2 if dual else 3) and runtime.checkpoint.limit != 2
                                           and step % 10 == 0)), "Wrong draw or stale student")
             if "priority" in prompts.non_tensor_batch:
                 _need(list(prompts.non_tensor_batch["priority"]) == list(range(size)), "Unexpected priority")
@@ -360,6 +370,7 @@ def _bind(trainer, observer=None):
     agent.router = manager.global_load_balancer
     agent.validation_only = trainer.config.mopd.get("validation_only", False)
     agent.fast_validation = trainer.config.mopd.get("fast_validation", False)
+    agent.dual_recovery = trainer.config.mopd.get("dual_recovery", False)
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
     if observer is not None:
@@ -420,7 +431,7 @@ def install():
 
 
 def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False,
-                 fast_validation=False):
+                 fast_validation=False, dual_recovery=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
@@ -431,7 +442,11 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
     val_size = 1024 if replay or fast_validation else VALIDATION_BATCH
     if replay:
         _need(training and start == end == last == 10, "Replay must have no update")
-    if training:
+    _need(type(dual_recovery) is bool, "Invalid recovery flag")
+    if dual_recovery:
+        _need(training and fast_validation and nodes == 2 and (start, end, last) == (50, 51, 51),
+              "Missing or unexpected dual recovery segment")
+    elif training:
         _need(nodes == 3 and 0 <= start <= last <= end <= 200 and last in (end, end-1),
               "Unexpected training segment")
     else:
@@ -447,9 +462,13 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
           ("node_ids", "actor_node", "teacher_node", "reward_pool_node")) and
           placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
           "Changed rollout placement")
-    reward, = [e for e in verified if e["stage"] == "reward_replica"]
-    _need(len(reward["devices"]) == 8 and {tuple(d) for d in reward["devices"]} ==
-          set(fields["student_devices"][16:24]), "Reward group did not reuse the third rollout pool")
+    rewards = [e for e in verified if e["stage"] == "reward_replica"]
+    if dual_recovery:
+        _need(not rewards, "Separate reward replica forbidden in dual recovery")
+    else:
+        _need(len(rewards) == 1 and len(rewards[0]["devices"]) == 8 and
+              {tuple(d) for d in rewards[0]["devices"]} == set(fields["student_devices"][16:24]),
+              "Reward group did not reuse the third rollout pool")
     stream = [e for e in verified if e["stage"].startswith("joint_")]
     _need(stream and stream[0] == placement, "Missing initial scale placement")
     cursor = 1
@@ -492,7 +511,7 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
             # A verified canonical validation can be reused on restart. Such a
             # cache hit produces no local generation or validation receipt.
             if not batches:
-                _need(not replay, "Cached replay is forbidden")
+                _need(not (replay or dual_recovery), "Fresh validation required for replay or recovery")
                 cached = folder.parent.parent / "validation" / f"step_{version}.json"
                 _need(version == start and cached.is_file() and not (folder / f"validation_{version}.json").exists(),
                       "Missing validation draws")

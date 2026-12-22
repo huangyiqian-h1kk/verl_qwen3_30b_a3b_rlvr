@@ -92,6 +92,43 @@ def verify_calibration(actor):
          "Invalid calibration scale")
 
 
+def verify_recovery_validation(folder, row, manifest_path, identity, sampler):
+    """Recompute the B50 score from this attempt's 1,024 fresh completions."""
+    from d4_mopd.metrics import source_metrics
+    from .val_compare import _load
+
+    answers = _load(Path(folder) / "validation_generations/50.jsonl", 256)
+    manifest = read(manifest_path)
+    need(row["status"] == "PASS" and row["identity"] == identity and row["arm"] == "direct_b"
+         and row["split"] == "validation" and row["step"] == 50 and row["dual_recovery"] is True
+         and row["sampler"] == sampler and 0 < row["seconds"] < math.inf
+         and all(r["step"] == 50 for r in answers.values())
+         and digest(list(answers)) == manifest["data_summary"]["validation"]["ids_sha256"],
+         "Wrong validation inputs or checkpoint for dual recovery")
+    computed = source_metrics({key: [r[key] for r in answers.values()]
+                               for key in ("reward", "mopd_domain", "mopd_source", "mopd_sample_id")})
+    need(SELECTION_KEY in computed and all(k in row["metrics"] and math.isclose(row["metrics"][k], v, abs_tol=1e-8)
+         for k, v in computed.items()), "Dual recovery scores disagree with the generated answers")
+
+
+def _verify_serial(actor, obs, verifier, rows):
+    """Serial training has no third-node transfer or parallel timing metrics."""
+    from . import gol_guard
+    m = actor["metrics"]
+    required = dict(step=51, probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
+    stages = ("direct_reinforce", *("direct_" + d for d in DOMAINS), "direct_restore", "load_optimizer", "adam")
+    need(actor.get("probe_tau") is None and all(m.get(k) == v for k, v in required.items())
+         and all(math.isfinite(v) for v in m.values()) and m["preclip_norm"] > 0
+         and not any(k.startswith(("scale_", "aligned_", "packing_")) for k in m)
+         and all(m.get(s + "_seconds", 0) > 0 for s in stages)
+         and all(m["prompts_" + d] == obs["counts"][d] and m["influence_" + d] == obs["influence"][d]
+                 for d in DOMAINS), "Unverified serial REINFORCE, MOPD or Adam update")
+    need(verifier["gol_policy"] == gol_guard.POLICY and verifier["gol_source_sha256"] == gol_guard.SOURCE_SHA
+         and verifier["gol_recoveries"] == sum("gol_recovery" in r for r in rows)
+         and all(r.get("gol_recovery", gol_guard.POLICY) == gol_guard.POLICY for r in rows),
+         "Wrong Direct training verifier for dual recovery")
+
+
 def check_update(folder, req, step, previous):
     folder = Path(folder)
     record = read(folder / f"update_{step}.json")
@@ -112,7 +149,12 @@ def check_update(folder, req, step, previous):
     arm = req["arm"]
     diag = obs["diagnostic"]
     three = three_spot(req)
-    if arm in SCALE or three:
+    if req.get("dual_recovery"):
+        from . import scale_scoring
+        need(not three and arm == "b" and step == 51, "Wrong dual recovery update")
+        scale_scoring.verify_receipt(folder, step)
+        _verify_serial(actor, obs, verifier, rows)
+    elif arm in SCALE or three:
         from . import scale_scoring, scale_engine
         scale_scoring.verify_receipt(folder, step)
         metrics = actor["metrics"]
@@ -203,7 +245,14 @@ def _verify_single_generation(folder, req, sync_end):
 
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    if three_spot(req):
+    if req.get("dual_recovery"):
+        from . import scale_topology
+        need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "b"
+             and req["queue"] == "reserved" and request_nodes(req) == 2
+             and (start, end, sync_end) == (50, 51, None), "Invalid dual recovery segment")
+        scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
+                                    fast_validation=True, dual_recovery=True)
+    elif three_spot(req):
         from . import scale_topology
         training = req["arm"] in ("a", "b")
         need(training or (start, end, sync_end) == (0, 2, None), "Invalid three-node calibration")
@@ -243,6 +292,27 @@ def verify_pass(req):
     need(len(nodes) == request_nodes(req) and all(len(n["devices"]) == 8 for n in nodes),
          "Missing GPU telemetry")
     verify_trace(folder, dict(req, limit=end))
+    if req.get("dual_recovery"):
+        checkpoint = root / "checkpoints/global_step_50"
+        need(not handoff and driver.get("dual_recovery") is True and result["start"] == start
+             and resume["checkpoint"] == str(checkpoint) and latest(root, req) == start
+             and list((root / "checkpoints").glob("global_step_*")) == [checkpoint]
+             and list(folder.glob("update_*.json")) == [folder / "update_51.json"]
+             and not any((root / "validation").glob("step_*.json"))
+             and not (root / "best_validation.json").exists(), "Unexpected training artifact or checkpoint")
+        source = boundary(root, req, start)["sampler"]
+        before = json.loads(source["state_json"])
+        after = json.loads(driver["sampler_after"]["state_json"])
+        update = read(folder / "update_51.json")["curriculum"]
+        need(replay["sampler"] == source["sha256"] and replay["ratios"] == before["ratios"]
+             and driver["sampler"] == driver["sampler_after"]["sha256"] == sampler_digest(after)
+             and after["identity"] == req["sampler_identity"] and after["cursor"] == 51 * 2048
+             and after["history"] == before["history"] + [dict(influence=update["influence"],
+                                                             ordered_ids=update["ordered_ids"])]
+             and after["ratios"] == update["next_ratios"], "Dual recovery lost the step-50 curriculum")
+        verify_recovery_validation(folder, read(folder / "validation_50.json"), req["manifest"],
+                                   identity, source["sha256"])
+        return
     if req["arm"] in SCALE:
         need(result["scale_nodes"] == request_nodes(req) and latest(root, req) == 0 and
              "tau" not in result and not handoff and not (root / "best_validation.json").exists(),
