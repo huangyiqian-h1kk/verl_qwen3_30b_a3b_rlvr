@@ -1,0 +1,93 @@
+"""Recover only the observed self-retirement of B3276822 and the ungranted SPOT standby exit."""
+from pathlib import Path
+import sys
+from d3_mopd.pbs import PBS, check, lock, read, sha, stamp, write, active
+from direct_verl import priority_control as pc
+
+REV = 'f53e79dca5a765ceec4eabfd8af5e49a9c6295e6'
+OLD = '3276822.pbs1'
+NEXT = '3276816.pbs1'
+VAL = 'bdfe4f511581423ec0f4eee446e67f18b0c72523073091d8c0ea420ca3d5091f'
+
+def run(operator, mode, verifier):
+    check(pc.REV == REV and mode in ('verify','reopen') and Path.cwd()==pc.cw.RELEASE, 'release')
+    prior, base, root = pc.previous(),pc.BASE/'b',pc.ROOT/'b'
+    client=PBS(pc.BASE/'observation.jsonl')
+    st,rs=read(base/'state.json'),read(base/'reserved.json')
+    j,sj=rs['job'],st['job']
+    check(j['id']==OLD and sj['id']==NEXT and rs['status']==st['status']=='BLOCKED'
+          and rs['handoff']==dict(checkpoint=50,decision='BLOCKED',reason='unverified planned handoff: unrecognized or chained Ray failure'),
+          'different handoff')
+    f,sf=prior.pw.bound('b',j),prior.pw.bound('b',sj)
+    path=prior.hand.retirement_path(base,j)
+    expected={
+        base/'state.json':'d50ec6b9448aa4036386de622e70fb5a9f445cd76cd707c3be184fa287ce948d',
+        base/'reserved.json':'c5eab315cd90890f9050887fb7d1fcf248cc418e1f31b9659b4dccb7a2b4b36a',
+        path:'c276ce5338261b317e9ab6a147176bda363be5543c31677aebe5836066d30bc0',
+        f/'outcome.json':'fc79114c253044eae0c4cd9e93d50adf46f0ce2709e794a9067d7cade4ec0c45',
+        f/'phase_events.jsonl':'247f7867f008f2aeda8c30a9a0430f952ba0b68120cddd96ed7d40baae8dc403',
+        sf/'standby_exit.json':'d9b3286ffe7364e78a8dafce3bf286fe576fa35efb1b047cd4e598cb21613c6a',
+        root/'validation/step_50.json':VAL,
+        f/'pbs.log':'3acd69685ae8c19c6722744b8ebd949874acee09278c3a35c9d7e527a12ac79f'}
+    dest=base/'operator_reconcile_3276822.json'
+    row,srow=client.observe(j),client.observe(sj)
+    trace=client.command(['tracejob','-n','1',OLD])
+    deletion='12/23/2026 03:41:24  S    Job to be deleted at request of aci18769hm@login5'
+    check(deletion in trace and row['job_state']==srow['job_state']=='F'
+          and str(row['Exit_status'])=='271' and str(srow['Exit_status'])=='2'
+          and row['comment'].endswith('terminated by aci18769hm@login5'),'unexpected PBS record')
+    intent=read(path)
+    req=prior.hand._request(root,j,f)
+    EV=prior.hand.vh._phases(f)
+    err=EV[-1]
+    outcome=read(f/'outcome.json')
+    check(intent['id']==OLD and intent['successor']==NEXT and intent['checkpoint']==req['start']==50
+          and intent['request_sha']==sha(f/'request.json') and intent['generation_utc']==EV[-2]['utc']
+          and EV[-2]['event']=='START' and err['stage']==intent['phase']=='student_generation'
+          and [e for e in EV if e['event']=='ERROR']==[err]
+          and err['error_type']=='RayTaskError(ActorUnavailableError)'
+          and 'Cancelling all calls rpc_code: 14' in err['error']
+          and intent['utc'] < '2026-12-22T18:41:24.790570+00:00' < err['utc']=='2026-12-22T18:41:27.424945+00:00'
+          and outcome['id']==OLD and outcome['signals']==[15] and outcome['rc']==1
+          and outcome['result_sha']==sha(f/'result.json') and read(f/'result.json')['status']=='RUNNING',
+          'different signal sequence')
+    proof = verifier(prior,'b',j,sj,f,req,intent,row,trace)
+    check(proof['qdel_call']=='fade606d9e9043418798cb298e0e91f2', 'Deletion identity changed')
+    check(read(sf/'standby_exit.json')['id']==NEXT and read(sf/'boot.json')['id']==NEXT
+          and read(root/'validation/step_50.json')['identity']==req['identity']
+          and read(f/'sync_50.json')['status']=='PASS' and read(f/'resume.json')['step']==50,
+          'unverified B50')
+    with lock(pc.BASE/'launch.lock'),lock(base/'retirement.lock'),lock(root/'guardian/writer.lock'),lock(root/'writer.lock'):
+        check(not pc.stopped() and prior.pw.authorized('b') and prior.hand._fenced(root,base)
+              and pc.latest('b')==50 and not dest.exists() and not list(f.glob('update_*.json'))
+              and not any((folder/name).exists() for folder in (sf,f)
+                          for name in ('terminal.json','worker_error.json','driver_done.json'))
+              and not any((sf/n).exists() for n in ('owner.json','grant.json','result.json','outcome.json','training_binding.json','request.json'))
+              and not any(r['Job_Name'] in (j['name'],sj['name']) for r in client.live().values())
+              and all(not p.is_symlink() and sha(p)==h for p,h in expected.items()),'changed files or live B')
+        check(active(pc.BASE/'watch.lock') and read(pc.BASE/'heartbeat.json')['revision']==REV,
+              'controller changed')
+        terminal=dict(decision='READY',reason='retired_for_spot',checkpoint=50,exit_status=271,
+                      id=OLD,start=50,revision=prior.REV,**stamp())
+        standby=dict(id=NEXT,arm='b',reason='ungranted_standby_exit_after_planned_retirement',
+                     exit_status=2,granted=False,**stamp())
+        ready=dict(status='PENDING',last=st['last'],retired=st['retired'],standby_exit=standby,consecutive=st['consecutive'])
+        retired=dict(status='RETIRED',last=terminal,consecutive=0)
+        print(mode,operator,OLD,NEXT,'B50 retained',VAL,flush=True)
+        if mode=='verify':return
+        write(dest,dict(operator_revision=operator,prior=[st,rs],after=[ready,retired],
+                        digests={str(k):v for k,v in expected.items()},deletion=deletion,
+                        error=err,proof=proof,rows=[row,srow],**stamp()))
+        write(f/'terminal.json',terminal)
+        write(sf/'terminal.json',standby)
+        write(base/'reserved.json',retired)
+        write(base/'state.json',ready)
+        print('B handed to supervisor for replacement SPOT and Reserved. No manual qsub.',dest)
+
+if __name__=='__main__':
+    import hashlib
+    source=sys.stdin.buffer.read()
+    check(hashlib.sha256(source).hexdigest()=='14c67a4340f3827f2349572e5da302888fbb0188a710d70f0d30d2a8eaf587eb','verifier changed')
+    scope={}
+    exec(compile(source,'ab_planned_ray_exit.py','exec'),scope)
+    run(*sys.argv[1:],scope['_verify'])

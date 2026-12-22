@@ -16,7 +16,7 @@ _RAY_WARNING = '/ray/_private/worker.py:2051: FutureWarning: Tip: In future vers
 _JST = timezone(timedelta(hours=9))
 _RPC = re.compile(
     r"ray\.exceptions\.ActorUnavailableError: The actor [0-9a-f]{32} is unavailable: "
-    r"The actor is temporarily unavailable: RpcError: RPC error: Socket closed rpc_code: 14\. "
+    r"The actor is temporarily unavailable: RpcError: RPC error: (?:Socket closed|Cancelling all calls) rpc_code: 14\. "
     r"The task may or may not have been executed on the actor\."
 )
 _BAD = re.compile(r"\b(?:ERROR|FATAL|Traceback|Exception|OOM|SIGSEGV|SIGABRT)\b|"

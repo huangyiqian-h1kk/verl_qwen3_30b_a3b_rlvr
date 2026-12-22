@@ -155,3 +155,11 @@ def test_inconclusive_preserves_both_ledgers(blocked, case):
     assert read(r.state / "state.json") == r.st and read(r.state / "reserved.json") == r.rs
     assert not (r.state / "socket_reconcile_1.pbs1.json").exists()
     assert read(f / "terminal.json") == ({"prior":True} if case=="terminal" else None)
+
+
+def test_confirmed_root_shutdown_with_rpc_cancellation(blocked):
+    r = blocked
+    text = r.error['error'].replace('Socket closed', 'Cancelling all calls')
+    r.events(r.start, dict(r.error, error=text))
+    assert r.go() is True
+    assert read(r.state / 'reserved.json')['status'] == 'PAUSED'

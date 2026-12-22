@@ -121,3 +121,25 @@ def test_dual_binding(planned, monkeypatch):
     assert r.go()["decision"] == "READY"
     monkeypatch.setattr(dual_gate, "require", lambda: "changed")
     assert r.go()["decision"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("message,ok", [
+    ("Cancelling all calls rpc_code: 14", True),
+    ("Cancelling all calls rpc_code: 1", False),
+    ("connection refused rpc_code: 14", False),
+    ("Cancelling all calls rpc_code: 14 due to CUDA error", False),
+])
+def test_shutdown_rpc_variant(planned, message, ok):
+    r = planned
+    text = r.error['error'].replace('Socket closed rpc_code: 14', message)
+    r.events(r.sync, r.start, dict(r.error, error=text))
+    assert r.go()['decision'] == ('READY' if ok else 'BLOCKED')
+
+
+def test_rpc_cancellation_requires_successful_deletion(planned):
+    r = planned
+    text = r.error['error'].replace('Socket closed', 'Cancelling all calls')
+    r.events(r.sync, r.start, dict(r.error, error=text))
+    r.log[1]['rc'] = 1
+    r.save()
+    assert r.go()['decision'] == 'BLOCKED'
