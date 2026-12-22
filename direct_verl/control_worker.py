@@ -44,6 +44,7 @@ THREE_NAMES = {
     "b": {"qualify4": "0390_di_b3q1", "qualify8": "0390_di_b3q2", "train": "0390_di_b3"},
 }
 THREE_HOURS = {"probe": 6, "a": 24, "b": 24}
+DUAL_TRAIN_NAME = "0390_di_a2r"
 
 
 def three_spot(plan):
@@ -72,15 +73,22 @@ def _three_allocation(request):
     if reserved:
         check(arm in ("a", "b") and stage == "train" and request.get("fast_validation") is True,
               "Reserved requires fast-validation Direct A/B training")
+    if request.get("dual_training"):
+        from .scale_rollout import dual_training_start
+        check(reserved and arm == "a" and dual_training_start(start),
+              "Two-node training requires a Direct A Reserved checkpoint at step 55 or later")
+        nodes, name = 2, DUAL_TRAIN_NAME
+    else:
+        nodes, name = 3, THREE_NAMES[arm][stage] + ("r" if reserved else "")
     check((request["queue"] == "spot" or reserved) and not request.get("flex") and not request.get("preflight_race")
-          and request.get("job_name") == THREE_NAMES[arm][stage] + ("r" if reserved else "")
-          and type(request.get("nodes")) is int and request["nodes"] == 3
+          and request.get("job_name") == name
+          and type(request.get("nodes")) is int and request["nodes"] == nodes
           and type(request.get("hours")) is int and request["hours"] == THREE_HOURS[arm]
           and isinstance(request.get("folder"), str)
           and ".." not in Path(request["folder"]).parts
           and Path(request["folder"]).parent == Path(request["root"]) / "attempts",
-          "unbound three-node request")
-    return 3, THREE_HOURS[arm]
+          "unbound Direct campaign request")
+    return nodes, THREE_HOURS[arm]
 
 
 def nodes_for_arm(arm):
@@ -105,6 +113,10 @@ def job_name(arm, stage, nodes):
 
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
+    if "dual_training" in request:
+        check(request["dual_training"] is True and three_spot(request)
+              and not request.get("dual_recovery") and not request.get("validation_only"),
+              "Conflicting two-node production request")
     if request.get("dual_recovery"):
         from .dual_recovery import check_request
         check_request(request)

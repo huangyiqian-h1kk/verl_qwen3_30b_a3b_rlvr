@@ -33,6 +33,11 @@ def _fenced(root, state_dir):
 def _slot(root, job, queue):
     f = Path(job["folder"])
     script = f / "stage.pbs"
+    dual = job.get("dual_training", False)
+    if dual:
+        from . import dual_gate
+        check(dual is True and queue == "reserved" and root.name == "a"
+              and job.get("qualification_sha") == dual_gate.require(), "Unqualified dual source")
     check(
         root.name in ("a", "b")
         and root.parent.name == vh.THREE_PREFIX + vh.SOURCE
@@ -41,7 +46,7 @@ def _slot(root, job, queue):
         and f.resolve(strict=True) == f
         and pbs.ID.fullmatch(job["id"])
         and job["queue"] == queue
-        and job["name"] == vh.THREE_NAMES[root.name]["train"] + ("r" if queue == "reserved" else "")
+        and job["name"] == ("0390_di_a2r" if dual else vh.THREE_NAMES[root.name]["train"] + ("r" if queue == "reserved" else ""))
         and read(f / "submitted.json")["id"] == job["id"]
         and not script.is_symlink()
         and job["script_sha"] == sha(script)
@@ -82,7 +87,8 @@ def _request(root, job, f):
         and req["plan_sha"] == sha(root / "plan.json")
         and req["root"] == str(root)
         and req["folder"] == str(f)
-        and req["nodes"] == 3
+        and req.get("dual_training", False) is job.get("dual_training", False)
+        and req["nodes"] == (2 if job.get("dual_training") else 3)
         and req["stage"] == "train"
         and req["limit"] == 200
         and req["fast_validation"] is True
@@ -257,7 +263,7 @@ def advance(root, client, source_job, successor, state_dir):
                 not (f / "worker_error.json").exists()
                 and all(
                     (read(f / f"{kind}_{i}.json") or {}).get("status") != "FAIL"
-                    for i in range(3)
+                    for i in range(2 if job.get("dual_training") else 3)
                     for kind in ("gpu_node", "cuda_runtime")
                 )
                 and (not result or result.get("identity") == plan["identity"]),

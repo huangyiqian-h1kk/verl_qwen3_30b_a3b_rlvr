@@ -1,8 +1,8 @@
-"""Direct probes, isolated dual recovery and three-node training with one 8-rank actor.
+"""Direct probes, isolated recovery and training with one 8-rank actor.
 
 Every node hosts two TP4 student engines. The teacher and optional reward pools
 reuse their GPUs only after all rollout engines have acknowledged sleep. In the
-dual diagnostic the actor itself computes REINFORCE, before the MOPD backward.
+two-node layout the actor itself computes REINFORCE before the MOPD backward.
 """
 import json
 import math
@@ -16,7 +16,8 @@ from d3_verl import topology as joint
 from d4_mopd import DOMAINS, phase_runtime as phase
 from d4_mopd.phase_runtime import _need
 from d4_teachers.common import read
-from .scale_rollout import BATCH, CONCURRENCY, VALIDATION_BATCH, VALIDATION_BATCHES, WINDOW, SlotRouter
+from .scale_rollout import (BATCH, CONCURRENCY, VALIDATION_BATCH, VALIDATION_BATCHES, WINDOW,
+                            SlotRouter, dual_training_start)
 
 POOLS = ("global_pool", "teacher_pool", "reward_pool", "extra_pool")
 AGENT = __name__ + ".ScaleAgentLoopManager"
@@ -38,19 +39,28 @@ def validate_config(config):
     c = config.mopd
     nodes = c.scale_nodes
     roll = config.actor_rollout_ref.rollout
-    dual = c.get("dual_recovery", False)
-    _need(type(dual) is bool and type(nodes) is int and (nodes == 2 if dual else nodes in (3, 4))
+    recovery = c.get("dual_recovery", False)
+    dual_training = c.get("dual_training", False)
+    _need(type(recovery) is bool and type(dual_training) is bool and not (recovery and dual_training),
+          "Conflicting two-node modes")
+    dual = recovery or dual_training
+    _need(type(nodes) is int and (nodes == 2 if dual else nodes in (3, 4))
           and roll.agent.agent_loop_manager_class == AGENT
           and roll.checkpoint_manager_class == CHECKPOINT, "Invalid scale managers")
     start, limit = c.segment_start, c.segment_limit
     replay = c.get("validation_only", False)
     fast = c.get("fast_validation", False)
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
-    if dual:
+    if recovery:
         _need(fast and not c.get("three_spot") and c.direct_arm == "a" and (start, limit) == (55, 56)
               and config.trainer.val_before_train
               and not config.trainer.val_only and not roll.disable_log_stats,
               "Two-node scale layout is restricted to the A55 recovery test")
+    elif dual_training:
+        _need(fast and c.get("three_spot", False) is False and c.direct_arm == "a"
+              and dual_training_start(start) and type(limit) is int and limit == 200
+              and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
+              "Unsafe Direct A two-node training segment")
     elif fast:
         _need(c.get("three_spot") and c.direct_arm in ("a", "b") and 8 <= start <= limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
@@ -264,7 +274,8 @@ def _load_adapters():
                 SlotRouter).remote(self.server_handles, c.segment_start, _resume_means(c),
                                    validation_batch=self.config.data.val_batch_size,
                                    fast_validation=c.get("fast_validation", False),
-                                   dual_recovery=c.get("dual_recovery", False))
+                                   dual_recovery=c.get("dual_recovery", False),
+                                   dual_training=c.get("dual_training", False))
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -301,13 +312,14 @@ def _load_adapters():
             validation = bool(prompts.meta_info.get("validate", False))
             replay = getattr(self, "validation_only", False)
             fast = getattr(self, "fast_validation", False)
-            dual = getattr(self, "dual_recovery", False)
+            recovery = getattr(self, "dual_recovery", False)
+            dual = recovery or getattr(self, "dual_training", False)
             _need(not replay or validation, "No training draws during replay")
             size = (1024 if replay or fast else VALIDATION_BATCH) if validation else BATCH
             _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
                   and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
                   and (not validation or (runtime.checkpoint.nodes == (2 if dual else 3) and runtime.checkpoint.limit != 2
-                                          and (step == 55 if dual else step % 10 == 0))), "Wrong draw or stale student")
+                                          and (step == 55 if recovery else step % 10 == 0))), "Wrong draw or stale student")
             if "priority" in prompts.non_tensor_batch:
                 _need(list(prompts.non_tensor_batch["priority"]) == list(range(size)), "Unexpected priority")
 
@@ -372,6 +384,7 @@ def _bind(trainer, observer=None):
     agent.validation_only = trainer.config.mopd.get("validation_only", False)
     agent.fast_validation = trainer.config.mopd.get("fast_validation", False)
     agent.dual_recovery = trainer.config.mopd.get("dual_recovery", False)
+    agent.dual_training = trainer.config.mopd.get("dual_training", False)
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
     if observer is not None:
@@ -432,7 +445,7 @@ def install():
 
 
 def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False,
-                 fast_validation=False, dual_recovery=False):
+                 fast_validation=False, dual_recovery=False, dual_training=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
@@ -443,10 +456,15 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
     val_size = 1024 if replay or fast_validation else VALIDATION_BATCH
     if replay:
         _need(training and start == end == last == 10, "Replay must have no update")
-    _need(type(dual_recovery) is bool, "Invalid recovery flag")
+    _need(type(dual_recovery) is bool and type(dual_training) is bool and not (dual_recovery and dual_training),
+          "Conflicting two-node traces")
     if dual_recovery:
         _need(training and fast_validation and nodes == 2 and (start, end, last) == (55, 56, 56),
               "Missing or unexpected dual recovery segment")
+    elif dual_training:
+        _need(training and fast_validation and nodes == 2 and dual_training_start(start)
+              and start <= last <= end <= 200 and last in (end, end-1),
+              "Unexpected two-node training segment")
     elif training:
         _need(nodes == 3 and 0 <= start <= last <= end <= 200 and last in (end, end-1),
               "Unexpected training segment")
@@ -464,8 +482,8 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
           placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
           "Changed rollout placement")
     rewards = [e for e in verified if e["stage"] == "reward_replica"]
-    if dual_recovery:
-        _need(not rewards, "Separate reward replica forbidden in dual recovery")
+    if dual_recovery or dual_training:
+        _need(not rewards, "Separate reward replica forbidden on two nodes")
     else:
         _need(len(rewards) == 1 and len(rewards[0]["devices"]) == 8 and
               {tuple(d) for d in rewards[0]["devices"]} == set(fields["student_devices"][16:24]),

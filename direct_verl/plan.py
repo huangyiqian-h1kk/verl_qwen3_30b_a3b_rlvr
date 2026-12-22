@@ -59,7 +59,7 @@ def layouts(arm):
 
 
 def request_nodes(req):
-    if req.get("dual_recovery"):
+    if req.get("dual_recovery") or "dual_training" in req:
         return allocation(req)[0]
     if req.get("validation_only"):
         from .val_replay import check_request
@@ -121,19 +121,19 @@ def _single(m, req):
 
 def compose(m, req):
     dual = req.get("dual_recovery", False)
+    dual_training = req.get("dual_training", False)
     need(type(dual) is bool, "Invalid diagnostic marker")
-    if dual:
-        allocation(req)
     fast = req.get("fast_validation", False)
-    need(type(fast) is bool and (not fast or dual or (
+    need(type(fast) is bool and (not fast or dual or dual_training or (
         not req.get("validation_only") and three_spot(req) and req.get("nodes") == 3
         and req["arm"] in ("a", "b") and req.get("stage") == "train" and req.get("limit") == 200
         and type(req.get("start")) is int
         and (req["start"] == 8 or 10 <= req["start"] <= 200 and req["start"] % 5 == 0))),
-        "Fast validation requires a three-node Direct A/B training segment")
+        "Fast validation requires a bound Direct A/B training segment")
     # The single-node diagnostic replays the very same probe draws. Its PBS
     # identity, run directory and receipts remain independent of the joint run.
-    c = _single(m, req) if request_nodes(req) == 1 else joint.compose(m, req)
+    nodes = request_nodes(req)
+    c = _single(m, req) if nodes == 1 else joint.compose(m, req)
     arm = "probe" if req["arm"] in PROBES else req["arm"]
     c.mopd.arm = "direct_" + arm
     c.trainer.experiment_name = "direct_" + req["arm"]
@@ -167,7 +167,9 @@ def compose(m, req):
         scale_topology.configure(c, 2)
     elif three_spot(req):
         from . import scale_topology
-        c.mopd.three_spot = True
+        c.mopd.three_spot = not dual_training
+        if dual_training:
+            c.mopd.dual_training = True
         if fast:
             c.mopd.fast_validation = True
         if arm == "probe":
@@ -175,7 +177,7 @@ def compose(m, req):
         else:
             need(math.isfinite(req["tau"]) and req["tau"] > 0 and req.get("probe_result_sha"),
                  "The training layout requires the measured probe binding")
-        scale_topology.configure(c, 3)
+        scale_topology.configure(c, nodes)
     elif req["arm"] in SCALE:
         from . import scale_topology
         need((req["start"], req["limit"], req["tau"]) == (0, 2, None), "Scale diagnostics require two fresh steps")

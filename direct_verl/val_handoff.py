@@ -90,7 +90,7 @@ def _progress(root, req, checkpoint):
     sync = read(folder / f"sync_{step}.json")
     val = read(root / "validation" / f"step_{step//10*10}.json")
     check(step <= 200 and checkpoint == max(req["start"], step//5*5)
-          and sync and sync["status"] == "PASS" and sync["step"] == step and sync["replicas"] == 6
+          and sync and sync["status"] == "PASS" and sync["step"] == step and sync["replicas"] == (4 if req.get("dual_training") else 6)
           and sync["identity"] == req["identity"], "Unverified sync or save")
     phase = events[-1]["stage"]
     details = dict(completed=step, next_save=(step//5+1)*5, generation_utc=events[-1]["utc"], phase=phase)

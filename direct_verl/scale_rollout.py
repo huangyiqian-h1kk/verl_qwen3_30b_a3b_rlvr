@@ -20,22 +20,34 @@ WINDOW = 16 + 4
 CONCURRENCY = 2 * BATCH + 16
 
 
+def dual_training_start(step):
+    """Two-node production may resume at Direct A's step-55 save or later."""
+    return type(step) is int and 55 <= step <= 200 and step % 5 == 0
+
+
 class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
     def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH, fast_validation=False,
-                 *, dual_recovery=False):
+                 *, dual_recovery=False, dual_training=False):
         _need(validation_batch in (VALIDATION_BATCH, 1024), "Unsupported validation window")
         self.validation_batch = validation_batch
         self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
-        # The four-server variant is confined to one isolated validation/update.
-        _need(type(dual_recovery) is bool and (len(self.servers) == 4 and start == 55 and fast_validation
-              if dual_recovery else len(self.servers) in (6, 8)), "Unexpected rollout fleet")
+        _need(type(dual_recovery) is bool and type(dual_training) is bool
+              and not (dual_recovery and dual_training), "Conflicting dual rollout modes")
+        if dual_recovery or dual_training:
+            _need(len(self.servers) == 4 and fast_validation
+                  and (start == 55 if dual_recovery else dual_training_start(start)),
+                  "Unexpected two-node rollout fleet or starting step")
+        else:
+            _need(len(self.servers) in (6, 8), "Unexpected rollout fleet")
         self.dual_recovery = dual_recovery
+        self.dual_training = dual_training
+        self.start = start
         # A standalone 1024-prompt replay must still reject any training draw.
         _need(type(fast_validation) is bool and
-              (not fast_validation or (validation_batch == 1024 and (dual_recovery or len(self.servers) == 6))),
+              (not fast_validation or (validation_batch == 1024 and len(self.servers) in (4, 6))),
               "Invalid live validation window")
         self.fast_validation = fast_validation
         _need(type(start) is int and 0 <= start <= 200 and
@@ -54,11 +66,16 @@ class SlotRouter:
             _need(version == 55 and (validation or self.validation_batches == 1),
                   "Expected fresh validation at 55 followed by a single update at 56")
         if validation:
-            _need((step == 55 if self.dual_recovery else step % 10 == 0) and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
+            _need((step == 55 if self.dual_recovery else step % 10 == 0)
+                  and len(domains) == self.validation_batch and set(domains) <= set(DOMAINS)
                   and self.validation_batches < self.validation_rounds, "Unexpected validation draw")
             if self.fast_validation:
                 _need(Counter(domains) == dict.fromkeys(DOMAINS, 256), "Wrong validation domain counts")
         else:
+            # Only the initial version may reuse an existing validation. The
+            # trainer checks that receipt before the first training draw.
+            if self.dual_training and version != self.start and version % 10 == 0:
+                _need(self.validation_batches == 1, "Missing scheduled two-node validation")
             _need(step <= 200 and len(domains) == BATCH and set(domains) == set(DOMAINS)
                   and (self.validation_batch == VALIDATION_BATCH or self.fast_validation)
                   and self.validation_batches in (0, self.validation_rounds), "Incomplete Direct draw or validation")

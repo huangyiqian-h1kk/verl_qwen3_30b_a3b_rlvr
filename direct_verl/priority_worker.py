@@ -77,7 +77,7 @@ def authorized(a):
     return receipt
 
 
-def info(a, folder):
+def info(a, folder, *, dual=False):
     check(
         a in ("a", "b")
         and folder.parent == ROOT / a / "attempts"
@@ -86,10 +86,16 @@ def info(a, folder):
         and all(c in "0123456789abcdef" for c in folder.name),
         "Wrong Reserved attempt",
     )
+    extra = {}
+    if dual:
+        from . import dual_gate
+        check(a == "a", "Direct B is three-node only")
+        extra = dict(dual_training=True, qualification_sha=dual_gate.require())
     return dict(
+        **extra,
         arm=a,
         queue="reserved",
-        name=cw.THREE_NAMES[a]["train"] + "r",
+        name=cw.DUAL_TRAIN_NAME if dual else cw.THREE_NAMES[a]["train"] + "r",
         folder=str(folder),
         execution=str(EXEC / a),
         revision=REV,
@@ -117,7 +123,7 @@ def render(i):
             "#PBS -P " + pbs.PROJECT,
             "#PBS -q " + pbs.QUEUES["reserved"],
             "#PBS -v RTYPE=rt_HF",
-            "#PBS -l select=3",
+            "#PBS -l select=2" if i.get("dual_training") else "#PBS -l select=3",
             "#PBS -l walltime=24:00:00",
             "#PBS -N " + i["name"],
             "#PBS -r n",
@@ -143,7 +149,7 @@ def bound(a, job):
         slot = vc.slot(BASE / a, f)
         body = vc.render(slot)
     else:
-        slot = info(a, f)
+        slot = info(a, f, dual=job.get("dual_training", False))
         body = render(slot)
     check(
         (f / "stage.pbs").read_text() == body
@@ -166,6 +172,7 @@ def verify_grant(req):
         and job["id"] == os.environ["PBS_JOBID"]
         and f == bound(a, job)
         and req["queue"] == "reserved"
+        and req.get("dual_training", False) is job.get("dual_training", False)
         and req["job_name"] == job["name"]
         and not (f / "revoked.json").exists(),
         "Not the Reserved owner",
@@ -187,12 +194,13 @@ def verify_grant(req):
 def reserved(f):
     a = f.parent.parent.name
     authorized(a)
-    i = info(a, f)
+    dual = os.environ["PBS_JOBNAME"] == cw.DUAL_TRAIN_NAME
+    i = info(a, f, dual=dual)
     jid = os.environ["PBS_JOBID"]
     hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
     unique = {h.split(".")[0] for h in hosts}
     check(
-        len(hosts) == len(unique) == 3
+        len(hosts) == len(unique) == (2 if dual else 3)
         and socket.gethostname().split(".")[0] in unique
         and pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
         and os.environ["PBS_JOBNAME"] == i["name"]
@@ -236,7 +244,7 @@ def reserved(f):
         verify_grant(req)
         ve.verify_request(req)
         check(
-            cw.allocation(req) == (3, 24)
+            cw.allocation(req) == ((2 if dual else 3), 24)
             and not active(root / "writer.lock")
             and receipts.latest(root, req) == req["start"],
             "Reserved resume drift",

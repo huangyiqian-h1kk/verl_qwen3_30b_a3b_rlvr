@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import lru_cache
 
 from d3_mopd import pbs
 from d3_mopd.pbs import active, check, event, lock, read, sha, stamp, write
@@ -26,10 +27,35 @@ OP = sha(Path(__file__))
 LOG = BASE / "actions.jsonl"
 
 
+PRIOR = "50b238dbcf56033def2f60dce27c4d0c5b88bedd"
+
+
+@lru_cache(None)
+def previous():
+    # B and both 3-node launchers remain on their original verified release.
+    path = cw.RELEASE.parent / PRIOR
+    check(path.resolve(strict=True) == path and (path / "RELEASE_SHA").read_text().strip() == PRIOR,
+          "Previous controller path changed")
+    name = "_direct_priority_50b238d"
+    spec = importlib.util.spec_from_file_location(name, path / "direct_verl/__init__.py")
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules[name] = pkg
+    spec.loader.exec_module(pkg)
+    old = importlib.import_module(name + ".priority_control")
+    check(old.BASE == BASE and old.ROOT == ROOT and old.REV == PRIOR and old.APPROVAL == APPROVAL,
+          "Mismatched previous campaign")
+    # Both arms share the same 4bfed76 client and current storage policy.
+    old.pw.original = pw.original
+    old.pw.authorized("b")
+    old.pw.authorized("a")
+    return old
+
+
 def metadata():
     return dict(
         operator_sha=OP,
         revision=REV,
+        three_node_revision=PRIOR,
         admission_sha=APPROVAL,
         storage_policy=policy.policy(BASE),
         **cw.process()
@@ -68,7 +94,8 @@ def original_exit(a, state, client):
 
 def check_release(client):
     vc = pw.original()
-    for a in "ab":
+    previous()
+    for a in ("a",):
         rec = pw.authorized(a)
         state = read(BASE / a / "state.json")
         job = state["job"]
@@ -78,13 +105,13 @@ def check_release(client):
         old = vc.val_execution.request(BASE / a, f, step)
         new = ve.request(EXEC / a, f, step)
         pw.same_training(old, new)
-        res = ve.request(EXEC / a, f, step, queue="reserved")
+        res = ve.request(EXEC / a, f, step, queue="reserved", dual_training=True)
         ve.verify_request(res)
         check(
-            res["job_name"] == pw.info(a, f)["name"]
+            res["job_name"] == cw.DUAL_TRAIN_NAME and cw.allocation(res) == (2,24)
             and os.access(pw.LAUNCHER, os.X_OK)
-            and {k: v for k, v in res.items() if k not in ("queue", "job_name")}
-            == {k: v for k, v in new.items() if k not in ("queue", "job_name")},
+            and {k: v for k, v in res.items() if k not in ("queue", "job_name", "nodes", "dual_training")}
+            == {k: v for k, v in new.items() if k not in ("queue", "job_name", "nodes", "dual_training")},
             "Reserved drift",
         )
         print(
@@ -124,7 +151,8 @@ def submit_reserved(a, rs, client, spot):
         rs = dict(rs, folder=str(ROOT / a / "attempts" / uuid.uuid4().hex), status="PENDING")
         write(path, rs)
     f = Path(rs["folder"])
-    info = pw.info(a, f)
+    check(a == "a", "Only A may submit through the dual controller")
+    info = pw.info(a, f, dual=True)
     with lock(peer(a)):
         if not (f / "intent.json").exists():
             write(f / "stage.pbs", pw.render(info))
@@ -182,12 +210,13 @@ def grant_reserved(a, rs, spot, client):
     root = ROOT / a
     with lock(root / "guardian/writer.lock"), lock(root / "writer.lock"):
         step = latest(a)
-        req = ve.request(EXEC / a, f, step, queue="reserved")
+        extra = {"dual_training": True} if job.get("dual_training") else {}
+        req = ve.request(EXEC / a, f, step, queue="reserved", **extra)
         ve.verify_request(req)
         check(
             req["job_name"] == job["name"]
             and req["identity"] == read(root / "plan.json")["identity"]
-            and cw.allocation(req) == (3, 24)
+            and cw.allocation(req) == ((2 if extra else 3), 24)
             and 8 <= step <= 200,
             "Reserved request",
         )
@@ -296,7 +325,7 @@ def run_spot(a, state, client):
     return vc.issue(BASE / a, state, boundary, client)
 
 
-def tick(a, client):
+def tick(a, client, *, qualified=False):
     vc = pw.original()
     ex = BASE / a
     path = ex / "reserved.json"
@@ -393,7 +422,7 @@ def tick(a, client):
     if rs.get("job"):
         return result(state, "Reserved " + rs["status"])
     if ready:
-        return result(run_spot(a, state, client), "SPOT preferred")
+        return result((previous().run_spot if qualified else run_spot)(a, state, client), "SPOT preferred")
     return result(state, "waiting for resources")
 
 
@@ -403,6 +432,9 @@ def stopped():
 
 def watch():
     client = pbs.PBS(BASE / "commands.jsonl")
+    from . import dual_gate
+    dual_gate.require()
+    old = previous()
     policy.vc = pw.original()
     with lock(BASE / "watch.lock"), policy.admission_policy(BASE, ROOT, OP, APPROVAL):
         while not stopped():
@@ -410,7 +442,11 @@ def watch():
             write(BASE / "current_storage_watch.json", metadata())
             for a in "ab":
                 try:
-                    states[a] = tick(a, client)
+                    if a == "a":
+                        dual_gate.rearm(client)
+                        states[a] = tick(a, client, qualified=True)
+                    else:
+                        states[a] = old.tick(a, client)
                 except Exception as exc:
                     event(LOG, "OBSERVATION_ERROR", arm=a, error=repr(exc), revision=REV)
                     states[a] = dict(status="OBSERVATION_ERROR", error=repr(exc))
@@ -421,6 +457,9 @@ def watch():
 
 
 def supervise():
+    from . import dual_gate
+    dual_gate.require()
+    previous()
     args = [sys.executable, "-B", "-E", "-s", "-u", "-m", "direct_verl.priority_control", "watch"]
     with lock(BASE / "supervisor.lock"):
         while not stopped():
@@ -447,6 +486,9 @@ if __name__ == "__main__":
     )
     if sys.argv[1] == "check":
         check_release(pbs.PBS(BASE / "observation.jsonl"))
+    elif sys.argv[1] == "qualify":
+        from .dual_gate import qualify
+        print("Verified terminal A55 qualification", qualify(pbs.PBS(BASE / "observation.jsonl")))
     elif sys.argv[1] == "supervise":
         supervise()
     elif sys.argv[1] == "watch":

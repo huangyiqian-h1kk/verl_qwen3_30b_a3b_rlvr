@@ -127,6 +127,9 @@ def main():
         need(request_nodes(req) == 2, "Wrong dual recovery allocation")
     elif req.get("validation_only"):
         need(request_nodes(req) == 3, "Expected three validation nodes")
+    elif req.get("dual_training"):
+        need(three_spot(req) and req["arm"] == "a" and req["queue"] == "reserved"
+             and request_nodes(req) == 2, "Wrong formal Direct A allocation")
     elif three_spot(req):
         need(request_nodes(req) == 3 and (req["queue"] == "spot" or
              (req["queue"] == "reserved" and req.get("fast_validation") is True)), "Wrong three-node execution")

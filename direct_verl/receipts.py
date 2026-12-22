@@ -12,6 +12,7 @@ from d4_teachers.common import digest, need, read
 from . import PROBES, SCALE
 from .control_worker import three_spot
 from .plan import request_nodes
+from .scale_rollout import dual_training_start
 
 
 def _finite(values):
@@ -115,7 +116,7 @@ def _verify_serial(actor, obs, verifier, rows):
     """Serial training has no third-node transfer or parallel timing metrics."""
     from . import gol_guard
     m = actor["metrics"]
-    required = dict(step=56, probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
+    required = dict(step=obs["step"], probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
     stages = ("direct_reinforce", *("direct_" + d for d in DOMAINS), "direct_restore", "load_optimizer", "adam")
     need(actor.get("probe_tau") is None and all(m.get(k) == v for k, v in required.items())
          and all(math.isfinite(v) for v in m.values()) and m["preclip_norm"] > 0
@@ -126,7 +127,22 @@ def _verify_serial(actor, obs, verifier, rows):
     need(verifier["gol_policy"] == gol_guard.POLICY and verifier["gol_source_sha256"] == gol_guard.SOURCE_SHA
          and verifier["gol_recoveries"] == sum("gol_recovery" in r for r in rows)
          and all(r.get("gol_recovery", gol_guard.POLICY) == gol_guard.POLICY for r in rows),
-         "Wrong Direct training verifier for dual recovery")
+         "Wrong Direct training verifier for two-node update")
+
+
+def _dual_training(req):
+    # A trace may end at an interrupted save boundary. Its original immutable
+    # request still targets step 200 and is checked separately from that prefix.
+    dual = req.get("dual_training", False)
+    need(type(dual) is bool and (not dual or (
+        three_spot(req) and not req.get("dual_recovery") and not req.get("validation_only")
+        and req["arm"] == "a" and req["queue"] == "reserved" and req["stage"] == "train"
+        and req.get("fast_validation") is True and type(req["nodes"]) is int and req["nodes"] == 2
+        and dual_training_start(req["start"]) and type(req["limit"]) is int
+        and req["start"] <= req["limit"] <= 200
+        and type(req["tau"]) in (float, int) and 0 < req["tau"] < math.inf)),
+        "Wrong Direct A two-node training request")
+    return dual
 
 
 def check_update(folder, req, step, previous):
@@ -149,9 +165,13 @@ def check_update(folder, req, step, previous):
     arm = req["arm"]
     diag = obs["diagnostic"]
     three = three_spot(req)
-    if req.get("dual_recovery"):
+    dual_training = _dual_training(req)
+    if dual_training or req.get("dual_recovery"):
         from . import scale_scoring
-        need(not three and arm == "a" and step == 56, "Wrong dual recovery update")
+        if dual_training:
+            need(req["start"] < step <= req["limit"], "Two-node update outside the training segment")
+        else:
+            need(not three and arm == "a" and step == 56, "Wrong dual recovery update")
         scale_scoring.verify_receipt(folder, step)
         _verify_serial(actor, obs, verifier, rows)
     elif arm in SCALE or three:
@@ -245,7 +265,12 @@ def _verify_single_generation(folder, req, sync_end):
 
 def verify_trace(folder, req, *, sync_end=None):
     start, end = req["start"], req["limit"]
-    if req.get("dual_recovery"):
+    if _dual_training(req):
+        from . import scale_topology
+        need(request_nodes(dict(req, limit=200)) == 2, "Wrong two-node training allocation")
+        scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
+                                    sync_end=sync_end, fast_validation=True, dual_training=True)
+    elif req.get("dual_recovery"):
         from . import scale_topology
         need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "a"
              and req["queue"] == "spot" and request_nodes(req) == 2
@@ -285,6 +310,10 @@ def verify_pass(req):
              handoff_ready(req, result["step"]), "Unverified single-node handoff")
         end = result["step"]
     resume, replay = read(folder / "resume.json"), read(folder / "curriculum_resume.json")
+    if _dual_training(req):
+        need(not handoff and end == 200 and result["start"] == start and not driver.get("dual_recovery")
+             and resume["checkpoint"] == str(root / "checkpoints" / f"global_step_{start}"),
+             "Incomplete two-node production receipt")
     need(result["status"] == "PASS" and result["step"] == driver["step"] == end
          and identity == result["identity"] == resume["identity"] == replay["identity"] == driver["identity"]
          and resume["step"] == replay["step"] == driver["start"] == start

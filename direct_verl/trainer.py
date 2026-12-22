@@ -25,6 +25,7 @@ from . import engine, reward
 from .control import require_save_headroom
 from .receipts import handoff_ready, verify_recovery_validation
 from .sampler import DirectSampler, domain_kl
+from .scale_rollout import dual_training_start
 
 
 class Boundary(Exception):
@@ -33,6 +34,18 @@ class Boundary(Exception):
 
 class Handoff(Exception):
     """The single-node writer finished an update, native save and weight sync."""
+
+
+def _dual_training(c):
+    """Keep the two-node production actor separate from the one-update recovery test."""
+    enabled = c.get("dual_training", False)
+    need(type(enabled) is bool and (not enabled or (
+        c.get("scale_nodes") == 2 and c.direct_arm == "a" and c.arm == "direct_a"
+        and c.get("fast_validation") is True and not c.get("three_spot") and not c.get("dual_recovery")
+        and c.execution_profile == topology.PROFILE and c.direct_tau > 0
+        and dual_training_start(c.segment_start) and c.segment_limit == 200)),
+        "Invalid Direct A two-node training segment")
+    return enabled
 
 
 def _live_successor(folder):
@@ -83,6 +96,8 @@ class Trainer(MOPDTrainer):
             metrics = sync(global_steps)
             need(global_steps == self.global_steps, "Sync step mismatch")
             evidence = {}
+            if _dual_training(c):
+                need(len(self.checkpoint_manager.replicas) == 4, "Expected four live rollout replicas")
             if c.execution_profile == phase_runtime.PROFILE:
                 evidence["versions"] = _single_versions(self.checkpoint_manager, global_steps)
             write(self.folder / f"sync_{global_steps}.json",
@@ -114,6 +129,9 @@ class Trainer(MOPDTrainer):
             # the exact committed state immediately, even for a validation-only retry.
             self.sampler.load_state_dict(proof["sampler"])
             need(self.sampler.cursor == self.global_steps * 2048, "Direct cursor not aligned")
+            if _dual_training(c):
+                need(self.sampler.tau == c.direct_tau and self.sampler.state_dict() == proof["sampler"],
+                     "Dual training did not restore the Direct A curriculum")
             if c.get("dual_recovery"):
                 # The parent disables validation off the regular ten-step cadence.
                 # Only this private diagnostic evaluates its restored A55 weights.
@@ -182,7 +200,7 @@ class Trainer(MOPDTrainer):
         # second draw estimates tau and verifies Adam on identical packings.
         aligned = bool(c.get("three_spot") and c.direct_arm == "probe" and step == 2)
         is_probe = c.direct_arm == "probe" and (not scale or aligned)
-        if scale or dual:
+        if scale or dual or _dual_training(c):
             from . import scale_scoring, scale_reward
             verifier = scale_scoring.attach_rewards(batch, self.tokenizer, c.manifest_path, self.folder, step)
         else:
@@ -241,9 +259,9 @@ class Runner(BaseTaskRunner):
              and (c.direct_arm in ("a", "b")
                   or (c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)),
              "Unregistered Direct execution layout")
-        if dual:
+        if _dual_training(c) or dual:
             from . import scale_topology
-            need(not single and scale_topology.validate_config(config) == 2, "Invalid dual recovery job")
+            need(not single and scale_topology.validate_config(config) == 2, "Invalid two-node Direct job")
             # Both nodes generate and overlap teacher scoring with the CPU
             # verifier. One eight-rank actor runs both backwards in sequence.
             context, workers = scale_topology.install(), engine
