@@ -56,6 +56,7 @@ def metadata():
         operator_sha=OP,
         revision=REV,
         three_node_revision=PRIOR,
+        reserved_root_retry_seconds=1200,
         admission_sha=APPROVAL,
         storage_policy=policy.policy(BASE),
         **cw.process()
@@ -93,6 +94,8 @@ def original_exit(a, state, client):
 
 
 def check_release(client):
+    from . import reserved_policy
+    check(reserved_policy.cooldown.COOLDOWN.total_seconds() == 1200, "Retry delay changed")
     vc = pw.original()
     previous()
     for a in ("a",):
@@ -432,8 +435,7 @@ def stopped():
 
 def watch():
     client = pbs.PBS(BASE / "commands.jsonl")
-    from . import dual_gate
-    dual_gate.require()
+    from . import reserved_policy
     old = previous()
     policy.vc = pw.original()
     with lock(BASE / "watch.lock"), policy.admission_policy(BASE, ROOT, OP, APPROVAL):
@@ -442,11 +444,7 @@ def watch():
             write(BASE / "current_storage_watch.json", metadata())
             for a in "ab":
                 try:
-                    if a == "a":
-                        dual_gate.rearm(client)
-                        states[a] = tick(a, client, qualified=True)
-                    else:
-                        states[a] = old.tick(a, client)
+                    states[a] = reserved_policy.run(sys.modules[__name__], old, a, client)
                 except Exception as exc:
                     event(LOG, "OBSERVATION_ERROR", arm=a, error=repr(exc), revision=REV)
                     states[a] = dict(status="OBSERVATION_ERROR", error=repr(exc))
@@ -457,8 +455,7 @@ def watch():
 
 
 def supervise():
-    from . import dual_gate
-    dual_gate.require()
+    from . import reserved_policy
     previous()
     args = [sys.executable, "-B", "-E", "-s", "-u", "-m", "direct_verl.priority_control", "watch"]
     with lock(BASE / "supervisor.lock"):
