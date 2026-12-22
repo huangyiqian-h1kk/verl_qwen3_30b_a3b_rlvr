@@ -100,7 +100,7 @@ def run(operator, mode, verifier):
 if __name__=='__main__':
     import hashlib
     source=sys.stdin.buffer.read()
-    check(hashlib.sha256(source).hexdigest()=='e9dde1fbd180a2144db30e60ac8bef84392d1a5d7b798b141e5f447bb0423e45','verifier changed')
+    check(hashlib.sha256(source).hexdigest()=='7f8252ee02a1bbcf0f06bb0f6d97f326022666f3f42fd20a986d32ea7a9cbc4c','verifier changed')
     scope={}
     exec(compile(source,'ab_planned_ray_exit.py','exec'),scope)
     run(*sys.argv[1:],scope['_verify'])

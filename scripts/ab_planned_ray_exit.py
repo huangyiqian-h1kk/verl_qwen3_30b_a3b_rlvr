@@ -95,18 +95,51 @@ def _isolated_error(events, intent, start_step):
     return err
 
 
-def _check_log(path):
+_ALLOCATOR = re.compile(
+    r"(?P<worker>\(RewardWorker pid=\d+, ip=[0-9.]+\)) \[rank\d+\]:"
+    r"\[W(?P<at>\d{4} \d\d:\d\d:\d\d)\.\d+ CUDACachingAllocator\.cpp:\d+\] "
+    r"memory allocation failed with OOM on device \d+ while trying to allocate \d+ bytes "
+    r"\(free: \d+, total: \d+\)\."
+)
+
+
+def _check_log(path, first, done):
+    # The allocator may warn and recover inside one reward backward. Require
+    # both a completion from that same worker and a later verified update.
+    pending = {}
+    recovered = []
     with path.open() as stream:
         for line in stream:
+            if pending and "[direct] reward_macro " in line:
+                clean = _ANSI.sub("", line).rstrip()
+                for worker in tuple(pending):
+                    if re.fullmatch(re.escape(worker) + r" \[direct\] reward_macro \d+\.\d+s allocated peak \d+\.\d+ GiB", clean):
+                        recovered.extend(pending.pop(worker))
             if _BAD.search(line):
                 clean = _ANSI.sub("", line).rstrip()
                 if clean.endswith(_RAY_WARNING) and len(_BAD.findall(clean)) == 1:
+                    continue
+                alloc = _ALLOCATOR.fullmatch(clean)
+                if alloc:
+                    pending.setdefault(alloc["worker"], []).append(alloc["at"])
                     continue
                 _need("WARNING:" in clean and "flash_attn.cute (FlashAttention-4)" in clean
                       and len(_BAD.findall(clean)) == 1
                       and re.search(r"Cause: AttributeError: module 'cutlass\.cute\.core' has no attribute "
                                     r"'ThrMma'(?: \[repeated \d+x across cluster\])?$", clean),
                       "independent failure in PBS log")
+    _need(not pending, "unresolved reward allocation failure")
+    if recovered:
+        _need(done > first, "no completed update after allocator warning")
+        f = path.parent
+        start = _time(read(f / f"sync_{first}.json")["at_utc"]).astimezone(_JST)
+        updated = _time(read(f / f"update_{done}.json")["at_utc"]).astimezone(_JST)
+        synced = _time(read(f / f"sync_{done}.json")["at_utc"]).astimezone(_JST)
+        for at in recovered:
+            warned = datetime.strptime(str(updated.year) + at, "%Y%m%d %H:%M:%S").replace(tzinfo=_JST)
+            _need(start <= warned and warned + timedelta(seconds=1) <= updated <= synced,
+                  "no later published update after allocator warning")
+    return recovered
 
 
 def _verify(pc, a, job, successor, f, req, intent, row, trace):
@@ -164,8 +197,9 @@ def _verify(pc, a, job, successor, f, req, intent, row, trace):
           and began < killed + timedelta(seconds=1) and ended >= killed
           and 1 <= (error - killed).total_seconds() <= 15 and 0 <= (closed - error).total_seconds() <= 30,
           "unproven qdel-to-generation-error ordering")
-    _check_log(f / "pbs.log")
-    return dict(deletion=lines, qdel_call=issued["call"], phase_error_utc=err["utc"])
+    recovered = _check_log(f / "pbs.log", first, done)
+    return dict(deletion=lines, qdel_call=issued["call"], phase_error_utc=err["utc"],
+                phase_error_type=err["error_type"], recovered_allocator_warnings=recovered)
 
 
 def reconcile_handoff(pc, a, rs, client, successor):

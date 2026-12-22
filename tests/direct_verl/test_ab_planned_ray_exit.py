@@ -205,3 +205,27 @@ def test_cancelled_generation_still_needs_clean_deletion(planned, case):
         r.events(r.sync, r.start, err)
     assert r.go()["decision"] == "BLOCKED"
     assert not (r.target / "grant.json").exists()
+
+
+@pytest.mark.parametrize("case", ["completed", "wrong_worker", "no_recovery", "late", "bad_update", "fatal", "no_sync"])
+def test_recovered_reward_allocator_warning(planned,case):
+    r = planned
+    warning = ("(RewardWorker pid=480662, ip=10.0.86.21) [rank0]:[W1222 23:36:24.810027374 "
+               "CUDACachingAllocator.cpp:3933] memory allocation failed with OOM on device 0 "
+               "while trying to allocate 1524629504 bytes (free: 294518784, total: 150101688320).")
+    success = "(RewardWorker pid=480662, ip=10.0.86.21) [direct] reward_macro 22.97s allocated peak 62.54 GiB"
+    if case == "late": warning = warning.replace("23:36:24", "23:38:24")
+    if case == "fatal": warning = warning.replace("[W1222","[E1222")
+    if case == "wrong_worker": success = success.replace("480662","480663")
+    if case == "no_recovery": success = ""
+    write(r.f/"pbs.log", warning+"\n"+success+"\n")
+    write(r.f/"update_21.json", dict(step=21, identity=r.arm, at_utc="2026-12-22T14:37:10+00:00",
+                                     verifier=dict(status="PASS"),direct=dict(status="FAIL" if case=="bad_update" else "PASS"),
+                                     optimizer_updates_per_rollout_batch=1))
+    if case != "no_sync":
+        write(r.f/"sync_21.json",dict(read(r.f/"sync_20.json"), step=21,at_utc="2026-12-22T14:37:19+00:00"))
+    write(r.path,dict(read(r.path),completed=21))
+    start=dict(r.start,utc="2026-12-22T14:37:20+00:00")
+    write(r.path,dict(read(r.path),generation_utc=start["utc"]))
+    r.events(r.sync,dict(r.sync,step=21),start,dict(r.error,error_type="CancelledError",error=""))
+    assert r.go()["decision"] == ("READY" if case=="completed" else "BLOCKED")
