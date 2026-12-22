@@ -101,7 +101,10 @@ def main():
     root, folder = Path(req["root"]), Path(req["folder"])
     if req.get("fast_validation"):
         from .val_execution import verify_request
-        from .val_continue import verify_grant
+        if req.get("queue") == "reserved":
+            from .priority_worker import verify_grant
+        else:
+            from .val_continue import verify_grant
         verify_request(req)
         verify_grant(req)
         plan = {}
@@ -119,7 +122,8 @@ def main():
     if req.get("validation_only"):
         need(request_nodes(req) == 3, "Expected three validation nodes")
     elif three_spot(req):
-        need(request_nodes(req) == 3 and req["queue"] == "spot", "Wrong three-node execution")
+        need(request_nodes(req) == 3 and (req["queue"] == "spot" or
+             (req["queue"] == "reserved" and req.get("fast_validation") is True)), "Wrong three-node execution")
     elif req["arm"] not in PROBES:
         from .calibration import eligible
         need(request_nodes(req) in eligible(root.parent), "Requested Direct layout has not passed its GPU probe")

@@ -94,11 +94,12 @@ def _binding(root, execution, p):
                 release=str(plan.RELEASE), sources=plan.sources(), fast_validation=True)
 
 
-def _build(p, binding, folder, start):
+def _build(p, binding, folder, start, *, queue="spot"):
+    need(queue in ("spot", "reserved"), "Unknown fast-validation queue")
     req = dict(p, execution=binding["execution"], revision=binding["revision"], release=binding["release"],
                sources=binding["sources"], plan_sha=binding["plan_sha"], fast_validation=True,
-               folder=str(folder), start=start, queue="spot", stage="train", nodes=3, hours=24, limit=200,
-               job_name=THREE_NAMES[p["arm"]]["train"])
+               folder=str(folder), start=start, queue=queue, stage="train", nodes=3, hours=24, limit=200,
+               job_name=THREE_NAMES[p["arm"]]["train"] + ("r" if queue == "reserved" else ""))
     allocation(req)
     return req
 
@@ -170,7 +171,7 @@ def prepare(root: Path, execution: Path) -> dict:
         return read(path)
 
 
-def request(execution: Path, folder: Path, start: int) -> dict:
+def request(execution: Path, folder: Path, start: int, *, queue="spot") -> dict:
     execution, folder = Path(execution), Path(folder)
     root = plan.RELEASE.parents[1] / "campaigns" / (THREE_PREFIX + SOURCE) / execution.name
     _paths(root, execution)
@@ -185,11 +186,12 @@ def request(execution: Path, folder: Path, start: int) -> dict:
     need(all(record[k] == v for k, v in binding.items()) and record["versions"] == cpu["versions"]
          and record["config"]["original_recipe"] == cpu["configs"]["3n_200"]["recipe"]
          and record["config"]["val_batch_size"] == 1024, "Stale fast-validation CPU receipt")
-    return dict(_build(p, binding, folder, start), execution_sha=file_sha(path))
+    return dict(_build(p, binding, folder, start, queue=queue), execution_sha=file_sha(path))
 
 
 def verify_request(req: dict) -> None:
-    expected = request(Path(req["execution"]), Path(req["folder"]), req["start"])
+    args = (Path(req["execution"]), Path(req["folder"]), req["start"])
+    expected = request(*args, queue="reserved") if req.get("queue") == "reserved" else request(*args)
     need(digest(req) == digest(expected), "Foreign fast-validation request")
 
 

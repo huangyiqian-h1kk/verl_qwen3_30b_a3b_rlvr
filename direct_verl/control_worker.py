@@ -34,8 +34,8 @@ SPOT_HEARTBEAT_GRACE = 300
 ROUTES = {**dict.fromkeys(SCALE, ("reserved",)), "single_probe": ("reserved",), "probe": ("reserved", "spot"),
           "a": ("spot", "reserved"), "b": ("reserved",)}
 
-# This is a standalone campaign. None of its allocations compete with a
-# Reserved copy, nor do they consume the older speed or flex receipts.
+# Keep the original three-node campaign identity for checkpoint continuity.
+# Only fast-validation training may use a separately named Reserved sibling.
 THREE_SCHEMA = "direct-verl-three-spot-v1"
 THREE_PREFIX = "direct_three_spot_"
 THREE_NAMES = {
@@ -68,14 +68,18 @@ def _three_allocation(request):
           (start == first or (stage != "probe" and start == last) or
            (stage == "train" and first < start < last and start % 5 == 0)),
           "invalid three-node SPOT segment")
-    check(request["queue"] == "spot" and not request.get("flex") and not request.get("preflight_race")
-          and request.get("job_name") == THREE_NAMES[arm][stage]
+    reserved = request["queue"] == "reserved"
+    if reserved:
+        check(arm in ("a", "b") and stage == "train" and request.get("fast_validation") is True,
+              "Reserved requires fast-validation Direct A/B training")
+    check((request["queue"] == "spot" or reserved) and not request.get("flex") and not request.get("preflight_race")
+          and request.get("job_name") == THREE_NAMES[arm][stage] + ("r" if reserved else "")
           and type(request.get("nodes")) is int and request["nodes"] == 3
           and type(request.get("hours")) is int and request["hours"] == THREE_HOURS[arm]
           and isinstance(request.get("folder"), str)
           and ".." not in Path(request["folder"]).parts
           and Path(request["folder"]).parent == Path(request["root"]) / "attempts",
-          "unbound three-node SPOT request")
+          "unbound three-node request")
     return 3, THREE_HOURS[arm]
 
 

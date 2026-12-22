@@ -9,7 +9,7 @@ from d4_teachers.common import digest, file_sha, need, now, read, write
 from d4_mopd import DOMAINS, assets, phase_runtime, spec
 from d3_verl import plan as joint, topology
 from . import ARMS, JOINT_ARMS, PROBES, SCALE
-from .control_worker import THREE_SCHEMA, THREE_PREFIX, three_spot
+from .control_worker import THREE_SCHEMA, THREE_PREFIX, allocation, three_spot
 
 RELEASE = Path(__file__).resolve().parents[1]
 RESERVE = {**dict.fromkeys(SCALE, 150_000_000_000), "single_probe": 150_000_000_000, "probe": 150_000_000_000,
@@ -64,6 +64,9 @@ def request_nodes(req):
         check_request(req)
         return 3
     if three_spot(req):
+        if req.get("queue") == "reserved":
+            # Reserved never participates in the probe or qualification paths.
+            return allocation(req)[0]
         nodes = req.get("nodes")
         need(type(nodes) is int and nodes == 3 and req.get("queue", "spot") == "spot",
              "Expected exactly three SPOT nodes")

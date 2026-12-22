@@ -25,6 +25,16 @@ from tempfile import TemporaryFile
 import threading
 import time
 
+if __package__:
+    from . import gol_guard
+else:
+    # The verifier uses python -I and runs this file as a standalone script.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import gol_guard
+    finally:
+        sys.path.pop(0)
+
 
 def _check(ok, message):
     if not ok:
@@ -56,14 +66,18 @@ async def _worker(manifest_path, diagnostics):
                and not original.args and original.keywords == {"diagnostics_dir": str(path.parent / "math_diagnostics")},
                "Frozen math binding changed")
         verifier.math_score = partial(original.func, diagnostics_dir=diagnostics)
+        guard = gol_guard.Guard()
         print("READY", file=stdout, flush=True)
         for line in sys.stdin:
             request = json.loads(line)
             info = request["extra_info"]
             _check(info["split"] == "train" and request["key"]["sample_id"] == info["sample_id"],
                    "Invalid worker payload")
+            guard.prepare(verifier, info, request["ground_truth"])
             result = await verifier.compute_score(data_source=info["domain"], solution_str=info["raw_completion"],
                                                   ground_truth=request["ground_truth"], extra_info=info)
+            if guard.recovered:
+                result = dict(result, gol_recovery=gol_guard.POLICY)
             print(_encode(dict(key=request["key"], result=result)), file=stdout, flush=True)
 
 
@@ -153,8 +167,13 @@ def _record(key, result):
     _check(not (parse or timeout) or score == 0, "Nonzero parse or timeout fallback")
     _check(not timeout or (retries == 2 and not parse and not repaired), "Unexpected timeout fallback")
     _check(not (timeout or repaired or retries) or key["domain"] == "math", "Unexpected math metadata")
-    return dict(key, score=score, parse_error=bool(parse), resolved=not timeout, verifier_timeout=bool(timeout),
-                verifier_repaired=bool(repaired), verifier_retry_count=int(retries))
+    record = dict(key, score=score, parse_error=bool(parse), resolved=not timeout, verifier_timeout=bool(timeout),
+                  verifier_repaired=bool(repaired), verifier_retry_count=int(retries))
+    if "gol_recovery" in result:
+        _check(result["gol_recovery"] == gol_guard.POLICY and key["domain"] == "logic_algorithmic"
+               and key.get("source") == "reasoning_gym" and not parse, "Invalid Game of Life recovery")
+        record["gol_recovery"] = gol_guard.POLICY
+    return record
 
 
 def _rows(path):
@@ -244,6 +263,8 @@ def attach_rewards(batch, tokenizer, manifest_path, folder, step, *, workers=16)
         by_domain[row["domain"]].append(row["score"])
     means = {d: math.fsum(by_domain[d]) / len(by_domain[d]) for d in DOMAINS}
     summary = dict(status="PASS", step=step, rows=len(records), verifier_identity=m["verifier_identity"],
+                   gol_policy=gol_guard.POLICY, gol_source_sha256=gol_guard.SOURCE_SHA,
+                   gol_recoveries=sum("gol_recovery" in r for r in records),
                    records_sha256=digest(records), domain_means=means, macro=math.fsum(means.values()) / 4,
                    parse_errors=sum(r["parse_error"] for r in records),
                    unresolved=sum(r["verifier_timeout"] for r in records),
