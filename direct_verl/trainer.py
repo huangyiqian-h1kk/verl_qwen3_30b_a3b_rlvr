@@ -40,11 +40,12 @@ def _dual_training(c):
     """Keep the two-node production actor separate from the one-update recovery test."""
     enabled = c.get("dual_training", False)
     need(type(enabled) is bool and (not enabled or (
-        c.get("scale_nodes") == 2 and c.direct_arm == "a" and c.arm == "direct_a"
+        c.get("scale_nodes") == 2 and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
         and c.get("fast_validation") is True and not c.get("three_spot") and not c.get("dual_recovery")
-        and c.execution_profile == topology.PROFILE and c.direct_tau > 0
-        and dual_training_start(c.segment_start) and c.segment_limit == 200)),
-        "Invalid Direct A two-node training segment")
+        and c.execution_profile == topology.PROFILE and type(c.direct_tau) in (int, float)
+        and (0 < c.direct_tau < float("inf") if c.direct_arm == "a" else c.direct_tau == 0)
+        and dual_training_start(c.segment_start, c.direct_arm) and c.segment_limit == 200)),
+        "Invalid Direct two-node training segment")
     return enabled
 
 
@@ -131,7 +132,7 @@ class Trainer(MOPDTrainer):
             need(self.sampler.cursor == self.global_steps * 2048, "Direct cursor not aligned")
             if _dual_training(c):
                 need(self.sampler.tau == c.direct_tau and self.sampler.state_dict() == proof["sampler"],
-                     "Dual training did not restore the Direct A curriculum")
+                     "Dual training did not restore the Direct curriculum")
             if c.get("dual_recovery"):
                 # The parent disables validation off the regular ten-step cadence.
                 # Only this private diagnostic evaluates its restored A55 weights.

@@ -20,9 +20,13 @@ WINDOW = 16 + 4
 CONCURRENCY = 2 * BATCH + 16
 
 
-def dual_training_start(step):
-    """Two-node production may resume at Direct A's step-55 save or later."""
-    return type(step) is int and 55 <= step <= 200 and step % 5 == 0
+DUAL_FIRST_STEP = {"a": 55, "b": 80}
+
+
+def dual_training_start(step, arm=None):
+    """Validate the arm at admission. Shared dispatchers only see the step."""
+    first = min(DUAL_FIRST_STEP.values()) if arm is None else DUAL_FIRST_STEP.get(arm)
+    return first is not None and type(step) is int and first <= step <= 200 and step % 5 == 0
 
 
 class SlotRouter:

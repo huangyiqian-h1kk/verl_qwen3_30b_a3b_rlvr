@@ -66,6 +66,14 @@ def test_dual_training_layout_and_resume_boundaries(tmp_path):
         cfg.mopd.direct_arm, cfg.mopd.arm = "b", "direct_b"
         with pytest.raises(Error):
             top.validate_config(cfg)
+        for start in (80, 85, 195, 200):
+            cfg.mopd.segment_start = start
+            cfg.trainer.val_only = start == 200
+            cfg.trainer.val_before_train = start % 10 == 0
+            assert top.validate_config(cfg) == 2
+        cfg.mopd.arm = "direct_a"
+        with pytest.raises(Error):
+            top.validate_config(cfg)
 
 
 def router(**changes):

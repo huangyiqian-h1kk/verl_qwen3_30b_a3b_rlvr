@@ -1,4 +1,4 @@
-"""Direct A/B execute one checked training revision on either three-node allocation.
+"""Direct A/B execute checked training revisions on their granted allocations.
 
 The existing SPOT grant and request describe the original *launcher*. Its node.sh
 reads python.txt only after the standby handshake. Bind a second, independently
@@ -89,13 +89,18 @@ def info(a, folder, *, dual=False):
     extra = {}
     if dual:
         from . import dual_gate
-        check(a == "a", "Direct B is three-node only")
-        extra = dict(dual_training=True, qualification_sha=dual_gate.require())
+        from . import dual_route
+        if dual_route.route(a).exists():
+            extra = dict(dual_training=True, qualification_sha=dual_route.require(a),
+                         **dual_route.dependency(a, folder))
+        else:
+            check(a == "a", "Direct B requires its own dual execution proof")
+            extra = dict(dual_training=True, qualification_sha=dual_gate.require())
     return dict(
         **extra,
         arm=a,
         queue="reserved",
-        name=cw.DUAL_TRAIN_NAME if dual else cw.THREE_NAMES[a]["train"] + "r",
+        name=cw.DUAL_TRAIN_NAMES[a] if dual else cw.THREE_NAMES[a]["train"] + "r",
         folder=str(folder),
         execution=str(EXEC / a),
         revision=REV,
@@ -126,6 +131,7 @@ def render(i):
             "#PBS -l select=2" if i.get("dual_training") else "#PBS -l select=3",
             "#PBS -l walltime=24:00:00",
             "#PBS -N " + i["name"],
+            *(["#PBS -W depend=afterany:" + i["after"]] if i.get("after") else []),
             "#PBS -r n",
             "#PBS -c n",
             "#PBS -j oe",
@@ -194,7 +200,7 @@ def verify_grant(req):
 def reserved(f):
     a = f.parent.parent.name
     authorized(a)
-    dual = os.environ["PBS_JOBNAME"] == cw.DUAL_TRAIN_NAME
+    dual = os.environ["PBS_JOBNAME"] == cw.DUAL_TRAIN_NAMES[a]
     i = info(a, f, dual=dual)
     jid = os.environ["PBS_JOBID"]
     hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))

@@ -45,6 +45,7 @@ THREE_NAMES = {
 }
 THREE_HOURS = {"probe": 6, "a": 24, "b": 24}
 DUAL_TRAIN_NAME = "0390_di_a2r"
+DUAL_TRAIN_NAMES = {"a": DUAL_TRAIN_NAME, "b": "0390_di_b2r"}
 
 
 def three_spot(plan):
@@ -75,9 +76,9 @@ def _three_allocation(request):
               "Reserved requires fast-validation Direct A/B training")
     if request.get("dual_training"):
         from .scale_rollout import dual_training_start
-        check(reserved and arm == "a" and dual_training_start(start),
-              "Two-node training requires a Direct A Reserved checkpoint at step 55 or later")
-        nodes, name = 2, DUAL_TRAIN_NAME
+        check(reserved and arm in DUAL_TRAIN_NAMES and dual_training_start(start, arm),
+              "Two-node Reserved training requires an eligible Direct checkpoint (A55+ or B80+)")
+        nodes, name = 2, DUAL_TRAIN_NAMES[arm]
     else:
         nodes, name = 3, THREE_NAMES[arm][stage] + ("r" if reserved else "")
     check((request["queue"] == "spot" or reserved) and not request.get("flex") and not request.get("preflight_race")

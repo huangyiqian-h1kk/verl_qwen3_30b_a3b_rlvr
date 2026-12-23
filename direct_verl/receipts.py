@@ -133,15 +133,17 @@ def _verify_serial(actor, obs, verifier, rows):
 def _dual_training(req):
     # A trace may end at an interrupted save boundary. Its original immutable
     # request still targets step 200 and is checked separately from that prefix.
+    # Both frozen plans bind the positive probe tau. Direct B's sampler uses
+    # zero instead, checked below on every update including after restore.
     dual = req.get("dual_training", False)
     need(type(dual) is bool and (not dual or (
         three_spot(req) and not req.get("dual_recovery") and not req.get("validation_only")
-        and req["arm"] == "a" and req["queue"] == "reserved" and req["stage"] == "train"
+        and req["arm"] in ("a", "b") and req["queue"] == "reserved" and req["stage"] == "train"
         and req.get("fast_validation") is True and type(req["nodes"]) is int and req["nodes"] == 2
-        and dual_training_start(req["start"]) and type(req["limit"]) is int
+        and dual_training_start(req["start"], req["arm"]) and type(req["limit"]) is int
         and req["start"] <= req["limit"] <= 200
         and type(req["tau"]) in (float, int) and 0 < req["tau"] < math.inf)),
-        "Wrong Direct A two-node training request")
+        "Wrong Direct two-node training request")
     return dual
 
 

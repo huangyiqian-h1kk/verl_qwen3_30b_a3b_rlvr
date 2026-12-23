@@ -1,0 +1,158 @@
+"""Classify a drained Direct A/B two-node Reserved allocation. Never mutate PBS."""
+from pathlib import Path
+import re
+
+from d3_mopd import pbs
+from d3_mopd.pbs import read, sha
+from . import priority_handoff as hand, receipts
+from .reserved_policy import _helper, socket_exit
+from .scale_rollout import dual_training_start
+
+_ray = _helper("ab_planned_ray_exit")
+_need = hand.check
+
+
+def _queued_root(job, row, folder, client):
+    """PBS may omit the exit status when an administrator deletes a queued job."""
+    if (
+        row.get("stime")
+        or row.get("resources_used")
+        or row.get("Exit_status") is not None
+        or any((folder / name).exists() for name in ("boot.json", "standby.json", "owner.json"))
+    ):
+        return False
+    comment = " ".join(str(row.get("comment", "")).split())
+    if re.fullmatch(r"(?:terminated by|Job (?:to be )?deleted at request of) root@[\w.-]+", comment):
+        return True
+    if client is None or re.search(r"terminated by|request of|deleted by", comment, re.I):
+        return False
+    trace = client.command(["tracejob", "-n", "2", job["id"]])
+    headers = re.findall(r"^\s*Job:\s*(\S+)", trace, re.M)
+    removals = [" ".join(line.split()) for line in trace.splitlines() if "deleted at request" in line]
+    return (
+        headers in ([], [job["id"]])
+        and len(removals) == 1
+        and re.fullmatch(
+            r"\d\d/\d\d/\d{4} \d\d:\d\d:\d\d S Job (?:to be )?deleted at request of root@[\w.-]+",
+            removals[0],
+        )
+        is not None
+    )
+
+
+def _rpc_after_kill(job, row, folder, req, events, outcome, result, client):
+    """A closed Ray connection alone is not proof of interruption."""
+    _need(
+        client
+        and result.get("status") == "RUNNING"
+        and outcome
+        and outcome["signals"] == [15]
+        and outcome["rc"] == 1
+        and len(events) >= 2,
+        "Unconfirmed Ray exit",
+    )
+    start, err = events[-2:]
+    done = max(
+        (e["step"] for e in events if e["stage"] == "student_weight_sync" and e["event"] == "FINISH"),
+        default=req["start"],
+    )
+    if err["stage"] == "validation_generation":
+        socket_exit._ray_error(events)
+    else:
+        intent = dict(phase="student_generation", generation_utc=start["utc"], completed=done)
+        _ray._isolated_error(events, intent, req["start"])
+    trace = client.command(["tracejob", "-n", "2", job["id"]])
+    killed, _ = socket_exit._delete_time(row, trace, job["id"])
+    error = socket_exit._time(err["utc"])
+    _need(
+        socket_exit._time(start["utc"]) < killed
+        and 1 <= (error - killed).total_seconds() <= 15
+        and 0 <= (socket_exit._time(outcome["utc"]) - error).total_seconds() <= 30,
+        "Ray failure not attributable to the administrator signal",
+    )
+    _ray._check_log(folder / "pbs.log", req["start"], done)
+
+
+def _classify(a, job, row, client):
+    pbs.validate(job, row)
+    f = Path(job["folder"])
+    root = f.parents[1]
+    _need(
+        a in ("a", "b")
+        and job["arm"] == a == root.name
+        and job["queue"] == "reserved"
+        and job["name"] == f"0390_di_{a}2r"
+        and job["dual_training"] is True
+        and row["job_state"] in pbs.TERMINAL
+        and pbs.nodes_for(row) == 2
+        and f.parent == root / "attempts"
+        and f.resolve(strict=True) == f
+        and sha(f / "stage.pbs") == job["script_sha"]
+        and read(f / "submitted.json")["id"] == job["id"]
+        and read(f / "intent.json")["job"] == {k: v for k, v in job.items() if k != "id"},
+        "Wrong two-node Reserved attempt",
+    )
+    _need(
+        not any((f / k).exists() for k in ("worker_error.json", "revoked.json"))
+        and all(
+            (read(f / f"{k}_{rank}.json") or {}).get("status") != "FAIL"
+            for k in ("gpu_node", "cuda_runtime")
+            for rank in (0, 1)
+        ),
+        "Worker or GPU failure, or revoked attempt",
+    )
+    req = hand._request(root, job, f)
+    if req is None and _queued_root(job, row, f, client):
+        return "EXTERNAL_ROOT"
+    bound = job
+    if req:
+        _need(dual_training_start(req["start"], a), "Invalid recovery step")
+        bound = dict(job, request_sha=sha(f / "request.json"))
+    reason = hand.vh.classify(bound, row, req or read(root / "plan.json"))
+    events = hand.vh._phases(f)
+    errors = [
+        e
+        for e in events
+        if e["event"] in ("ERROR", "FAIL", "FAILED") or e.get("error_type") or e.get("error")
+    ]
+    if reason == "PASS":
+        _need(req and not errors, "Inconsistent completion")
+        receipts.verify_pass(req)
+        return reason
+    _need(
+        reason in ("EXTERNAL_ROOT", "EXTERNAL_WALLTIME")
+        or reason.startswith(("EXTERNAL_pbs_root_sigterm_", "EXTERNAL_pbs_walltime_")),
+        "Unverified or conflicting exit: " + reason,
+    )
+    result, outcome = read(f / "result.json", {}), read(f / "outcome.json")
+    if outcome:
+        _need(
+            outcome["result_sha"] == (sha(f / "result.json") if result else None)
+            and all(sig in (9, 15) for sig in outcome["signals"])
+            and outcome["rc"] in (0, 1, 15, -15, -9, 137, 143),
+            "Unexpected MPI exit",
+        )
+    if errors:
+        _need(
+            req and errors == [events[-1]] and errors[0]["event"] == "ERROR", "Conflicting phase failures"
+        )
+        err = errors[0]
+        kind, message = err["error_type"], err["error"]
+        if kind == "RayTaskError(ActorUnavailableError)":
+            _rpc_after_kill(job, row, f, req, events, outcome, result, client)
+        elif (kind, message) == ("SystemExit", "1"):
+            _need(hand.vh.ray_exit_trace(result), "Unverified SystemExit(1)")
+        else:
+            _need(
+                (kind, message) in (("CancelledError", ""), ("SystemExit", "15")),
+                "Independent phase failure: " + kind,
+            )
+    return "EXTERNAL_WALLTIME" if str(row.get("Exit_status")) == "-29" else "EXTERNAL_ROOT"
+
+
+def terminal(a, job, row, *, client=None):
+    """The caller observes the exact job and waits for both writer locks to drain."""
+    try:
+        return _classify(a, job, row, client)
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError, RuntimeError, OSError) as exc:
+        return "BLOCKED: " + str(exc)

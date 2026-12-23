@@ -57,10 +57,10 @@ def validate_config(config):
               and not config.trainer.val_only and not roll.disable_log_stats,
               "Two-node scale layout is restricted to the A55 recovery test")
     elif dual_training:
-        _need(fast and c.get("three_spot", False) is False and c.direct_arm == "a"
-              and dual_training_start(start) and type(limit) is int and limit == 200
+        _need(fast and c.get("three_spot", False) is False and c.direct_arm in ("a", "b")
+              and dual_training_start(start, c.direct_arm) and type(limit) is int and limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
-              "Unsafe Direct A two-node training segment")
+              "Unsafe Direct two-node training segment")
     elif fast:
         _need(c.get("three_spot") and c.direct_arm in ("a", "b") and 8 <= start <= limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,

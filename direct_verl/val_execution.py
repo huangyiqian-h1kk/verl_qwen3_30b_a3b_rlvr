@@ -11,7 +11,8 @@ import sys
 
 from d4_teachers.common import digest, file_sha, lock, need, now, read, write
 from . import control, plan
-from .control_worker import DUAL_TRAIN_NAME, THREE_NAMES, THREE_PREFIX, THREE_SCHEMA, allocation
+from .control_worker import DUAL_TRAIN_NAMES, THREE_NAMES, THREE_PREFIX, THREE_SCHEMA, allocation
+from .scale_rollout import DUAL_FIRST_STEP
 from .val_replay import SOURCE
 
 SCHEMA = "direct-fast-validation-execution-v1"
@@ -102,7 +103,7 @@ def _build(p, binding, folder, start, *, queue="spot", dual_training=False):
                folder=str(folder), start=start, queue=queue, stage="train", nodes=3, hours=24, limit=200,
                job_name=THREE_NAMES[p["arm"]]["train"] + ("r" if queue == "reserved" else ""))
     if dual_training:
-        req.update(dual_training=True, nodes=2, job_name=DUAL_TRAIN_NAME)
+        req.update(dual_training=True, nodes=2, job_name=DUAL_TRAIN_NAMES[p["arm"]])
     allocation(req)
     return req
 
@@ -132,7 +133,7 @@ def _native(m, req, cpu):
         # Same CPU placeholder basename keeps the NCCL group identical. The
         # Reserved validator requires even a dry run to live under attempts/.
         expected["trainer"]["validation_data_dir"] = str(root / "attempts/cpu_config_3n_200/validation_generations")
-        expected["mopd"].update(three_spot=False, dual_training=True, scale_nodes=2, segment_start=55)
+        expected["mopd"].update(three_spot=False, dual_training=True, scale_nodes=2, segment_start=DUAL_FIRST_STEP[req["arm"]])
     with scale_topology.install():
         cfg = plan.compose(m, req)
         checks = validate_native_config(cfg)
@@ -152,7 +153,7 @@ def _check_dual_config(config, dual):
          and dual == dict(config, nodes=2, student_replicas=4, config_digest=dual["config_digest"])
          and (config.get("nodes"), config.get("student_replicas"), config.get("train_batch_size"),
               config.get("context"), config.get("rollouts"), config.get("val_batch_size")) ==
-             (3, 6, 2048, 65536, 1, 1024), "Missing or inconsistent Direct A two-node CPU proof")
+             (3, 6, 2048, 65536, 1, 1024), "Missing or inconsistent Direct two-node CPU proof")
 
 
 def _preflight(root, p, cpu, binding):
@@ -172,12 +173,11 @@ def _preflight(root, p, cpu, binding):
     # Preserve the original CPU config placeholder, never used as a job.
     req["folder"] = str(root / "cpu_config_3n_200")
     checks = _native(m, req, cpu)
-    if p["arm"] == "a":
-        dual = _build(p, binding, root / "attempts" / "cpu_config_3n_200", 55,
-                      queue="reserved", dual_training=True)
-        proof = _native(m, dual, cpu)
-        _check_dual_config(checks, proof)
-        checks["dual_config"] = proof
+    dual = _build(p, binding, root / "attempts" / "cpu_config_3n_200", DUAL_FIRST_STEP[p["arm"]],
+                  queue="reserved", dual_training=True)
+    proof = _native(m, dual, cpu)
+    _check_dual_config(checks, proof)
+    checks["dual_config"] = proof
     need(compiler_runtime()[1] == runtime, "Compiler runtime changed during preflight")
     return checks
 
