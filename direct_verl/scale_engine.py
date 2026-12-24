@@ -28,18 +28,20 @@ def check(value, message):
         raise RuntimeError("Direct scale: " + message)
 
 
-def verify_metrics(metrics, step, *, training=False):
+def verify_metrics(metrics, step, *, training=False, dual_recovery=False):
     """Require real, concurrent backwards and exactly one trainer step."""
-    check(type(training) is bool and type(step) is int and 1 <= step <= (200 if training else 2)
+    check(type(training) is bool and type(dual_recovery) is bool and type(step) is int
+          and ((not training and step == 56) if dual_recovery else 1 <= step <= (200 if training else 2))
           and all(isinstance(x, (float, int)) and math.isfinite(x) for x in metrics.values()),
           "invalid scale step or nonfinite metrics")
-    reference = not training and step == 1
+    reference = dual_recovery or (not training and step == 1)
     required = dict(step=step, world_size=8, probe=0, verified=1, scale_transport_verified=1,
                     optimizer_steps=1, scheduler_steps=1, scale_reward_world=8,
                     scale_reward_optimizer_steps=0, scale_reward_scheduler_steps=0,
                     scale_weight_step=step-1, scale_baseline=int(reference))
     check(all(metrics.get(k) == v for k, v in required.items()), "incomplete scale receipt")
     check(metrics.get("scale_training", 0) == int(training), "wrong training mode")
+    check(metrics.get("scale_dual_recovery", 0) == int(dual_recovery), "wrong recovery mode")
     check(all(metrics.get("scale_" + k, 0) > 0 for k in (
         "weight_bytes", "reward_bytes", "sync_seconds", "receive_seconds",
         "reward_seconds", "mopd_seconds", "overlap_seconds", "reward_peak_gib")),
@@ -49,20 +51,28 @@ def verify_metrics(metrics, step, *, training=False):
               metrics["scale_reward_seconds"], metrics["scale_mopd_seconds"]) + .001,
           "incorrect reward size or timing")
     counts = [metrics.get("prompts_" + d, -1) for d in DOMAINS]
-    if training:
+    if training or dual_recovery:
         # The trainer checks exact quotas against the live A/B sampler.
         check(all(n >= 4 and int(n) == n for n in counts) and sum(counts) == 2048,
               "wrong training batch")
-        check(not any(k.startswith(("packing_", "pack_", "serial_", "aligned_")) for k in metrics),
-              "training executed calibration controls")
+        if dual_recovery:
+            check(metrics.get("serial_reinforce_seconds", 0) > 0 and
+                  all(metrics.get("serial_" + d + "_seconds", 0) > 0 for d in DOMAINS)
+                  and metrics.get("scale_comparison_seconds", 0) > 0
+                  and not any(k.startswith(("packing_", "pack_", "aligned_")) for k in metrics),
+                  "missing same-rollout serial comparison or unexpected packing control")
+        else:
+            check(not any(k.startswith(("packing_", "pack_", "serial_", "aligned_")) for k in metrics),
+                  "training executed calibration controls")
     else:
         check(counts == ([512]*4 if step == 1 else [939, 475, 369, 265]), "wrong scale batch")
     check(all("influence_" + d in metrics for d in DOMAINS), "missing influence")
-    if reference:
+    if reference and not dual_recovery:
         delta = metrics.get("packing_merged_relative", -1)
         tolerance = metrics.get("packing_tolerance", -1)
         check(.025 <= tolerance <= .1 and 0 <= delta <= tolerance,
               f"packed native vs merged error {delta}, tolerance {tolerance}")
+    if reference:
         check(metrics.get("scale_reference_seconds", 0) > 0 and all(
             0 <= metrics.get(key, -1) <= value for key, value in LIMITS.items()),
             "serial and parallel Direct disagree")

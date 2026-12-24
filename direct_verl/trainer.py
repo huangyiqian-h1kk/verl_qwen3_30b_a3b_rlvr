@@ -83,7 +83,10 @@ class Trainer(MOPDTrainer):
         super().init_workers()
         c = self.config.mopd
         self.folder = Path(c.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
-        if c.get("scale_nodes") in (3, 4):
+        if c.get("dual_recovery"):
+            from . import dual_forward
+            dual_forward.install(self)
+        if c.get("scale_nodes") in (3, 4) or c.get("dual_recovery"):
             from . import scale_reward
             scale_reward.init_replica(self)
         self.sampler = self.train_dataloader.sampler
@@ -214,7 +217,7 @@ class Trainer(MOPDTrainer):
         need((batch.batch["token_level_rewards"] == 0).all().item(), "Leaked verifier into MOPD loss")
         started = time.monotonic()
         with self.phase_runtime.recorder.stage("student_update", step=step):
-            result = (scale_reward.update(self, batch) if scale and not aligned
+            result = (scale_reward.update(self, batch) if (scale or dual) and not aligned
                       else RayPPOTrainer._update_actor(self, batch))
         metrics = plain(result.meta_info["metrics"])
         checked = {k: v for k, v in metrics.items() if "grad_norm" in k or "distillation/loss" in k}
@@ -263,9 +266,9 @@ class Runner(BaseTaskRunner):
         if _dual_training(c) or dual:
             from . import scale_topology
             need(not single and scale_topology.validate_config(config) == 2, "Invalid two-node Direct job")
-            # Both nodes generate and overlap teacher scoring with the CPU
-            # verifier. One eight-rank actor runs both backwards in sequence.
-            context, workers = scale_topology.install(), engine
+            # Only the independent A55 experiment shares node two with a reward replica.
+            from . import scale_reward
+            context, workers = scale_topology.install(), scale_reward if dual else engine
         elif c.get("scale_nodes") is not None:
             from . import scale_reward, scale_topology
             need(not single and (c.scale_nodes == 3 if c.get("three_spot")

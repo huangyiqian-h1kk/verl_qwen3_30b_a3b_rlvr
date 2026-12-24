@@ -46,6 +46,7 @@ def test_dual_resource_map_and_segment(tmp_path):
         rpm = phase.shared_resource_pool_manager(cfg, {Role.ActorRollout: "", Role.TeacherModel: ""})
         assert rpm.resource_pool_spec == {"global_pool": [8], "teacher_pool": [8]}
         assert rpm.get_n_gpus() == 16
+        assert rpm.max_colocate_count == 3
         for key, value in [("mopd.dual_recovery", False), ("mopd.three_spot", True),
                            ("mopd.scale_nodes", 3), ("mopd.segment_limit", 200), ("mopd.segment_start", 45),
                            ("mopd.fast_validation", False), ("trainer.val_only", True),
@@ -87,8 +88,11 @@ def test_dynamic_validation_then_one_update(tmp_path):
     folder = tmp_path / "attempts" / "test"
     router = SlotRouter(range(4), 55, MEANS, validation_batch=1024, fast_validation=True, dual_recovery=True)
     devices = [(str(i // 8), str(i % 8)) for i in range(16)]
+    workers = [dict(rank=i, buffers=2, threads=1, reserved_gib=.3) for i in range(8)]
     events = [dict(event="VERIFIED", stage="joint_placement", nodes=2,
-                   auxiliary_ranks=[2]*4+[3]*4, **top.check_placement(devices, devices[8:], 2))]
+                   auxiliary_ranks=[2]*4+[3]*4, **top.check_placement(devices, devices[8:], 2, dual_recovery=True)),
+              dict(event="VERIFIED", stage="reward_replica", devices=devices[8:]),
+              dict(event="VERIFIED", stage="shared_reward_idle", step=55, workers=workers)]
 
     def sync(step):
         write(folder / f"sync_{step}.json", dict(identity="test", status="PASS", step=step, replicas=4))
@@ -126,6 +130,10 @@ def test_dynamic_validation_then_one_update(tmp_path):
             router.begin(57, 56, list(DOMAINS)*512)
         write(folder / "update_56.json", dict(identity="test", step=56, domains={
             d: dict(prompts=512, response_tokens=3*512) for d in DOMAINS}))
+        events.extend(dict(event="FINISH", stage=stage) for stage in
+                      ("student_sleep", "teachers_wake", "teachers_sleep"))
+        events.append(dict(event="VERIFIED", stage="shared_reward_ready", step=56))
+        events.append(dict(event="VERIFIED", stage="shared_reward_idle", step=56, workers=workers))
         sync(56)
 
     asyncio.run(asyncio.wait_for(run(), 15))
@@ -140,7 +148,11 @@ def test_dynamic_validation_then_one_update(tmp_path):
         with pytest.raises(Error):
             verify(events, **bad)
     write(tmp_path / "validation" / "step_55.json", dict(identity="test", status="PASS", step=55, split="validation"))
-    for bad in [events[:-1], events[:2]+events[3:], events+[dict(event="VERIFIED", stage="reward_replica")],
+    for bad in [events[:-1], events[:2]+events[3:], events[:4]+events[5:],
+                [events[0], dict(events[1], devices=devices[:8]), *events[2:]],
+                events[:-4]+[events[-3], events[-4]]+events[-2:],
+                events[:-2]+[dict(events[-2], workers=workers[:-1]), events[-1]],
+                events+[dict(event="VERIFIED", stage="reward_replica")],
                 events[:-1]+[dict(events[-1], versions=[[i, 55] for i in range(4)])]]:
         with pytest.raises(Error):
             verify(bad)

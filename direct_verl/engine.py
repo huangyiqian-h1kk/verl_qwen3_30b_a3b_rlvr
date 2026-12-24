@@ -265,13 +265,29 @@ class ActorUpdate:
     def _macro(self, data):
         # Separate domain calls keep each packed microbatch homogeneous.
         h = bank(self.shards)
+        timed = getattr(self, "fast2_probe", False)
+        if timed:
+            self.fast2_timings = []
         for d in range(len(DOMAINS)):
+            if timed:
+                torch.cuda.synchronize()
+                start = time.monotonic()
             self._backward(_select(data, data["di_domain"] == d), reinforce_loss)
+            if timed:
+                torch.cuda.synchronize()
+                boundary = time.monotonic()
             for s, local, flat in blocks(self.shards):
                 if d == 0:
                     h[flat].copy_(s.grad[local])
                 else:
                     h[flat].add_(s.grad[local].cpu())
+            if timed:
+                torch.cuda.synchronize()
+                self.fast2_timings.append(dict(
+                    domain=DOMAINS[d], backward_s=boundary-start, host_merge_s=time.monotonic()-boundary,
+                    cpu_threads=torch.get_num_threads(), allocated_gib=torch.cuda.memory_allocated()/GIB,
+                    reserved_gib=torch.cuda.memory_reserved()/GIB,
+                    retries=torch.cuda.memory_stats().get("num_alloc_retries", 0)))
         return h
 
     def _grouped(self, data, counts, tag, *, reward=True):

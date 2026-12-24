@@ -2,7 +2,8 @@
 
 Every node hosts two TP4 student engines. The teacher and optional reward pools
 reuse their GPUs only after all rollout engines have acknowledged sleep. In the
-two-node layout the actor itself computes REINFORCE before the MOPD backward.
+two-node production layout the actor computes REINFORCE before MOPD. The
+isolated A55 replay instead lends the parked teacher pool to REINFORCE.
 """
 import json
 import math
@@ -133,8 +134,9 @@ def check_replicas(actor, replicas, nodes):
           "Hybrid replicas must share actor ranks")
 
 
-def check_placement(student, teachers, nodes):
+def check_placement(student, teachers, nodes, *, dual_recovery=False):
     _need(nodes in (2, 3, 4) and len(student) == nodes * 8, "Incomplete student placement")
+    _need(not dual_recovery or nodes == 2, "Unexpected shared teacher pool")
     proof = joint.check_placement(student[:8], student[8:16], teachers)
     hosts = []
     for i in range(nodes):
@@ -143,7 +145,8 @@ def check_placement(student, teachers, nodes):
         _need(host and host not in hosts and len(set(group)) == 8 and all(h == host for h, _ in group),
               "Student pools must map to distinct eight-GPU nodes")
         hosts.append(host)
-    proof.update(student_devices=student, node_ids=hosts, reward_pool_node=None if nodes == 2 else hosts[2])
+    reward_host = hosts[1] if dual_recovery else (None if nodes == 2 else hosts[2])
+    proof.update(student_devices=student, node_ids=hosts, reward_pool_node=reward_host)
     return proof
 
 
@@ -194,7 +197,8 @@ async def _launch(manager, teachers, pools):
         ranks = await phase.await_all([w.get_replica_rank.remote() for r in fleet[2:] for w in r.workers])
         _need(ranks == [i for i in range(2, nodes*2) for _ in range(4)], "Bad NCCL receiver ranks")
         recorder.event("joint_placement", "VERIFIED", nodes=nodes, auxiliary_ranks=ranks,
-                       **check_placement(loc[:-8], loc[-8:], nodes))
+                       **check_placement(loc[:-8], loc[-8:], nodes,
+                                         dual_recovery=manager.config.mopd.get("dual_recovery", False)))
     manager.rollout_replicas = fleet
     manager.server_handles = [r.server_handle for r in fleet]
     manager.server_addresses = [r.server_address for r in fleet]
@@ -476,13 +480,34 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
     verified = [e for e in events if e["event"] == "VERIFIED"]
     placement, = [e for e in verified if e["stage"] == "joint_placement"]
     fields = check_placement([tuple(i) for i in placement["student_devices"]],
-                             [tuple(i) for i in placement["teacher_devices"]], nodes)
+                             [tuple(i) for i in placement["teacher_devices"]], nodes, dual_recovery=dual_recovery)
     _need(placement["nodes"] == nodes and all(fields[k] == placement[k] for k in
           ("node_ids", "actor_node", "teacher_node", "reward_pool_node")) and
           placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
           "Changed rollout placement")
     rewards = [e for e in verified if e["stage"] == "reward_replica"]
-    if dual_recovery or dual_training:
+    if dual_recovery:
+        _need(len(rewards) == 1 and len(rewards[0].get("devices", [])) == 8
+              and {tuple(d) for d in rewards[0]["devices"]} == set(fields["teacher_devices"]),
+              "Reward replica did not reuse exactly the eight teacher GPUs")
+        stages = {"shared_reward_idle", "shared_reward_ready", "joint_versions",
+                  "teachers_sleep", "teachers_wake", "student_sleep"}
+        trace = [(e["stage"], e["event"], e.get("step")) for e in events if e["stage"] in stages
+                 and e["event"] in ("VERIFIED", "FINISH")]
+        _need(trace == [
+            ("shared_reward_idle", "VERIFIED", 55), ("joint_versions", "VERIFIED", 55),
+            ("student_sleep", "FINISH", None), ("teachers_wake", "FINISH", None),
+            ("teachers_sleep", "FINISH", None), ("shared_reward_ready", "VERIFIED", 56),
+            ("shared_reward_idle", "VERIFIED", 56), ("joint_versions", "VERIFIED", 56)],
+            "Missing or out-of-order teacher and reward handoff")
+        for ev in verified:
+            if ev["stage"] == "shared_reward_idle":
+                workers = ev.get("workers", [])
+                _need(len(workers) == 8 and sorted(r["rank"] for r in workers) == list(range(8))
+                      and all(r["buffers"] > 0 and r["threads"] == 1 and
+                              0 <= r["reserved_gib"] < math.inf for r in workers),
+                      "Missing per-rank reward offload")
+    elif dual_training:
         _need(not rewards, "Separate reward replica forbidden on two nodes")
     else:
         _need(len(rewards) == 1 and len(rewards[0]["devices"]) == 8 and

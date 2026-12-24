@@ -114,7 +114,6 @@ def verify_recovery_validation(folder, row, manifest_path, identity, sampler):
 
 def _verify_serial(actor, obs, verifier, rows):
     """Serial training has no third-node transfer or parallel timing metrics."""
-    from . import gol_guard
     m = actor["metrics"]
     required = dict(step=obs["step"], probe=0, world_size=8, verified=1, optimizer_steps=1, scheduler_steps=1)
     stages = ("direct_reinforce", *("direct_" + d for d in DOMAINS), "direct_restore", "load_optimizer", "adam")
@@ -124,6 +123,11 @@ def _verify_serial(actor, obs, verifier, rows):
          and all(m.get(s + "_seconds", 0) > 0 for s in stages)
          and all(m["prompts_" + d] == obs["counts"][d] and m["influence_" + d] == obs["influence"][d]
                  for d in DOMAINS), "Unverified serial REINFORCE, MOPD or Adam update")
+    _verify_gol(verifier, rows)
+
+
+def _verify_gol(verifier, rows):
+    from . import gol_guard
     need(verifier["gol_policy"] == gol_guard.POLICY and verifier["gol_source_sha256"] == gol_guard.SOURCE_SHA
          and verifier["gol_recoveries"] == sum("gol_recovery" in r for r in rows)
          and all(r.get("gol_recovery", gol_guard.POLICY) == gol_guard.POLICY for r in rows),
@@ -175,7 +179,17 @@ def check_update(folder, req, step, previous):
         else:
             need(not three and arm == "a" and step == 56, "Wrong dual recovery update")
         scale_scoring.verify_receipt(folder, step)
-        _verify_serial(actor, obs, verifier, rows)
+        if dual_training:
+            _verify_serial(actor, obs, verifier, rows)
+        else:
+            from . import scale_engine, dual_forward
+            m = actor["metrics"]
+            need(actor.get("probe_tau") is None and all(m["prompts_" + d] == obs["counts"][d]
+                 and m["influence_" + d] == obs["influence"][d] for d in DOMAINS),
+                 "Parallel actor and reported curriculum differ")
+            _verify_gol(verifier, rows)
+            scale_engine.verify_metrics(m, step, dual_recovery=True)
+            dual_forward.verify_receipt(folder, req["identity"])
     elif arm in SCALE or three:
         from . import scale_scoring, scale_engine
         scale_scoring.verify_receipt(folder, step)

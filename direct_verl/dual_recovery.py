@@ -12,8 +12,8 @@ from d3_mopd import pbs
 from d3_mopd.pbs import check, lock, read, sha, stamp, write
 from . import control_worker as cw, plan, receipts, val_execution as ve
 
-SCHEMA = 'direct-isolated-dual-recovery-v1'
-NAME = '0390_di_a2test'
+SCHEMA = 'direct-isolated-dual-efficiency-v1'
+NAME = '0390_di_2fast'
 SPACE = 50_000_000_000
 
 
@@ -93,11 +93,13 @@ def prepare():
         sys.path.insert(1, req['verl_src'])
         from .trainer import Runner
         if not (root / 'dual_snapshot.json').exists():
-            dual_snapshot.prepare(src, root)
+            dual_snapshot.prepare_pinned(src, root)
         dual_snapshot.verify(root, req)
         check(receipts.latest(root, req) == 55 and not (root / 'validation').exists(),
               'Need exactly one A55 restore with fresh validation')
+        from .dual_performance import check_draw
         replay = preview(m, req)
+        check_draw(replay)
         with scale_topology.install():
             cfg = plan.compose(m, req)
             native = preflight.validate_native_config(cfg)
@@ -141,7 +143,7 @@ def inputs():
           and sha(src / 'plan.json') == ve.PLAN_SHA['a'] and req == build(read(src / 'plan.json'))
           and sha(req['manifest']) == req['manifest_sha'] and cw.render(req) == (folder / 'stage.pbs').read_text()
           and not (root / 'STOP').exists(), 'Unverified diagnostic release, source or request')
-    dual_snapshot.verify(root, req)
+    check(dual_snapshot.verify(root, req).get("origin_sha") == dual_snapshot.PIN_SHA, "Wrong snapshot")
     job = dict(name=NAME, queue='spot', folder=str(folder), request_sha=proof['request_sha'],
                script_sha=proof['script_sha'], revision=req['revision'], identity=req['identity'])
     return job, req
@@ -150,9 +152,9 @@ def inputs():
 def submit():
     _, root, folder = paths()
     client = pbs.PBS(root / 'commands.jsonl')
-    with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
+    with lock(root.parent.parent / 'direct_fast2_probe.lock', wait=True):
         job, req = inputs()
-        ledger = root.parent.parent / 'direct_a55_recovery.json'
+        ledger = root.parent.parent / 'direct_fast2_probe.json'
         old = read(ledger)
         if old and old['job'] != job:
             prev = old['job']
@@ -209,10 +211,10 @@ def worker():
           'Need two exclusive physical nodes')
     write(folder / 'boot.json', dict(id=jid, **cw.process()))
     with lock(root / 'mpi.lock') as lease:
-        with lock(root.parent.parent / 'direct_a55_recovery.lock', wait=True):
+        with lock(root.parent.parent / 'direct_fast2_probe.lock', wait=True):
             job, req = inputs()
             check(read(folder / 'intent.json')['job'] == job and client.reconcile(job) == jid
-                  and read(root.parent.parent / 'direct_a55_recovery.json')['job'] == job
+                  and read(root.parent.parent / 'direct_fast2_probe.json')['job'] == job
                   and not (folder / 'owner.json').exists(), 'Wrong or repeated diagnostic owner')
             write(folder / 'hosts', ''.join(h + '\n' for h in hosts))
             write(folder / 'python.txt', req['python'] + '\n')
@@ -226,6 +228,8 @@ def worker():
                 expected = read(root / 'ready.json')['preview']
                 check(all(obs[k] == expected[k] for k in ('ordered_ids', 'counts', 'ratios')),
                       'A56 curriculum diverged from CPU replay')
+                from .dual_performance import report
+                write(folder / 'performance.json', report(folder, obs))
                 write(folder / 'accepted.json', dict(id=jid, status='PASS', step=56, revision=req['revision'],
                       result_sha=sha(folder / 'result.json'), sampler_match=True, **stamp()))
             return rc

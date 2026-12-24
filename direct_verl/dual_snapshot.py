@@ -149,3 +149,40 @@ def verify(root, req=None):
              and all(req[k] == record[k] for k in ("identity", "arm", "sampler_identity")),
              "Request does not match the isolated Direct A snapshot")
     return record
+
+
+# Direct A already rotated the production copy of 55. Reuse only the verified
+# private diagnostic from 3275991, never a checkpoint chosen by glob or mtime.
+PIN = "01bbe33a805f3f210cf4936121a67876e64b9b4a"
+PIN_SHA = "b077ace52a92c7833b24aa76c8a84b3b44d13d94bee264f9e8f619008639200d"
+RESULT_SHA = "aced5fa7bf60786ee6e2ad31f68dea60f82bc01374696d4431b668e721186b58"
+
+
+def prepare_pinned(source, root):
+    source, root = Path(source), Path(root)
+    pin = root.parent.parent / ("dual_recovery_" + PIN) / "a"
+    prior = pin / "attempts" / ("restore_" + PIN[:12])
+    need(source == _paths(root) and pin != root and file_sha(_file(pin / RECEIPT)) == PIN_SHA,
+         "Wrong historical A55 pin")
+    accepted = read(_file(prior / "accepted.json"))
+    need(accepted["status"] == "PASS" and accepted["step"] == 56 and accepted["revision"] == PIN
+         and accepted["id"] == "3275991.pbs1" and accepted["sampler_match"] is True
+         and accepted["result_sha"] == file_sha(_file(prior / "result.json")) == RESULT_SHA,
+         "Unverified prior dual A56 result")
+    old = read(pin / RECEIPT)
+    evidence = _evidence(pin, source)
+    need(old["root"] == str(pin) and old["status"] == "PASS" and old["schema"] == SCHEMA
+         and all(old[k] == v for k, v in evidence.items()), "Stale A55 proof")
+    with lock(root.parent / "dual_snapshot.lock"):
+        need(not root.exists(), "Existing efficiency diagnostic")
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix=".bench_a55_") as tmp:
+            stage = Path(tmp)
+            for name in ("source_plan.json", "agent.yaml", "cpu_preflight.json", _update_path(evidence)):
+                _private(pin / name, stage / name)
+            links = _link_checkpoint(pin, stage)
+            need(all(old[k] == v for k, v in links.items()) and _evidence(stage, source) == evidence,
+                 "Changed A55 snapshot during benchmark pin")
+            write(stage / RECEIPT, dict(schema=SCHEMA, status="PASS", root=str(root), at_utc=now(),
+                                       origin_sha=PIN_SHA, origin_job=accepted["id"], **links, **evidence))
+            stage.rename(root)
+    return verify(root)

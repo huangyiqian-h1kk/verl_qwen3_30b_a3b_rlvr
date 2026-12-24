@@ -1,7 +1,8 @@
 """Independent REINFORCE replica for Direct scaling probes and 3-node A/B.
 
-Node 1 alone owns the student optimizer. Node 3 is synchronized from the live
-student before each backward. Both use the same verl dispatch and Megatron
+Node 1 alone updates the optimizer. The reward replica (on node 2 after
+teacher sleep for the isolated A55 replay, otherwise on node 3) synchronizes
+from the live student. Both use the same verl dispatch and Megatron
 topology. Pairing is by *global* rank, with parameter, shard and data checks.
 """
 from __future__ import annotations
@@ -42,6 +43,19 @@ def _sync(u, data, sock, source):
 def _relative(diff, norm):
     require(math.isfinite(diff) and math.isfinite(norm) and norm > 0, "empty or nonfinite reference")
     return math.sqrt(diff / norm)
+
+
+@torch.no_grad()
+def _compare_macro(shards, actual, expected):
+    """Keep both the extra H2D reads and the comparison outside measured merge."""
+    device = shards[0].grad.device
+    stats = torch.zeros(2, dtype=torch.float64, device=device)
+    for shard, _, flat in blocks(shards):
+        if shard.unique:
+            a, b = actual[flat].to(device), expected[flat].to(device)
+            stats[0] += (a - b).square().sum(dtype=torch.float64)
+            stats[1] += b.square().sum(dtype=torch.float64)
+    return _relative(*sum_world(stats).tolist())
 
 
 @torch.no_grad()
@@ -90,15 +104,19 @@ def merge(shards, counts, lr, saved, h, baseline_h=None):
 
 class Student(engine.ActorUpdate):
     """Override grouped backward only. The native Direct optimizer remains in charge."""
-    def __init__(self, actor, step, sock, *, training=False):
+    def __init__(self, actor, step, sock, *, training=False, dual_recovery=False):
         super().__init__(actor, step, False)
-        self.reference = not training and step == 1
+        require(not dual_recovery or (not training and step == 56), "unexpected recovery control")
+        self.dual_recovery = dual_recovery
+        self.reference = dual_recovery or (not training and step == 1)
+        if dual_recovery:
+            self.details["scale_dual_recovery"] = 1
         self.details["scale_training"] = int(training)
         self.sock = sock
         self.reference_h = None
 
     def _macro(self, data):
-        # Called only by the serial baseline on the very first step.
+        # Called only by the same-rollout serial control.
         require(self.reference and self.reference_h is None, "unexpected reference calculation")
         self.reference_h = super()._macro(data)
         return self.reference_h
@@ -114,22 +132,29 @@ class Student(engine.ActorUpdate):
             self.details["scale_weight_bytes"] = _sync(self, data, sock, True)
         if self.reference:
             initial = RNG(self.tracker)
-            from . import scale_packing
-            packing, packed = scale_packing.compare(self, data, counts)
-            self.details.update(packing)
-            initial.restore()
+            if not self.dual_recovery:
+                from . import scale_packing
+                packing, packed = scale_packing.compare(self, data, counts)
+                self.details.update(packing)
+                initial.restore()
+            else:
+                # The A55 replay compares the existing serial algorithm with
+                # parallel execution. No additional packing experiments.
+                dist.barrier()
+                torch.cuda.synchronize()
             start_reference = time.monotonic()
             serial_out, serial = super()._grouped(data, counts, "serial")
             del serial_out
-            self.details["packing_merged_relative"] = squared_norm(self.shards, packed)[1]
-            del packed
+            if not self.dual_recovery:
+                self.details["packing_merged_relative"] = squared_norm(self.shards, packed)[1]
+                del packed
             reference_merged = snapshot(self.shards)
             serial_end = RNG(self.tracker)
+            initial.restore()
             torch.cuda.synchronize()
             elapsed = torch.tensor(time.monotonic() - start_reference, dtype=torch.float64, device="cuda")
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
             self.details["scale_reference_seconds"] = elapsed.item()
-            initial.restore()
 
         dist.barrier()
         calibrated = wire.start_reward(sock)
@@ -158,11 +183,16 @@ class Student(engine.ActorUpdate):
             require(size == self.details["bank_bytes_per_node"], "incorrect transmitted gradient size")
             self.details.update(scale_reward_bytes=size, scale_transport_verified=1)
         with self.clock.phase("scale_merge"):
-            metrics, influence = merge(self.shards, counts, self.lr, saved, h, self.reference_h)
+            metrics, influence = merge(self.shards, counts, self.lr, saved, h,
+                                       None if self.dual_recovery else self.reference_h)
             self.details.update(metrics)
-            del saved, h
-            self.reference_h = None
+            del saved
         if self.reference:
+            if self.dual_recovery:
+                dist.barrier()
+                torch.cuda.synchronize()
+                start_comparison = time.monotonic()
+                self.details["scale_reward_relative"] = _compare_macro(self.shards, h, self.reference_h)
             require(serial_end.same(), "parallel execution changed training RNG")
             self.details["scale_merged_relative"] = squared_norm(self.shards, reference_merged)[1]
             peak = max(abs(x) for x in serial.values())
@@ -171,9 +201,17 @@ class Student(engine.ActorUpdate):
             self.details["scale_influence_relative"] = delta / peak
             if dist.get_rank() == 0:
                 print("[direct] scale comparisons", {key: self.details[key] for key in
-                      (*wire.LIMITS, "packing_merged_relative", "packing_tolerance")}, flush=True)
+                      (*wire.LIMITS, "packing_merged_relative", "packing_tolerance")
+                      if key in self.details}, flush=True)
             for key, bound in wire.LIMITS.items():
                 require(0 <= self.details[key] <= bound, f"{key}={self.details[key]} exceeds {bound}")
+            if self.dual_recovery:
+                torch.cuda.synchronize()
+                elapsed = torch.tensor(time.monotonic() - start_comparison, dtype=torch.float64, device="cuda")
+                dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+                self.details["scale_comparison_seconds"] = elapsed.item()
+        del h
+        self.reference_h = None
         return output, influence
 
 
@@ -194,6 +232,8 @@ class Reward(engine.ActorUpdate):
         return None
 
     def _backward(self, data, fn):
+        if getattr(self, "fast2_probe", False):
+            self.last_output = None
         self.last_output = super()._backward(data, fn)
 
     def train(self, data, loss_function):
@@ -241,6 +281,12 @@ def _schedule(c):
     """Freeze the run mode and resume boundary in both worker groups."""
     three = c.get("three_spot", False)
     arm, start, stop = c.direct_arm, c.segment_start, c.segment_limit
+    if c.get("dual_recovery", False) is not False:
+        require(c.get("dual_recovery") is True and c.get("dual_training", False) is False
+                and three is False and c.get("fast_validation") is True and arm == "a"
+                and c.scale_nodes == 2 and type(start) is int and type(stop) is int
+                and (start, stop) == (55, 56), "parallel two-node replay requires A55 to A56")
+        return "dual_recovery", start, stop
     require(type(three) is bool and c.scale_nodes in ((3,) if three else (3, 4))
             and type(start) is int and type(stop) is int, "invalid scale configuration")
     if arm == "probe":
@@ -306,6 +352,7 @@ def install_worker(runner):
                 del self.scale_listener
                 with wire.channel(self.scale_endpoint, step, dist.get_rank(), listener) as sock:
                     result = Student(self.actor.engine, step, sock,
+                                     dual_recovery=self.scale_schedule[0] == "dual_recovery",
                                      training=self.scale_schedule[0] in ("a", "b")).run(
                                          super().update_actor, data)
             self.scale_done = step
@@ -315,6 +362,29 @@ def install_worker(runner):
     require(Role.ActorRollout in runner.role_worker_mapping
             and Role.ActorRolloutRef not in runner.role_worker_mapping, "unexpected actor role")
     runner.role_worker_mapping[Role.ActorRollout] = ray.remote(StudentWorker)
+
+
+def _parked(actor):
+    """Check the pinned Megatron DDP offload, not just the request to sleep."""
+    require(actor.is_param_offload_enabled and actor.is_optimizer_offload_enabled,
+            "shared GPU reward offload is disabled")
+    buffers = [buf for module in actor.module
+               for group in (module.buffers, module.expert_parallel_buffers) for buf in group]
+    require(buffers and all(buf.param_data.untyped_storage().nbytes() == 0
+                            and buf.grad_data.untyped_storage().nbytes() == 0
+                            and buf.param_data.cpu_data.device.type == "cpu"
+                            for buf in buffers), "reward parameter or gradient storage still on GPU")
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    return dict(rank=dist.get_rank(), buffers=len(buffers), threads=torch.get_num_threads(),
+                reserved_gib=torch.cuda.memory_reserved() / engine.GIB)
+
+
+def _check_parked(rows):
+    require(len(rows) == 8 and sorted(r["rank"] for r in rows) == list(range(8))
+            and all(r["threads"] == 1 and r["buffers"] > 0
+                    and 0 <= r["reserved_gib"] < math.inf for r in rows),
+            "incomplete shared GPU offload receipts")
 
 
 def _reward_class():
@@ -328,6 +398,13 @@ def _reward_class():
 
     class RewardWorker(ActorRolloutRefWorker):
         @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+        def prepare_shared_reward(self):
+            # One pageable CPU accumulator per rank. Avoid eight competing
+            # multi-threaded pools when scanning the same host's DRAM.
+            torch.set_num_threads(1)
+            return _parked(self.actor.engine)
+
+        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
         def pair_replica(self, endpoints, schedule):
             rank = dist.get_rank()
             require(len(endpoints) == 8 and endpoints[rank][1] == rank, "incorrect reward peer")
@@ -337,8 +414,18 @@ def _reward_class():
         @register(dispatch_mode=dispatch, blocking=False)
         def reward_backward(self, data):
             step = _step(data, self)
+            dual = self.scale_schedule[0] == "dual_recovery"
+            if dual:
+                torch.set_num_threads(1)
             with wire.channel(self.scale_endpoint, step, dist.get_rank()) as sock:
-                stats = Reward(self.actor.engine, step, sock).backward_only(super().update_actor, data)
+                actor = Reward(self.actor.engine, step, sock)
+                if dual:
+                    actor.fast2_probe = True
+                stats = actor.backward_only(super().update_actor, data)
+                if dual:
+                    del actor.last_output
+                    stats["offload"] = _parked(self.actor.engine)
+                    stats["timings"] = actor.fast2_timings
             self.scale_done = step
             del self.scale_endpoint
             return stats
@@ -352,18 +439,22 @@ def init_replica(trainer):
     from d3_verl.topology import _worker_location
 
     c = trainer.config
-    pool = trainer.resource_pool_manager.resource_pool_dict["reward_pool"]
     manager = trainer.checkpoint_manager
-    _schedule(c.mopd)
+    dual = _schedule(c.mopd)[0] == "dual_recovery"
+    pool = trainer.resource_pool_manager.resource_pool_dict["teacher_pool" if dual else "reward_pool"]
+    if dual:
+        trainer.phase_runtime.assert_training_ready()
+        require(trainer.phase_runtime.teachers.resource_pool is pool and pool.max_colocate_count >= 3,
+                "expected a third Ray worker slot on the sleeping teacher pool")
     require(pool.world_size == 8 and pool.pgs and manager.student_asleep
             and len(manager.replicas) == c.mopd.scale_nodes * 2,
-            "expected sleeping student and dedicated scale pool")
+            "expected sleeping student and existing eight-GPU pool")
     cls = RayClassWithInitArgs(cls=_reward_class(), config=c.actor_rollout_ref,
                                distillation_config=c.get("distillation"), role="actor")
     reward = trainer.ray_worker_group_cls(resource_pool=pool, ray_cls_with_init=cls,
                                          device_name=trainer.device_name)
     trainer.reward_replica_wg = reward
-    witnesses = [w for r in manager.replicas[4:6] for w in r.workers]
+    witnesses = [w for r in (manager.replicas[2:4] if dual else manager.replicas[4:6]) for w in r.workers]
     require(len(witnesses) == reward.world_size == trainer.actor_rollout_wg.world_size == 8,
             "expected two TP4 replicas on reward pool")
     devices = ray.get([w.__ray_call__.remote(_worker_location)
@@ -373,13 +464,18 @@ def init_replica(trainer):
     trainer.phase_runtime.recorder.event("reward_replica", "VERIFIED", devices=devices[:8])
     with trainer.phase_runtime.recorder.stage("reward_replica_init"):
         reward.init_model()
+        if dual:
+            rows = reward.prepare_shared_reward()
+            _check_parked(rows)
+            trainer.phase_runtime.assert_training_ready()
+            trainer.phase_runtime.recorder.event("shared_reward_idle", "VERIFIED", step=55, workers=rows)
 
 
 def check_placement(devices):
     require(len(devices) == 24 and len(set(devices[:8])) == 8 and set(devices[:8]) == set(devices[8:16])
             and len({node for node, _ in devices[:8]}) == 1 and len(set(devices[16:])) == 8
             and len({node for node, _ in devices[16:]}) == 1 and devices[0][0] != devices[16][0],
-            "reward actor must occupy precisely the third rollout node")
+            "reward actor must occupy precisely the selected remote rollout node")
 
 
 def confirm(rows, metrics, step):
@@ -402,6 +498,9 @@ def update(trainer, batch):
     require(trainer.checkpoint_manager.student_asleep and start < step <= stop
             and (mode != "calibration" or step == 1),
             "unexpected active rollout or update version")
+    if mode == "dual_recovery":
+        trainer.phase_runtime.assert_training_ready()
+        trainer.phase_runtime.recorder.event("shared_reward_ready", "VERIFIED", step=step)
     endpoints = actor.open_replica_channel(step, schedule)
     require(len(endpoints) == 8 and [e[:2] for e in endpoints] == [(step, i) for i in range(8)],
             "invalid rank pairing")
@@ -422,5 +521,16 @@ def update(trainer, batch):
     metrics = engine.read_result(result)["metrics"]
     confirm(rows, metrics, step)
     if mode != "speed":
-        wire.verify_metrics(metrics, step, training=mode in ("a", "b"))
+        wire.verify_metrics(metrics, step, training=mode in ("a", "b"),
+                            dual_recovery=mode == "dual_recovery")
+    if mode == "dual_recovery":
+        from d4_teachers.common import write
+        offload = [r["offload"] for r in rows]
+        _check_parked(offload)
+        trainer.phase_runtime.assert_training_ready()
+        require(all(len(row["timings"]) == len(DOMAINS) for row in rows), "missing reward timing")
+        write(trainer.folder / f"shared_reward_{step}.json",
+              dict(identity=trainer.config.mopd.identity, step=step,
+                   workers=sorted(rows, key=lambda r: r["rank"])))
+        trainer.phase_runtime.recorder.event("shared_reward_idle", "VERIFIED", step=step, workers=offload)
     return result

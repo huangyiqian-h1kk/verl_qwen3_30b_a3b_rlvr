@@ -1,4 +1,4 @@
-"""A single isolated A55 validation, serial Direct update and publication, no save."""
+"""A single isolated A55 validation, parallel Direct update and publication, no save."""
 from contextlib import nullcontext
 import json
 import os
@@ -33,15 +33,17 @@ def validation(folder):
         "mopd_domain", "mopd_source", "mopd_sample_id", "reward")})
 
 
-def test_recovery_uses_fast_scoring_serial_actor_and_stops_after_sync(tmp_path, monkeypatch):
+def test_recovery_uses_fast_scoring_parallel_actor_and_stops_after_sync(tmp_path, monkeypatch):
     import torch
     from omegaconf import OmegaConf
     from direct_verl import trainer as tr, scale_reward
     root, folder = tmp_path, tmp_path/"attempts/trial"
     monkeypatch.setenv("D4_MOPD_ATTEMPT", "trial")
     monkeypatch.setattr(tr.MOPDTrainer, "init_workers", lambda self: None)
-    monkeypatch.setattr(scale_reward, "init_replica", lambda *args: pytest.fail("third node"))
-    monkeypatch.setattr(scale_reward, "update", lambda *args: pytest.fail("third-node backward"))
+    from direct_verl import dual_forward
+    init = []
+    monkeypatch.setattr(scale_reward, "init_replica", lambda obj: init.append(("reward",obj)))
+    monkeypatch.setattr(dual_forward, "install", lambda obj: init.append(("forward",obj)))
     monkeypatch.setattr(tr.RayPPOTrainer, "_validate", lambda self: validation(self.folder))
     sampler = Obj(identity="sampler", state_dict=lambda: {"sha256":"before"}, cursor=56*2048,
                   pending_ids=[], counts={}, commit=lambda *args: {})
@@ -65,6 +67,7 @@ def test_recovery_uses_fast_scoring_serial_actor_and_stops_after_sync(tmp_path, 
     syncs = []
     trn.checkpoint_manager = Obj(replicas=range(4), update_weights=syncs.append)
     trn.init_workers()
+    assert init == [("forward",trn), ("reward",trn)]
     trn.checkpoint_manager.update_weights(55)
     assert trn._validate()[SELECTION_KEY] == .5
     assert not (root/"validation").exists() and not (root/"best_validation.json").exists()
@@ -82,16 +85,16 @@ def test_recovery_uses_fast_scoring_serial_actor_and_stops_after_sync(tmp_path, 
     monkeypatch.setattr(scale_scoring,"attach_rewards",attach)
     def update(self, batch):
         assert not batch.batch["di_probe"].any() and batch.batch["di_step"].tolist()==[56]*2048
-        calls.append("serial")
+        calls.append("parallel")
         info = dict(step=56, verified=1, optimizer_steps=1, scheduler_steps=1, world_size=8, probe=0)
         info.update({"influence_"+d:1. for d in DOMAINS})
         return Obj(meta_info={"metrics":{"grad_norm":1., **{tr.engine.PREFIX+k:v for k,v in info.items()}}})
-    monkeypatch.setattr(tr.RayPPOTrainer, "_update_actor", update)
+    monkeypatch.setattr(scale_reward, "update", update)
     batch = Obj(non_tensor_batch={"data_source":list(DOMAINS)*512}, reorder=lambda order: None,
                 batch=dict(token_level_rewards=torch.zeros(2048), attention_mask=torch.ones((2048,2))))
     trn.global_steps = 56
     trn._update_actor(batch)
-    assert calls==["frozen_scores", "serial"]
+    assert calls==["frozen_scores", "parallel"]
     with pytest.raises(tr.Boundary):
         trn.checkpoint_manager.update_weights(56)
     assert syncs==[55,56] and read(folder/"sync_56.json")["replicas"]==4
@@ -104,6 +107,8 @@ def test_dual_proof_checks_restoration_and_forbids_another_save(tmp_path, monkey
     req = dict(root=str(root), folder=str(folder), dual_recovery=True, fast_validation=True, queue="spot",
                arm="a", tau=.25, identity="run", nodes=2, start=55, limit=56, sampler_identity="sampler",
                manifest=str(folder/"manifest.json"))
+    from direct_verl import dual_forward, scale_engine
+    monkeypatch.setattr(dual_forward,"verify_receipt",lambda *a: None)
     monkeypatch.setattr(receipts,"request_nodes",lambda r: r["nodes"])
     monkeypatch.setattr(scale_scoring,"verify_receipt",lambda *a: None)
     def trace(*args, **kwargs):
@@ -141,6 +146,13 @@ def test_dual_proof_checks_restoration_and_forbids_another_save(tmp_path, monkey
         actor["direct_"+d+"_seconds"]=1
         actor["prompts_"+d]=512
         actor["influence_"+d]=ratios[d]
+    actor.update(scale_training=0,scale_baseline=1,scale_dual_recovery=1,scale_reference_seconds=10,
+                 scale_comparison_seconds=.5,serial_reinforce_seconds=1,scale_transport_verified=1,
+                 scale_reward_world=8,scale_reward_optimizer_steps=0,scale_reward_scheduler_steps=0,
+                 scale_weight_step=55,bank_bytes_per_node=100,scale_weight_bytes=50,scale_reward_bytes=100,
+                 scale_sync_seconds=1,scale_receive_seconds=2,scale_reward_seconds=2,scale_mopd_seconds=2,
+                 scale_overlap_seconds=1,scale_reward_peak_gib=128,**dict.fromkeys(scale_engine.LIMITS,0.))
+    actor.update({"serial_"+d+"_seconds":1 for d in DOMAINS})
     obs = dict(step=56, **entry, counts=dict.fromkeys(DOMAINS,512), kl=ratios, ratios=target, next_ratios=target,
                jittered_ratios=target, diagnostic=dict(updated=True,tau=req["tau"],ema=ratios))
     update = dict(identity="run",step=56,curriculum=obs,optimizer_updates_per_rollout_batch=1,

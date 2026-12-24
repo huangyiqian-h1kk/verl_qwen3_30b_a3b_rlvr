@@ -135,3 +135,32 @@ def test_wrong_update_cannot_seed_rollout_schedule(tree):
     with pytest.raises(RuntimeError, match="disagrees"):
         snap.prepare(src, root)
     assert not root.exists()
+
+
+def test_repin_retired_checkpoint_for_same_prompt_efficiency_benchmark(tree, monkeypatch):
+    src, root, req = tree
+    root.parent.mkdir(parents=True)
+    snap.prepare(src, root)
+    pin = "c"*40
+    folder = root/"attempts"/("restore_"+pin[:12])
+    write(folder/"result.json", {"status":"PASS"})
+    sha = file_sha(folder/"result.json")
+    write(folder/"accepted.json", dict(id="3275991.pbs1", revision=pin, result_sha=sha,
+                                      sampler_match=True, status="PASS", step=56))
+    monkeypatch.setattr(snap, "PIN", pin)
+    monkeypatch.setattr(snap, "PIN_SHA", file_sha(root/snap.RECEIPT))
+    monkeypatch.setattr(snap, "RESULT_SHA", sha)
+    new = plan.RELEASE.parent/("f"*40)
+    new.mkdir()
+    (new/"RELEASE_SHA").write_text(new.name)
+    monkeypatch.setattr(plan, "RELEASE", new)
+    target = root.parent.parent/("dual_recovery_"+new.name)/"a"
+    target.parent.mkdir()
+    shutil.rmtree(src/snap.CP)
+    proof = snap.prepare_pinned(src, target)
+    assert proof["origin_sha"] == snap.PIN_SHA and proof["checkpoint_bytes_copied"] == 0
+    assert (target/snap.CP/"data.pt").samefile(root/snap.CP/"data.pt")
+    assert not (target/"attempts"/folder.name).exists()
+    write(folder/"result.json", {"status":"FAIL"})
+    with pytest.raises(RuntimeError, match="Unverified"):
+        snap.prepare_pinned(src, target)

@@ -25,7 +25,7 @@ def test_render(req):
     assert plan.request_nodes(req) == 2 and not cw.three_spot(req)
     text = cw.render(req)
     assert '#PBS -q rt_HF\n' in text and '#PBS -l select=2\n' in text
-    assert '#PBS -l walltime=03:00:00\n' in text and '#PBS -N 0390_di_a2test\n' in text
+    assert '#PBS -l walltime=03:00:00\n' in text and '#PBS -N 0390_di_2fast\n' in text
     assert 'direct_verl.dual_recovery worker' in text
     assert 'priority_control' not in text and 'qdel' not in text and 'qsub' not in text
 
