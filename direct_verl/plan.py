@@ -59,7 +59,7 @@ def layouts(arm):
 
 
 def request_nodes(req):
-    if req.get("dual_recovery") or "dual_training" in req:
+    if req.get("dual_recovery") or req.get("triple_probe") or "dual_training" in req:
         return allocation(req)[0]
     if req.get("validation_only"):
         from .val_replay import check_request
@@ -122,9 +122,10 @@ def _single(m, req):
 def compose(m, req):
     dual = req.get("dual_recovery", False)
     dual_training = req.get("dual_training", False)
-    need(type(dual) is bool, "Invalid diagnostic marker")
+    triple = req.get("triple_probe", False)
+    need(type(dual) is bool and type(triple) is bool and not (triple and (dual or dual_training)), "Invalid diagnostic marker")
     fast = req.get("fast_validation", False)
-    need(type(fast) is bool and (not fast or dual or dual_training or (
+    need(type(fast) is bool and (not fast or dual or triple or dual_training or (
         not req.get("validation_only") and three_spot(req) and req.get("nodes") == 3
         and req["arm"] in ("a", "b") and req.get("stage") == "train" and req.get("limit") == 200
         and type(req.get("start")) is int
@@ -160,11 +161,14 @@ def compose(m, req):
         c.mopd.three_spot = True  # select the qualified 3-node topology, independent of PBS queue
         c.trainer.val_only = True
         scale_topology.configure(c, 3)
-    elif dual:
+    elif dual or triple:
         from . import scale_topology
-        c.mopd.dual_recovery = True
+        if triple:
+            c.mopd.triple_probe = True
+        else:
+            c.mopd.dual_recovery = True
         c.mopd.fast_validation = True
-        scale_topology.configure(c, 2)
+        scale_topology.configure(c, nodes)
     elif three_spot(req):
         from . import scale_topology
         c.mopd.three_spot = not dual_training

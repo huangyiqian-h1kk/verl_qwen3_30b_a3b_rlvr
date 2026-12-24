@@ -118,10 +118,10 @@ def allocation(request):
         check(request["dual_training"] is True and three_spot(request)
               and not request.get("dual_recovery") and not request.get("validation_only"),
               "Conflicting two-node production request")
-    if request.get("dual_recovery"):
+    if request.get("dual_recovery") or request.get("triple_probe"):
         from .dual_recovery import check_request
         check_request(request)
-        return 2, 3
+        return request["nodes"], 3
     if request.get("validation_only"):
         from .val_replay import check_request
         check_request(request)
@@ -189,7 +189,7 @@ def render(request):
     queue = request["queue"]
     argv = _standby_command(request) if request.get("flex") else command(request, "worker")
     folder = Path(request["folder"])
-    if request.get("dual_recovery"):
+    if request.get("dual_recovery") or request.get("triple_probe"):
         argv = [request["python"], "-B", "-s", "-E", "-m", "direct_verl.dual_recovery", "worker"]
     else:
         argv += ["--attempt", str(folder)]

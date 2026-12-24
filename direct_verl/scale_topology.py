@@ -44,6 +44,9 @@ def validate_config(config):
     dual_training = c.get("dual_training", False)
     _need(type(recovery) is bool and type(dual_training) is bool and not (recovery and dual_training),
           "Conflicting two-node modes")
+    triple = c.get("triple_probe", False)
+    _need(type(triple) is bool and (not triple or (nodes == 3 and not (recovery or dual_training))),
+          "Invalid triple probe layout")
     dual = recovery or dual_training
     _need(type(nodes) is int and (nodes == 2 if dual else nodes in (3, 4))
           and roll.agent.agent_loop_manager_class == AGENT
@@ -52,11 +55,11 @@ def validate_config(config):
     replay = c.get("validation_only", False)
     fast = c.get("fast_validation", False)
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
-    if recovery:
+    if recovery or triple:
         _need(fast and not c.get("three_spot") and c.direct_arm == "a" and (start, limit) == (55, 56)
               and config.trainer.val_before_train
               and not config.trainer.val_only and not roll.disable_log_stats,
-              "Two-node scale layout is restricted to the A55 recovery test")
+              "Diagnostic layout is restricted to the A55 recovery test")
     elif dual_training:
         _need(fast and c.get("three_spot", False) is False and c.direct_arm in ("a", "b")
               and dual_training_start(start, c.direct_arm) and type(limit) is int and limit == 200
@@ -78,7 +81,7 @@ def validate_config(config):
         _need((start, limit) == (0, 2) and config.trainer.save_freq == config.trainer.test_freq == -1
               and not config.trainer.val_before_train, "Unexpected scale diagnostic")
     else:
-        _need((dual or nodes == 3 and limit in (4, 8, 200))
+        _need((dual or triple or nodes == 3 and limit in (4, 8, 200))
               and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
               and 0 <= start <= limit
               and config.trainer.total_training_steps == 200 and config.trainer.test_freq == 10
@@ -279,7 +282,8 @@ def _load_adapters():
                                    validation_batch=self.config.data.val_batch_size,
                                    fast_validation=c.get("fast_validation", False),
                                    dual_recovery=c.get("dual_recovery", False),
-                                   dual_training=c.get("dual_training", False))
+                                   dual_training=c.get("dual_training", False),
+                                   triple_probe=c.get("triple_probe", False))
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -323,7 +327,7 @@ def _load_adapters():
             _need(len(prompts) == len(domains) == len(uids) == len(set(uids)) == size
                   and version == (step if validation else step-1) and step <= runtime.checkpoint.limit
                   and (not validation or (runtime.checkpoint.nodes == (2 if dual else 3) and runtime.checkpoint.limit != 2
-                                          and (step == 55 if recovery else step % 10 == 0))), "Wrong draw or stale student")
+                                          and (step == 55 if recovery or getattr(self, "triple_probe", False) else step % 10 == 0))), "Wrong draw or stale student")
             if "priority" in prompts.non_tensor_batch:
                 _need(list(prompts.non_tensor_batch["priority"]) == list(range(size)), "Unexpected priority")
 
@@ -388,6 +392,7 @@ def _bind(trainer, observer=None):
     agent.validation_only = trainer.config.mopd.get("validation_only", False)
     agent.fast_validation = trainer.config.mopd.get("fast_validation", False)
     agent.dual_recovery = trainer.config.mopd.get("dual_recovery", False)
+    agent.triple_probe = trainer.config.mopd.get("triple_probe", False)
     agent.dual_training = trainer.config.mopd.get("dual_training", False)
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
@@ -448,8 +453,42 @@ def install():
             yield
 
 
+def _verify_triple_placement(fields, events, rewards):
+    """Both 8-rank reward groups borrow sleeping engines. Only N2 shares teachers."""
+    _need(sorted(r.get("node", 0) for r in rewards) == [2, 3], "Missing reward group")
+    for row in rewards:
+        n = row["node"]
+        expected = fields["student_devices"][8*(n-1):8*n]
+        _need(len(row["devices"]) == 8 and {tuple(d) for d in row["devices"]} == set(expected)
+              and (n != 2 or set(expected) == set(fields["teacher_devices"])), "Wrong reward devices")
+
+    def at(stage, event="VERIFIED", **kw):
+        hits = [i for i, e in enumerate(events) if e["stage"] == stage and e["event"] == event
+                and all(e.get(k) == v for k,v in kw.items())]
+        _need(len(hits) == 1, f"Missing or repeated triple event {stage} {kw}")
+        return hits[0]
+
+    sync = at("triple_weight_sync", step=55)
+    publication = at("joint_versions", step=55)
+    sleep = at("student_sleep", "FINISH")
+    teachers = at("teachers_sleep", "FINISH")
+    early = at("triple_reward_dispatch", node=3, step=56)
+    late = at("triple_reward_dispatch", node=2, step=56)
+    _need(sync < publication < sleep < at("teachers_wake", "FINISH") < early < teachers < late,
+          "Invalid REINFORCE launch or teacher handoff")
+    for n in (2, 3):
+        for step in (55, 56):
+            idx = at("triple_reward_idle", node=n, step=step)
+            workers = events[idx]["workers"]
+            _need((idx < sync if step == 55 else late < idx < at("joint_versions", step=56))
+                  and sorted(r["rank"] for r in workers) == list(range(8))
+                  and all(r["buffers"] > 0 and r["threads"] == 1 and
+                          0 <= r["reserved_gib"] < math.inf for r in workers),
+                  "Incomplete triple reward offload")
+
+
 def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False,
-                 fast_validation=False, dual_recovery=False, dual_training=False):
+                 fast_validation=False, dual_recovery=False, dual_training=False, triple_probe=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
@@ -462,6 +501,9 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
         _need(training and start == end == last == 10, "Replay must have no update")
     _need(type(dual_recovery) is bool and type(dual_training) is bool and not (dual_recovery and dual_training),
           "Conflicting two-node traces")
+    _need(type(triple_probe) is bool and (not triple_probe or
+          (not dual_recovery and not dual_training and not replay and training and fast_validation
+           and nodes == 3 and (start, end, last) == (55, 56, 56))), "Invalid three-node diagnostic trace")
     if dual_recovery:
         _need(training and fast_validation and nodes == 2 and (start, end, last) == (55, 56, 56),
               "Missing or unexpected dual recovery segment")
@@ -486,7 +528,9 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
           placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
           "Changed rollout placement")
     rewards = [e for e in verified if e["stage"] == "reward_replica"]
-    if dual_recovery:
+    if triple_probe:
+        _verify_triple_placement(fields, events, rewards)
+    elif dual_recovery:
         _need(len(rewards) == 1 and len(rewards[0].get("devices", [])) == 8
               and {tuple(d) for d in rewards[0]["devices"]} == set(fields["teacher_devices"]),
               "Reward replica did not reuse exactly the eight teacher GPUs")
@@ -538,7 +582,7 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
             counts = d["prompts_by_replica"]
             batches += 1
             cursor += 1
-            _need(training and version <= last and (version == 55 if dual_recovery else version % 10 == 0) and d["stage"] == "joint_dispatch"
+            _need(training and version <= last and (version == 55 if dual_recovery or triple_probe else version % 10 == 0) and d["stage"] == "joint_dispatch"
                   and d["step"] == d["weight_step"] == version and d["batch"] == batches
                   and len(counts) == nodes*2 and all(type(n) is int and n >= 0 for n in counts)
                   and sum(counts) == val_size and d["response_tokens"] >= val_size,
@@ -551,11 +595,11 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
                       and all(0 < r["peak"] <= WINDOW and r["work"] == r["active"] == 0 for r in replicas)
                       and sum(r["response_tokens"] for r in replicas) == d["response_tokens"],
                       "Unverified live validation dispatch")
-        if training and (version == 55 if dual_recovery else version % 10 == 0) and version <= last:
+        if training and (version == 55 if dual_recovery or triple_probe else version % 10 == 0) and version <= last:
             # A verified canonical validation can be reused on restart. Such a
             # cache hit produces no local generation or validation receipt.
             if not batches:
-                _need(not (replay or dual_recovery), "Fresh validation required for replay or recovery")
+                _need(not (replay or dual_recovery or triple_probe), "Fresh validation required for replay or recovery")
                 cached = folder.parent.parent / "validation" / f"step_{version}.json"
                 _need(version == start and cached.is_file() and not (folder / f"validation_{version}.json").exists(),
                       "Missing validation draws")
@@ -581,6 +625,9 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
         _need(all(0 < r["peak"] <= WINDOW and r["active"] == r["work"] == 0 and
                   min(r["prompt_tokens"], r["response_tokens"]) >= r["prompts"] > 0
                   and 0 <= r["first_s"] <= r["last_s"] < math.inf for r in replicas), "Bad server telemetry")
+        if triple_probe:
+            from .scale_rollout import verify_tail
+            verify_tail(d)
         finish = [r["last_s"] for r in replicas]
         _need(u["identity"] == identity and u["step"] == step and set(u["domains"]) == set(DOMAINS)
               and d["response_tokens"] == sum(r["response_tokens"] for r in replicas)

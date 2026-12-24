@@ -169,7 +169,16 @@ async def parallel_score(manager, prompts, batch):
 
     async def verify():
         with runtime.recorder.stage("training_verifier", step=step):
-            return await asyncio.to_thread(score_cpu)
+            outcome = await asyncio.to_thread(score_cpu)
+        # Only the private triple replay installs this callback. The frozen
+        # verifier view already carries aligned scores. Do not await teachers
+        # or mutate their rollout while dispatching the independent replica.
+        early = getattr(runtime, "_triple_early_callback", None)
+        if early is not None:
+            need(step == 56 and manager.config.mopd.get("triple_probe") is True,
+                 "Early reward dispatch outside the three-node replay")
+            await early(view)
+        return outcome
 
     cpu, teachers = await await_all([verify(), _teachers(batch, workers, tokenizer.pad_token_id)])
     start, end, summary = cpu

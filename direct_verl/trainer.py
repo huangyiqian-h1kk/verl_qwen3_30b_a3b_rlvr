@@ -86,7 +86,11 @@ class Trainer(MOPDTrainer):
         if c.get("dual_recovery"):
             from . import dual_forward
             dual_forward.install(self)
-        if c.get("scale_nodes") in (3, 4) or c.get("dual_recovery"):
+        if c.get("triple_probe"):
+            from . import triple_forward, triple_reward
+            triple_forward.install(self)
+            triple_reward.init_replica(self)
+        elif c.get("scale_nodes") in (3, 4) or c.get("dual_recovery"):
             from . import scale_reward
             scale_reward.init_replica(self)
         self.sampler = self.train_dataloader.sampler
@@ -108,7 +112,7 @@ class Trainer(MOPDTrainer):
                   dict(status="PASS", identity=c.identity, step=global_steps, at_utc=now(),
                        seconds=time.monotonic()-before, metrics=plain(metrics),
                        replicas=len(self.checkpoint_manager.replicas), **evidence))
-            if global_steps == c.segment_limit and (global_steps in (2, 4, 8) or c.get("dual_recovery")):
+            if global_steps == c.segment_limit and (global_steps in (2, 4, 8) or c.get("dual_recovery") or c.get("triple_probe")):
                 raise Boundary()
             if (c.execution_profile == phase_runtime.PROFILE and c.segment_limit == 200
                     and c.segment_start < global_steps < 200 and global_steps % 5 == 0
@@ -136,12 +140,15 @@ class Trainer(MOPDTrainer):
             if _dual_training(c):
                 need(self.sampler.tau == c.direct_tau and self.sampler.state_dict() == proof["sampler"],
                      "Dual training did not restore the Direct curriculum")
-            if c.get("dual_recovery"):
+            if c.get("dual_recovery") or c.get("triple_probe"):
                 # The parent disables validation off the regular ten-step cadence.
                 # Only this private diagnostic evaluates its restored A55 weights.
                 need(self.global_steps == 55 and c.segment_limit == 56 and c.direct_arm == "a"
                      and self.sampler.tau == c.direct_tau > 0, "Unexpected A55 curriculum or boundary")
                 self.config.trainer.val_before_train = True
+                if c.get("triple_probe"):
+                    from . import triple_reward
+                    triple_reward.sync(self)
             if self.global_steps % 10 == 0:
                 need(self.config.trainer.val_before_train and self.config.trainer.test_freq == 10,
                      "Required validation disabled at checkpoint restart")
@@ -150,14 +157,15 @@ class Trainer(MOPDTrainer):
               dict(step=self.global_steps, identity=c.identity, ratios=self.sampler.ratios, sampler=self.sampler.state_dict()["sha256"]))
 
     def _save_checkpoint(self):
-        need(self.config.mopd.direct_arm != "probe" and not self.config.mopd.get("dual_recovery"),
+        need(self.config.mopd.direct_arm != "probe" and not self.config.mopd.get("dual_recovery")
+             and not self.config.mopd.get("triple_probe"),
              "Diagnostics may never save a training checkpoint")
         require_save_headroom(self.folder)
         return super()._save_checkpoint()
 
     def _validate(self):
         c = self.config.mopd
-        if not c.get("dual_recovery"):
+        if not (c.get("dual_recovery") or c.get("triple_probe")):
             return super()._validate()
         # The regular MOPD validation path writes canonical scores and prunes
         # checkpoints. Keep this one validation in the diagnostic attempt only.
@@ -173,9 +181,11 @@ class Trainer(MOPDTrainer):
             future.result()
         need(before == self.sampler.state_dict()["sha256"], "Validation changed the recovered curriculum")
         row = dict(status="PASS", step=55, identity=c.identity, arm=c.arm, split="validation",
-                   dual_recovery=True, sampler=before, metrics=metrics, at_utc=now(),
+                   sampler=before, metrics=metrics, at_utc=now(),
                    seconds=time.monotonic()-started)
-        verify_recovery_validation(self.folder, row, c.manifest_path, c.identity, before)
+        marker = "triple_probe" if c.get("triple_probe") else "dual_recovery"
+        row[marker] = True
+        verify_recovery_validation(self.folder, row, c.manifest_path, c.identity, before, marker=marker)
         write(self.folder / "validation_55.json", row)
         return metrics
 
@@ -197,7 +207,7 @@ class Trainer(MOPDTrainer):
         kl = domain_kl(batch)
         scale = c.get("scale_nodes") in (3, 4)
         dual = c.get("dual_recovery") is True
-        if dual:
+        if dual or c.get("triple_probe"):
             need(step == 56 and (self.folder / "validation_55.json").is_file()
                  and not (self.folder / "update_56.json").exists(), "Expected one update after validation")
         # First use the production parallel path with a serial control. The
@@ -214,11 +224,18 @@ class Trainer(MOPDTrainer):
         need(tuple(weights.shape) == (2048,) and torch.isfinite(weights).all().item()
              and ((weights >= 0) & (weights <= 1)).all().item(), "Invalid verifier results")
         engine.prepare_batch(batch, weights.tolist(), step=step, probe=is_probe, aligned_probe=aligned)
+        if c.get("triple_probe"):
+            from . import triple_forward, triple_reward
+            triple_forward.verify_actor_batch(self, batch)
         need((batch.batch["token_level_rewards"] == 0).all().item(), "Leaked verifier into MOPD loss")
         started = time.monotonic()
         with self.phase_runtime.recorder.stage("student_update", step=step):
-            result = (scale_reward.update(self, batch) if (scale or dual) and not aligned
-                      else RayPPOTrainer._update_actor(self, batch))
+            if c.get("triple_probe"):
+                result = triple_reward.update(self, batch)
+            elif (scale or dual) and not aligned:
+                result = scale_reward.update(self, batch)
+            else:
+                result = RayPPOTrainer._update_actor(self, batch)
         metrics = plain(result.meta_info["metrics"])
         checked = {k: v for k, v in metrics.items() if "grad_norm" in k or "distillation/loss" in k}
         need(any("grad_norm" in key for key in checked) and
@@ -263,7 +280,12 @@ class Runner(BaseTaskRunner):
              and (c.direct_arm in ("a", "b")
                   or (c.direct_arm == "probe" and c.segment_start == 0 and c.segment_limit == 2)),
              "Unregistered Direct execution layout")
-        if _dual_training(c) or dual:
+        triple = c.get("triple_probe") is True
+        if triple:
+            from . import scale_topology, triple_reward
+            need(not single and scale_topology.validate_config(config) == 3, "Invalid three-node diagnostic")
+            context, workers = scale_topology.install(), triple_reward
+        elif _dual_training(c) or dual:
             from . import scale_topology
             need(not single and scale_topology.validate_config(config) == 2, "Invalid two-node Direct job")
             # Only the independent A55 experiment shares node two with a reward replica.
@@ -301,10 +323,10 @@ class Runner(BaseTaskRunner):
             try:
                 trainer.fit()
             except Boundary:
-                need(c.segment_limit == trainer.global_steps and (c.segment_limit in (2, 4, 8) or dual),
+                need(c.segment_limit == trainer.global_steps and (c.segment_limit in (2, 4, 8) or dual or triple),
                      "Unexpected qualification interrupt")
-                if dual:
-                    evidence["dual_recovery"] = True
+                if dual or triple:
+                    evidence["triple_probe" if triple else "dual_recovery"] = True
                     evidence["sampler_after"] = sampler.state_dict()
             except Handoff:
                 end = trainer.global_steps
@@ -312,9 +334,9 @@ class Runner(BaseTaskRunner):
                      "Unexpected checkpoint handoff")
                 evidence["handoff_to_nodes"] = 2
             finally:
-                if dual:
+                if dual or triple:
                     trainer._shutdown_dump_executor()
-            need(not dual or evidence.get("dual_recovery"), "Dual recovery missed its final sync boundary")
+            need(not (dual or triple) or "sampler_after" in evidence, "Recovery missed its final sync boundary")
             need((folder / f"sync_{end}.json").exists(), "Missing final weight sync")
             write(folder / "driver_done.json", dict(identity=c.identity, start=trainer.mopd_loaded_step,
                   step=end, sampler=sampler.state_dict()["sha256"], **evidence))

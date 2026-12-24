@@ -93,7 +93,7 @@ def verify_calibration(actor):
          "Invalid calibration scale")
 
 
-def verify_recovery_validation(folder, row, manifest_path, identity, sampler):
+def verify_recovery_validation(folder, row, manifest_path, identity, sampler, *, marker="dual_recovery"):
     """Recompute the A55 score from this attempt's 1,024 fresh completions."""
     from d4_mopd.metrics import source_metrics
     from .val_compare import _load
@@ -101,7 +101,7 @@ def verify_recovery_validation(folder, row, manifest_path, identity, sampler):
     answers = _load(Path(folder) / "validation_generations/55.jsonl", 256)
     manifest = read(manifest_path)
     need(row["status"] == "PASS" and row["identity"] == identity and row["arm"] == "direct_a"
-         and row["split"] == "validation" and row["step"] == 55 and row["dual_recovery"] is True
+         and row["split"] == "validation" and row["step"] == 55 and row[marker] is True
          and row["sampler"] == sampler and 0 < row["seconds"] < math.inf
          and all(r["step"] == 55 for r in answers.values())
          and digest(list(answers)) == manifest["data_summary"]["validation"]["ids_sha256"],
@@ -172,7 +172,7 @@ def check_update(folder, req, step, previous):
     diag = obs["diagnostic"]
     three = three_spot(req)
     dual_training = _dual_training(req)
-    if dual_training or req.get("dual_recovery"):
+    if dual_training or req.get("dual_recovery") or req.get("triple_probe"):
         from . import scale_scoring
         if dual_training:
             need(req["start"] < step <= req["limit"], "Two-node update outside the training segment")
@@ -188,8 +188,14 @@ def check_update(folder, req, step, previous):
                  and m["influence_" + d] == obs["influence"][d] for d in DOMAINS),
                  "Parallel actor and reported curriculum differ")
             _verify_gol(verifier, rows)
-            scale_engine.verify_metrics(m, step, dual_recovery=True)
-            dual_forward.verify_receipt(folder, req["identity"])
+            if req.get("triple_probe"):
+                from . import triple_forward, triple_reward
+                triple_reward.verify_metrics(m, step)
+                triple_forward.verify_receipt(folder, req["identity"])
+                triple_reward.verify_receipt(folder, req["identity"])
+            else:
+                scale_engine.verify_metrics(m, step, dual_recovery=True)
+                dual_forward.verify_receipt(folder, req["identity"])
     elif arm in SCALE or three:
         from . import scale_scoring, scale_engine
         scale_scoring.verify_receipt(folder, step)
@@ -286,6 +292,12 @@ def verify_trace(folder, req, *, sync_end=None):
         need(request_nodes(dict(req, limit=200)) == 2, "Wrong two-node training allocation")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
                                     sync_end=sync_end, fast_validation=True, dual_training=True)
+    elif req.get("triple_probe"):
+        from . import scale_topology
+        need(request_nodes(req) == 3 and (start, end, sync_end) == (55, 56, None)
+             and type(req["tau"]) in (float, int) and 0 < req["tau"] < math.inf, "Invalid triple segment")
+        scale_topology.verify_trace(folder, req["identity"], start, end, nodes=3, training=True,
+                                    fast_validation=True, triple_probe=True)
     elif req.get("dual_recovery"):
         from . import scale_topology
         need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "a"
@@ -338,9 +350,10 @@ def verify_pass(req):
     need(len(nodes) == request_nodes(req) and all(len(n["devices"]) == 8 for n in nodes),
          "Missing GPU telemetry")
     verify_trace(folder, dict(req, limit=end))
-    if req.get("dual_recovery"):
+    if req.get("dual_recovery") or req.get("triple_probe"):
+        marker = "triple_probe" if req.get("triple_probe") else "dual_recovery"
         checkpoint = root / "checkpoints/global_step_55"
-        need(not handoff and driver.get("dual_recovery") is True and result["start"] == start
+        need(not handoff and driver.get(marker) is True and result["start"] == start
              and resume["checkpoint"] == str(checkpoint) and latest(root, req) == start
              and list((root / "checkpoints").glob("global_step_*")) == [checkpoint]
              and list(folder.glob("update_*.json")) == [folder / "update_56.json"]
@@ -367,7 +380,7 @@ def verify_pass(req):
                                                              ordered_ids=update["ordered_ids"])]
              and after["ratios"] == update["next_ratios"] == expected, "Dual recovery lost the step-55 curriculum")
         verify_recovery_validation(folder, read(folder / "validation_55.json"), req["manifest"],
-                                   identity, source["sha256"])
+                                   identity, source["sha256"], marker=marker)
         return
     if req["arm"] in SCALE:
         need(result["scale_nodes"] == request_nodes(req) and latest(root, req) == 0 and

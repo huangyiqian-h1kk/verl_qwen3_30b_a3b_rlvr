@@ -47,7 +47,7 @@ def _execute(req, root, folder):
     OmegaConf.save(cfg, folder / "resolved.yaml")
     env = {k:os.environ[k] for k in ("PYTHONPATH","D4_MOPD_ATTEMPT","HF_HUB_OFFLINE","TRANSFORMERS_OFFLINE",
                                       "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
-    if req.get("validation_only") or req.get("dual_recovery"):
+    if req.get("validation_only") or req.get("dual_recovery") or req.get("triple_probe"):
         diagnostics = folder / "math_diagnostics"
         diagnostics.mkdir(exist_ok=True)
         env["D4_VAL_REPLAY_MATH"] = str(diagnostics)
@@ -99,7 +99,7 @@ def main():
         return
     req = read(a.request)
     root, folder = Path(req["root"]), Path(req["folder"])
-    if req.get("dual_recovery"):
+    if req.get("dual_recovery") or req.get("triple_probe"):
         from .dual_recovery import verify_worker
         verify_worker(req)
         plan = {}
@@ -123,8 +123,8 @@ def main():
     need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
          os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
-    if req.get("dual_recovery"):
-        need(request_nodes(req) == 2, "Wrong dual recovery allocation")
+    if req.get("dual_recovery") or req.get("triple_probe"):
+        need(request_nodes(req) == (3 if req.get("triple_probe") else 2), "Wrong diagnostic allocation")
     elif req.get("validation_only"):
         need(request_nodes(req) == 3, "Expected three validation nodes")
     elif req.get("dual_training"):

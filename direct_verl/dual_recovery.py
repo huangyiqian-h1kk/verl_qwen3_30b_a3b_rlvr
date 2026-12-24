@@ -14,6 +14,8 @@ from . import control_worker as cw, plan, receipts, val_execution as ve
 
 SCHEMA = 'direct-isolated-dual-efficiency-v1'
 NAME = '0390_di_2fast'
+TRIPLE_NAME = '0390_di_3fast'
+TRIPLE_SCHEMA = 'direct-isolated-three-efficiency-v1'
 SPACE = 50_000_000_000
 
 
@@ -30,26 +32,30 @@ def paths():
     return src, root, folder
 
 
-def build(p):
+def build(p, *, triple=False):
     _, root, folder = paths()
     r = {k: p[k] for k in ('identity', 'sampler_identity', 'manifest', 'manifest_id',
                            'manifest_sha', 'python', 'upstream', 'verl_src', 'tau', 'probe_result_sha')}
-    return dict(r, schema=SCHEMA, revision=cw.RELEASE.name, release=str(cw.RELEASE),
+    return dict(r, schema=TRIPLE_SCHEMA if triple else SCHEMA, revision=cw.RELEASE.name, release=str(cw.RELEASE),
                 sources=plan.sources(), arm='a', stage='recovery', start=55, limit=56,
-                folder=str(folder), root=str(root), nodes=2, hours=3, queue='spot',
-                fast_validation=True, dual_recovery=True, reserve_bytes=SPACE, job_name=NAME)
+                folder=str(folder), root=str(root), nodes=3 if triple else 2, hours=3, queue='spot',
+                fast_validation=True, reserve_bytes=SPACE, job_name=TRIPLE_NAME if triple else NAME,
+                **({'triple_probe': True} if triple else {'dual_recovery': True}))
 
 
 def check_request(req):
     _, root, folder = paths()
-    check(req.get('schema') == SCHEMA and req.get('root') == str(root)
+    triple = 'triple_probe' in req
+    check(req.get('schema') == (TRIPLE_SCHEMA if triple else SCHEMA) and req.get('root') == str(root)
           and req.get('folder') == str(folder) and req.get('revision') == cw.RELEASE.name
           and req.get('release') == str(cw.RELEASE) and req.get('python') == sys.executable
           and req.get('arm') == 'a' and req.get('stage') == 'recovery'
           and all(type(req.get(k)) is int and req[k] == v for k, v in
-                  dict(start=55, limit=56, nodes=2, hours=3, reserve_bytes=SPACE).items())
-          and req.get('queue') == 'spot' and req.get('job_name') == NAME
-          and req.get('dual_recovery') is True and req.get('fast_validation') is True
+                  dict(start=55, limit=56, nodes=3 if triple else 2, hours=3, reserve_bytes=SPACE).items())
+          and req.get('queue') == 'spot' and req.get('job_name') == (TRIPLE_NAME if triple else NAME)
+          and 'dual_training' not in req
+          and (req.get('triple_probe') is True and 'dual_recovery' not in req if triple
+               else req.get('dual_recovery') is True) and req.get('fast_validation') is True
           and not any(req.get(k) for k in ('validation_only', 'three_spot', 'flex', 'preflight_race')),
           'Only the isolated SPOT A55 to 56 recovery is allowed')
 
@@ -70,7 +76,11 @@ def preview(m, req):
                 counts=s.counts, ordered_ids=digest(s.pending_ids))
 
 
-def prepare():
+def prepare3():
+    prepare(triple=True)
+
+
+def prepare(*, triple=False):
     from . import dual_snapshot, scale_topology
     from d4_mopd import assets, preflight
     from d4_mopd.cpu_replay import compiler_runtime
@@ -81,7 +91,7 @@ def prepare():
               and not (root / 'ready.json').exists() and not folder.exists(), 'Already prepared or wrong release')
         p, cpu = ve._original(src, cw.RELEASE.parents[1] / 'campaigns' /
                               ('fast_validation_' + cw.RELEASE.name) / 'a')
-        req = build(p)
+        req = build(p, triple=triple)
         check_request(req)
         compiler_runtime()
         m = assets.verify(req['manifest'])
@@ -105,7 +115,7 @@ def prepare():
             native = preflight.validate_native_config(cfg)
             old = cpu['configs']['3n_200']
             check(all(old[k] == v for k, v in native.items())
-                  and scale_topology.validate_config(cfg) == 2 and not cfg.trainer.val_only
+                  and scale_topology.validate_config(cfg) == req['nodes'] and not cfg.trainer.val_only
                   and cfg.trainer.val_before_train and not cfg.trainer.del_local_ckpt_after_load
                   and cfg.trainer.default_local_dir == str(root / 'checkpoints')
                   and cfg.mopd.run_dir == cfg.mopd.control_root == str(root)
@@ -140,32 +150,37 @@ def inputs():
           and proof['revision'] == req['revision'] == (cw.RELEASE / 'RELEASE_SHA').read_text().strip()
           and proof['snapshot_sha'] == sha(root / 'dual_snapshot.json')
           and proof['cpu_sha'] == sha(root / 'cpu_preflight.json')
-          and sha(src / 'plan.json') == ve.PLAN_SHA['a'] and req == build(read(src / 'plan.json'))
+          and sha(src / 'plan.json') == ve.PLAN_SHA['a'] and req == build(read(src / 'plan.json'), triple=req.get('triple_probe', False))
           and sha(req['manifest']) == req['manifest_sha'] and cw.render(req) == (folder / 'stage.pbs').read_text()
           and not (root / 'STOP').exists(), 'Unverified diagnostic release, source or request')
     check(dual_snapshot.verify(root, req).get("origin_sha") == dual_snapshot.PIN_SHA, "Wrong snapshot")
-    job = dict(name=NAME, queue='spot', folder=str(folder), request_sha=proof['request_sha'],
+    job = dict(name=req['job_name'], queue='spot', folder=str(folder), request_sha=proof['request_sha'],
                script_sha=proof['script_sha'], revision=req['revision'], identity=req['identity'])
     return job, req
+
+
+def _ledger(req):
+    # Distinct global claims for each profile, even across Git revisions.
+    return 'direct_fast3_probe' if req.get('triple_probe') else 'direct_fast2_probe'
 
 
 def submit():
     _, root, folder = paths()
     client = pbs.PBS(root / 'commands.jsonl')
-    with lock(root.parent.parent / 'direct_fast2_probe.lock', wait=True):
-        job, req = inputs()
-        ledger = root.parent.parent / 'direct_fast2_probe.json'
+    job, req = inputs()
+    with lock(root.parent.parent / (_ledger(req) + '.lock'), wait=True):
+        ledger = root.parent.parent / (_ledger(req) + '.json')
         old = read(ledger)
         if old and old['job'] != job:
             prev = old['job']
             check(Path(prev['folder']).resolve().parents[3] == root.parent.parent and
-                  prev['name'] == NAME and prev['queue'] == 'spot', 'Unexpected earlier test')
+                  prev['name'] == req['job_name'] and prev['queue'] == 'spot', 'Unexpected earlier test')
             prior = client.observe(dict(prev, id=client.reconcile(prev)))
             check(prior['job_state'] in pbs.TERMINAL and str(prior.get('Exit_status')) not in ('0','None')
                   and not (Path(prev['folder']) / 'update_56.json').exists(), 'Previous test needs review')
         if not (folder / 'intent.json').exists():
             live = client.live()
-            check(not any(row['Job_Name'] == NAME for row in live.values()), 'Another recovery test is active')
+            check(not any(row['Job_Name'] == req['job_name'] for row in live.values()), 'Another recovery test is active')
             from d3_mopd.guardian import wall_hours
             used, group = client.points()
             pending = sum(wall_hours(v) * pbs.nodes_for(v) * pbs.RATE for v in live.values()
@@ -182,7 +197,7 @@ def submit():
         jid = client.submit(job, continuation=lambda j: j == job and inputs() == (job, req))
         print('SUBMITTED', jid, json.dumps(job), flush=True)
     row = client.observe(dict(job, id=jid))
-    check(pbs.nodes_for(row) == 2, 'Unexpected node count')
+    check(pbs.nodes_for(row) == req['nodes'], 'Unexpected node count')
     print('Verified PBS', jid, row['queue'], row['job_state'], row['qtime'], flush=True)
 
 
@@ -201,20 +216,22 @@ def worker():
     _, root, folder = paths()
     client = pbs.PBS(folder / 'commands.jsonl')
     jid = os.environ['PBS_JOBID']
-    check(pbs.ID.fullmatch(jid) and os.environ['PBS_JOBNAME'] == NAME
+    pending = read(folder / 'request.json')
+    check_request(pending)
+    check(pbs.ID.fullmatch(jid) and os.environ['PBS_JOBNAME'] == pending['job_name']
           and os.environ['PBS_QUEUE'] == pbs.QUEUES['spot']
           and pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
           and os.environ.get('PBS_O_LOGNAME', pbs.ACCOUNT) == pbs.ACCOUNT, 'Wrong owner or queue')
     hosts = list(dict.fromkeys(Path(os.environ['PBS_NODEFILE']).read_text().split()))
     physical = {h.split('.')[0] for h in hosts}
-    check(len(hosts) == len(physical) == 2 and socket.gethostname().split('.')[0] in physical,
-          'Need two exclusive physical nodes')
+    check(len(hosts) == len(physical) == pending['nodes'] and socket.gethostname().split('.')[0] in physical,
+          'Need requested exclusive physical nodes')
     write(folder / 'boot.json', dict(id=jid, **cw.process()))
     with lock(root / 'mpi.lock') as lease:
-        with lock(root.parent.parent / 'direct_fast2_probe.lock', wait=True):
+        with lock(root.parent.parent / (_ledger(pending) + '.lock'), wait=True):
             job, req = inputs()
-            check(read(folder / 'intent.json')['job'] == job and client.reconcile(job) == jid
-                  and read(root.parent.parent / 'direct_fast2_probe.json')['job'] == job
+            check(req == pending and read(folder / 'intent.json')['job'] == job and client.reconcile(job) == jid
+                  and read(root.parent.parent / (_ledger(req) + '.json'))['job'] == job
                   and not (folder / 'owner.json').exists(), 'Wrong or repeated diagnostic owner')
             write(folder / 'hosts', ''.join(h + '\n' for h in hosts))
             write(folder / 'python.txt', req['python'] + '\n')
@@ -228,7 +245,10 @@ def worker():
                 expected = read(root / 'ready.json')['preview']
                 check(all(obs[k] == expected[k] for k in ('ordered_ids', 'counts', 'ratios')),
                       'A56 curriculum diverged from CPU replay')
-                from .dual_performance import report
+                if req.get('triple_probe'):
+                    from .triple_performance import report
+                else:
+                    from .dual_performance import report
                 write(folder / 'performance.json', report(folder, obs))
                 write(folder / 'accepted.json', dict(id=jid, status='PASS', step=56, revision=req['revision'],
                       result_sha=sha(folder / 'result.json'), sampler_match=True, **stamp()))
@@ -240,5 +260,5 @@ def worker():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'submit', 'worker'])
+    parser.add_argument('action', choices=['prepare', 'prepare3', 'submit', 'worker'])
     raise SystemExit(globals()[parser.parse_args().action]())
