@@ -89,7 +89,7 @@ def fixture_trace(first=26, signal=26, last=27):
 def parsed(trace, **updates):
     row=dict(job_state="F", Exit_status=271, comment="Job run at Thu Dec 24 and terminated by root@login4")
     row.update(updates)
-    return op.delete_time(row,trace,op.BLOCKED_B)
+    return op.delete_time(row,trace,"3293759.pbs1")
 
 
 @pytest.mark.parametrize("signal,last",[(26,26),(26,27),(27,27)])
@@ -156,7 +156,7 @@ def test_rotation_during_cooldown(tmp_path,monkeypatch,age,permit):
 
 @pytest.mark.parametrize("change",["ok","wrong_job","no_phase","leftover_result","lost_lease","terminal"])
 def test_peer_already_inside_training(tmp_path,monkeypatch,change):
-    root=tmp_path/"a"
+    root=tmp_path/"b"
     root.mkdir()
     f=root/"attempt"
     f.mkdir()
@@ -173,10 +173,70 @@ def test_peer_already_inside_training(tmp_path,monkeypatch,change):
     monkeypatch.setattr(op.dr.hand.vh,"_phases",lambda f:[] if change=="no_phase" else [{"event":"START"}])
     monkeypatch.setattr(op,"read",lambda p:reads[p.name])
     monkeypatch.setattr(op,"active",lambda p:change!="lost_lease" or p.parent!=root)
-    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid,
+    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid, "arm":"b", "name":"0390_di_b2r",
                                         "queue":"reserved","revision":op.TRAIN,"dual_training":True}}
     if change=="ok":
         op.check_peer(state)
     else:
         with pytest.raises(RuntimeError):
             op.check_peer(state)
+
+
+@pytest.fixture
+def acquire(case):
+    case.update(first=95, reason=op.ACQUIRE)
+    for e in case['events']:
+        e["stage"]="student_generation"
+    case["events"][:0]=[dict(stage="student_weight_sync", event="FINISH", step=i) for i in range(95,99)]
+    case["events"][-1].update(error_type="RayTaskError(ActorUnavailableError)", error=(
+        'ray::PhasedAgentLoopWorker.generate_sequences() (pid=101)\n'
+        '  File "/site/verl/workers/rollout/llm_server.py", line 121, in generate\n'
+        '    server_id, server = await self._acquire_server(\n    ^^^^^^^^\n'
+        f'  File "{op.dr.pc.cw.RELEASE}/direct_verl/scale_topology.py", line 249, in _acquire_server\n'
+        '    rank, handle = await self._load_balancer.acquire.remote(\n    ^^^^^^\n'
+        'ray.exceptions.ActorUnavailableError: The actor 721a8f654971b78cab2ac75301000000 is unavailable: '
+        'The actor is temporarily unavailable: RpcError: RPC error: Cancelling all calls rpc_code: 14. '
+        'The task may or may not have been executed on the actor.'))
+    return case
+
+
+def test_acquire(acquire):
+    assert op.verify_cause(**acquire) == "RAY_ACQUIRE_CANCELLED"
+
+
+@pytest.mark.parametrize("change", ["missing_sync","wrong_origin","other_error","wrong_code","earlier_error",
+                                   "wrong_stage","signal","late","before","after_exit","stale","wrong_type"])
+def test_ambiguous_acquire(acquire,change):
+    c=acquire
+    start,err=c["events"][-2:]
+    if change=="missing_sync": del c["events"][2]
+    if change=="wrong_origin": err["error"]=err["error"].replace("direct_verl/","another/")
+    if change=="other_error": err["error"]=err["error"].replace('\n','\n    RuntimeError: failure\n',1)
+    if change=="wrong_code": err["error"]=err["error"].replace("rpc_code: 14","rpc_code: 13")
+    if change=="earlier_error": c["events"][0]["error"]="CUDA error"
+    if change=="wrong_stage": err["stage"]=start["stage"]="validation_generation"
+    if change=="signal": c["outcome"]["signals"]=[]
+    if change=="late": err["utc"]=ts(17); c["outcome"]["utc"]=ts(20)
+    if change=="before": err["utc"]=ts(-1)
+    if change=="after_exit": err["utc"]=ts(5)
+    if change=="stale": c["outcome"]["result_sha"]="unknown"
+    if change=="wrong_type": err["error_type"]="SystemExit"
+    with pytest.raises(RuntimeError):
+        op.verify_cause(**c)
+
+
+@pytest.mark.parametrize("change",["ok","role","queue","other","running","lease","boot","grant","parent"])
+def test_waiting_peer(tmp_path,monkeypatch,change):
+    job=dict(id="3296722.pbs1",arm="b",queue="reserved",dual_training=True,revision=op.TRAIN,name="0390_di_b2r")
+    if change=="role": job["arm"]="a"
+    if change=="queue": job["queue"]="spot"
+    if change=="other": job["id"]="3296723.pbs1"
+    if change in ("boot","grant"): (tmp_path/(change+".json")).touch()
+    monkeypatch.setattr(op.dr,"allowed",lambda a: True)
+    monkeypatch.setattr(op,"read",lambda p:dict(job=job,status="STANDBY",pbs="R" if change=="running" else "Q") if p.name=="reserved.json" or change=="parent" else {})
+    monkeypatch.setattr(op,"active",lambda p:change=="lease")
+    monkeypatch.setattr(op.dr.pw,"bound",lambda a,j:tmp_path)
+    if change=="ok":
+        assert op.waiting_peer()==job
+    else:
+        with pytest.raises(RuntimeError): op.waiting_peer()
