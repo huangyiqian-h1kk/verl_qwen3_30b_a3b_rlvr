@@ -78,3 +78,105 @@ def test_ordinary_handling(monkeypatch,stage):
     r=dict(status=stage,reason="unrelated")
     assert op.reconcile("a",r,None,None)=={"status":stage}
     handle.assert_called_once_with("a",r,None,None)
+
+
+def fixture_trace(first=26, signal=26, last=27):
+    return (f"Job: 3293759.pbs1\n12/24/2026 16:21:{first:02d}  S    delete job request received\n"
+            f"12/24/2026 16:21:{signal:02d} S Job sent signal TermJob on delete\n"
+            f"12/24/2026 16:21:{last:02d} S Job to be deleted at request of root@login4\n")
+
+
+def parsed(trace, **updates):
+    row=dict(job_state="F", Exit_status=271, comment="Job run at Thu Dec 24 and terminated by root@login4")
+    row.update(updates)
+    return op.delete_time(row,trace,op.BLOCKED_B)
+
+
+@pytest.mark.parametrize("signal,last",[(26,26),(26,27),(27,27)])
+def test_root_termjob_clock_tick(signal,last):
+    killed,lines=parsed(fixture_trace(signal=signal,last=last))
+    assert killed.isoformat()==f"2026-12-24T16:21:{signal}+09:00"
+    assert len(lines)==3 and lines[-1].startswith(f"12/24/2026 16:21:{last}")
+
+
+def test_termjob_across_midnight():
+    trace=fixture_trace().replace("12/24/2026 16:21:26","12/24/2026 23:59:59")
+    trace=trace.replace("12/24/2026 16:21:27","12/25/2026 00:00:00")
+    assert parsed(trace)[0].isoformat()=="2026-12-24T23:59:59+09:00"
+
+
+@pytest.mark.parametrize("trace",[
+    fixture_trace(26,25,26),fixture_trace(26,27,26),fixture_trace(25,26,27),
+    fixture_trace().replace("login4","login3"),fixture_trace().replace("root","user"),
+    fixture_trace().replace("3293759","3293758"),fixture_trace().replace("Job: 3293759.pbs1",""),
+    fixture_trace().replace("TermJob","Suspend"),fixture_trace()*2,
+    fixture_trace()+"12/24/2026 16:21:27 S delete job request received\n",
+    fixture_trace()+"Job: 1234.pbs1\n",fixture_trace().replace(" S Job"," Q Job"),
+])
+def test_root_sequence_rejects_ambiguous_trace(trace):
+    with pytest.raises(RuntimeError):
+        parsed(trace)
+
+
+@pytest.mark.parametrize("kwargs",[
+    dict(job_state="R"),dict(Exit_status=0),dict(comment="terminated by someone@login4"),
+    dict(comment="terminated by root@login1"),dict(comment="terminated by root@node1")
+])
+def test_root_sequence_rejects_ambiguous_state(kwargs):
+    with pytest.raises(RuntimeError):
+        parsed(fixture_trace(),**kwargs)
+
+
+@pytest.mark.parametrize("status",["STANDBY","PENDING","BLOCKED","GRANTED","TRAINING"])
+def test_no_rotation_at_startup_or_pending_ticket(tmp_path,monkeypatch,status):
+    monkeypatch.setattr(op.dr,"ROOT",tmp_path)
+    monkeypatch.setattr(op.dr,"BASE",tmp_path)
+    monkeypatch.setattr(op.dr,"allowed",lambda a: True)
+    monkeypatch.setattr(op,"read",lambda p:{})
+    monkeypatch.setattr(op,"active",lambda p:False)
+    with pytest.raises(RuntimeError):
+        op.check_peer({"status":status})
+
+
+@pytest.mark.parametrize("age,permit",[(0,True),(1019,True),(1020,False),(1200,False),(-10,False)])
+def test_rotation_during_cooldown(tmp_path,monkeypatch,age,permit):
+    monkeypatch.setattr(op.dr,"ROOT",tmp_path)
+    monkeypatch.setattr(op.dr,"BASE",tmp_path)
+    monkeypatch.setattr(op.dr,"allowed",lambda a: True)
+    monkeypatch.setattr(op,"read",lambda p:{})
+    monkeypatch.setattr(op,"active",lambda p:False)
+    monkeypatch.setattr(op,"now",lambda:op._kill)
+    state={"status":"PAUSED","last":{"reason":"EXTERNAL_ROOT","utc":ts(-age)}}
+    if permit:
+        op.check_peer(state)
+    else:
+        with pytest.raises(RuntimeError):
+            op.check_peer(state)
+
+
+@pytest.mark.parametrize("change",["ok","wrong_job","no_phase","leftover_result","lost_lease","terminal"])
+def test_peer_already_inside_training(tmp_path,monkeypatch,change):
+    root=tmp_path/"a"
+    root.mkdir()
+    f=root/"attempt"
+    f.mkdir()
+    if change=="terminal":
+        (f/"outcome.json").touch()
+    jid="3293762.pbs1"
+    reads={"state.json":{},"grant.json":{"id":jid},"owner.json":{"id":jid},
+           "result.json":{"status":"PASS" if change=="leftover_result" else "RUNNING"}}
+    monkeypatch.setattr(op.dr,"ROOT",tmp_path)
+    monkeypatch.setattr(op.dr,"BASE",tmp_path)
+    monkeypatch.setattr(op.dr,"allowed",lambda a: True)
+    monkeypatch.setattr(op.dr.pw,"bound",lambda a,j:f)
+    monkeypatch.setattr(op.dr.hand,"_request",lambda *args:{"root":str(root)})
+    monkeypatch.setattr(op.dr.hand.vh,"_phases",lambda f:[] if change=="no_phase" else [{"event":"START"}])
+    monkeypatch.setattr(op,"read",lambda p:reads[p.name])
+    monkeypatch.setattr(op,"active",lambda p:change!="lost_lease" or p.parent!=root)
+    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid,
+                                        "queue":"reserved","revision":op.TRAIN,"dual_training":True}}
+    if change=="ok":
+        op.check_peer(state)
+    else:
+        with pytest.raises(RuntimeError):
+            op.check_peer(state)

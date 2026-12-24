@@ -19,6 +19,9 @@ from direct_verl import dual_reserved as dr
 from direct_verl.dual_retry import _ray, socket_exit
 
 TRAIN = "9a9c31168ad58e4bd2dbb49359c2400bb4d1891a"
+PREVIOUS_OPERATOR = "c14655a7443869b5229b5148989200454ece49de"
+PREVIOUS_SHA = "72398f68fcdb1b5f5cefda1d370f8b9418b48da6d2e551542044a46e9445081d"
+BLOCKED_B = "3293759.pbs1"
 PRIOR = {"a": "3282195.pbs1", "b": "3285012.pbs1"}
 SHUTDOWN = "BLOCKED: Unverified or conflicting exit: FAIL_application_failure_not_ray_signal_exit"
 INTERRUPTED = "BLOCKED: Unverified SystemExit(1)"
@@ -28,6 +31,27 @@ REV = FILE.parent.name
 OP = sha(FILE)
 at = socket_exit._time
 JST = socket_exit._JST
+
+
+def delete_time(row, trace, jid):
+    """Bind a single delete sequence even when the PBS clock ticks between records."""
+    who = re.fullmatch(r"(?:Job run at .+ and )?terminated by (root@login\d+)",
+                       " ".join(row.get("comment", "").split()))
+    check(row["job_state"] == "F" and str(row["Exit_status"]) == "271" and who,
+          "No attributed Reserved root exit")
+    headers = re.findall(r"^\s*Job:\s*(\S+)", trace, re.M)
+    lines = [" ".join(s.split()) for s in trace.splitlines()
+             if re.search(r"delete job request|Job sent signal|Job to be deleted at request", s, re.I)]
+    check(headers == [jid] and len(lines) == 3, "Ambiguous tracejob history")
+    expected = ("delete job request received", "Job sent signal TermJob on delete",
+                "Job to be deleted at request of " + who[1])
+    times = []
+    for line, message in zip(lines, expected):
+        check(line[19:] == " S " + message, "Unconfirmed root TermJob")
+        times.append(datetime.strptime(line[:19], "%m/%d/%Y %H:%M:%S").replace(tzinfo=JST))
+    check(times[0] <= times[1] <= times[2] and (times[2]-times[0]).total_seconds() <= 1,
+          "Ambiguous root TermJob timing")
+    return times[1], lines
 
 
 def verify_cause(reason, identity, killed, events, outcome, result, digest):
@@ -102,7 +126,7 @@ def prove(a, rs, client):
     days = (now().astimezone(JST).date() - at(outcome["utc"]).astimezone(JST).date()).days + 1
     check(days in (1,2,3), "Outside trace window")
     trace = client.command(["tracejob","-n",str(days),j],timeout=100)
-    killed, lines = socket_exit._delete_time(row,trace,j)
+    killed, lines = delete_time(row,trace,j)
     finished = datetime.strptime(row["mtime"],"%a %b %d %H:%M:%S %Y").replace(tzinfo=JST)
     check(killed <= finished <= now() and (finished-killed).total_seconds() <= 600,
           "Ambiguous PBS completion")
@@ -138,6 +162,71 @@ def reconcile(a, rs, client, parent):
         check(read(path)==proof, "Existing terminal evidence differs")
         event(dr.JOURNAL,"ROOT_EXIT_RECONCILED",arm=a,terminal=proof)
         return dict(status="PAUSED",last=proof)
+
+
+def check_peer(rs):
+    """Only an already executing Direct A or an inactive cooldown may overlap rotation."""
+    a = "a"
+    root = dr.ROOT / a
+    check(dr.allowed(a) and not read(dr.BASE/a/"state.json").get("job"), "A route changed")
+    leased = [active(root/k) for k in dr.LEASES]
+    if rs["status"] == "PAUSED" and not rs.get("job"):
+        last = rs["last"]
+        check(last["reason"] == "EXTERNAL_ROOT" and not any(leased) and not rs.get("folder")
+              and 0 <= (now()-at(last["utc"])).total_seconds() < dr.DELAY-180, "A retry imminent")
+        return
+    check(rs["status"] in ("TRAINING","GRANTED") and all(leased), "A not past startup")
+    job = rs["job"]
+    f = dr.pw.bound(a,job)
+    req = dr.hand._request(root,job,f)
+    check(job["id"] == "3293762.pbs1" and job["revision"] == TRAIN and job["dual_training"]
+          and job["queue"] == "reserved" and req["root"] == str(root)
+          and read(f/"grant.json")["id"] == read(f/"owner.json")["id"] == job["id"]
+          and read(f/"result.json")["status"] == "RUNNING" and dr.hand.vh._phases(f)
+          and not (f/"outcome.json").exists(), "A worker identity or launch phase changed")
+
+
+def precheck():
+    check(not dr.pc.stopped() and read(dr.STOP)==dr.POLICY and dr.DELAY==1200,
+          "Stopped or changed controller")
+    rs=read(dr.BASE/"b"/"reserved.json")
+    check(rs["job"]["id"] == BLOCKED_B and rs["reason"] == INTERRUPTED, "B changed")
+    proof=prove("b",rs,PBS(dr.BASE/"observation.jsonl"))
+    print("PROVED",proof,flush=True)
+    check(proof["id"]==BLOCKED_B and proof["checkpoint"]==80 and proof["evidence"]=="DRIVER_INTERRUPTED",
+          "Unexpected B proof")
+    check_peer(read(dr.BASE/"a"/"reserved.json"))
+    for k in ("supervisor","heartbeat"):
+        h=read(dr.BASE/(k+".json"))
+        check(h["revision"]==TRAIN and h["handoff_revision"]==PREVIOUS_OPERATOR
+              and h["signal_operator_sha"]==PREVIOUS_SHA and h["mode"]==dr.MODE
+              and h["reserved_root_retry_seconds"]==1200 and dr.hand.vh._fresh(h,180),
+              "Unexpected previous operator")
+    check(read(dr.BASE/"b"/"reserved.json")==rs and not dr.pc.stopped()
+          and all(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock")),
+          "Operator or B changed")
+
+
+def upgrade():
+    # The previous watch holds watch.lock for its lifetime. Only its own loop fence
+    # is used. Active training checks the per-arm run directory, never this marker.
+    stop=dr.EXEC/"STOP"
+    with lock(dr.BASE/"dual_switch.lock"):
+        precheck()
+        token=dict(operator=REV,nonce=uuid.uuid4().hex,**stamp())
+        with stop.open("x") as file:
+            json.dump(token,file)
+        event(dr.JOURNAL,"SIGNAL_OPERATOR_DRAIN",operator=REV,prior=PREVIOUS_OPERATOR,job=BLOCKED_B)
+        deadline=time.monotonic()+210
+        while any(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock")):
+            check(time.monotonic()<deadline, "Previous operator still running")
+            time.sleep(2)
+        check(read(stop)==token and read(dr.STOP)==dr.POLICY and not (dr.BASE/"STOP").exists(),
+              "Operator fence changed")
+        stop.rename(dr.EXEC/("drained_"+token["nonce"]+".json"))
+        # The normal watch loop re-proves B under watch.lock before writing.
+        child=dr.spawn("supervise")
+        print("SIGNAL_OPERATOR",REV,child.pid,stamp(),flush=True)
 
 
 def inspect():
@@ -186,12 +275,17 @@ if __name__=="__main__":
           and FILE==dr.EXEC/"operators"/REV/"direct_dual_signal.py" and read(dr.STOP)==dr.POLICY,
           "Wrong release, operator or previous-controller fence")
     dr.ARGS=[sys.executable,"-B","-E","-s","-u",str(FILE),OP]
-    if role=="inspect":
+    if role=="precheck":
+        precheck()
+    elif role=="upgrade":
+        upgrade()
+    elif role=="inspect":
         inspect()
     elif role=="install":
         install()
     elif role in ("supervise","watch"):
         check(not dr.pc.stopped(), "Operator stopped")
+        socket_exit._delete_time=delete_time
         dr.handle=reconcile
         dr.metadata=lambda:dict(META(),handoff_revision=REV,signal_operator_sha=OP)
         (dr.supervise if role=="supervise" else dr.watch)()
