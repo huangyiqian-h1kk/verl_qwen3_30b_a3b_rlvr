@@ -1,6 +1,6 @@
 """Run the 9a9c311 Direct watcher with time-bound evidence for interrupted Ray shutdowns.
 
-Only the original watcher handles grants and qsub. The overlay resolves three
+Only the original watcher handles grants and qsub. The overlay resolves four
 specific blocked signatures under its watch lock. No training files are changed.
 """
 from datetime import datetime, timezone
@@ -19,14 +19,15 @@ from direct_verl import dual_reserved as dr
 from direct_verl.dual_retry import _ray, socket_exit
 
 TRAIN = "9a9c31168ad58e4bd2dbb49359c2400bb4d1891a"
-PREVIOUS_OPERATOR = "e460e8ad6dd644c6f7762b316f7f361cd9283044"
-PREVIOUS_SHA = "0c44a1ad8c3cfd634a5ff214235f9b279d82b5b03bb4ccd6ed367280bd61f800"
-BLOCKED_A = "3294982.pbs1"
+PREVIOUS_OPERATOR = "3a75a1fdef32e1aca0c8451c5842e8d88f45a85e"
+PREVIOUS_SHA = "ee7478dc5463d3b841abb2614c0fb8b9ae16429e198edf51f88fb3a2c01ab8bd"
+BLOCKED_B = "3298178.pbs1"
 PRIOR = {"a": "3282195.pbs1", "b": "3285012.pbs1"}
 SHUTDOWN = "BLOCKED: Unverified or conflicting exit: FAIL_application_failure_not_ray_signal_exit"
 INTERRUPTED = "BLOCKED: Unverified SystemExit(1)"
 ACQUIRE = "BLOCKED: unrecognized or chained Ray failure"
-CAUSES = (SHUTDOWN, INTERRUPTED, ACQUIRE)
+UPDATE_RPC = "BLOCKED: Independent phase failure: ActorUnavailableError"
+CAUSES = (SHUTDOWN, INTERRUPTED, ACQUIRE, UPDATE_RPC)
 HANDLE, META = dr.handle, dr.metadata
 FILE = Path(__file__).resolve()
 REV = FILE.parent.name
@@ -87,17 +88,29 @@ def verify_cause(reason, identity, killed, events, outcome, result, digest, firs
     end = at(outcome["utc"])
     check(all(1 <= (t - killed).total_seconds() <= 30 for t in (end, at(err["utc"]))),
           "Unproven exit ordering")
-    if reason == ACQUIRE:
+    if reason == UPDATE_RPC:
+        # A direct actor call can raise the raw Ray exception during the update.
+        # A missing worker by itself never establishes an administrative exit.
+        syncs = [e["step"] for e in events if (e["stage"], e["event"]) == ("student_weight_sync", "FINISH")]
+        check(err["stage"] == "student_update" and err["error_type"] == "ActorUnavailableError"
+              and _ray._RPC.fullmatch("ray.exceptions.ActorUnavailableError: " + err["error"])
+              and outcome["signals"] == [15] and 1 <= (at(err["utc"])-killed).total_seconds() <= 15
+              and at(err["utc"]) <= end, "Unverified update cancellation")
+        check(first is not None and syncs and first < err["step"] <= 200
+              and syncs == list(range(first, err["step"])), "Unexpected pre-update sync history")
+    elif reason == ACQUIRE:
         check(err["stage"] == "student_generation" and err["error_type"] == "RayTaskError(ActorUnavailableError)"
               and outcome["signals"] == [15] and 1 <= (at(err["utc"])-killed).total_seconds() <= 15
               and at(err["utc"]) <= end, "Unverified generation cancellation")
         check_acquire(events, first)
     else:
         check((err["error_type"], err["error"]) == ("SystemExit", "1"), "Unrelated training error")
-    if reason in (INTERRUPTED, ACQUIRE):
+    if reason in (INTERRUPTED, ACQUIRE, UPDATE_RPC):
         check(result == dict(status="RUNNING", identity=identity, at_utc=result["at_utc"])
               and at(result["at_utc"]) <= at(start["utc"]) and outcome["result_sha"] == digest,
               "Unbound interrupted driver")
+        if reason == UPDATE_RPC:
+            return "RAY_UPDATE_CANCELLED"
         return "RAY_ACQUIRE_CANCELLED" if reason == ACQUIRE else "DRIVER_INTERRUPTED"
     check(reason == SHUTDOWN and result["status"] == "FAIL"
           and result["error"] == "[Errno 32] Broken pipe", "Unexpected result")
@@ -121,6 +134,24 @@ def verify_cause(reason, identity, killed, events, outcome, result, digest, firs
               and digest == "b7b109cc0240202e8a0c7772d6e14251a4668ca22c0075c496b60b5938c13bc1"
               and 0 < (finish - end).total_seconds() < 2, "Unbound late result")
     return "RAY_SHUTDOWN_PIPE"
+
+
+def verify_publication(folder, req, done, killed):
+    """Recover only from complete saved state after a clean, ordered prefix."""
+    first = req["start"]
+    expected = {f"sync_{i}.json" for i in range(first, done + 1)}
+    check({p.name for p in folder.glob("sync_*.json")} == expected
+          and {p.name for p in folder.glob("update_*.json")} ==
+          {f"update_{i}.json" for i in range(first+1, done+1)}, "Unconfirmed partial update")
+    for i in range(first, done + 1):
+        s = read(folder/f"sync_{i}.json")
+        check(s["step"] == i and s["identity"] == req["identity"] and s["status"] == "PASS"
+              and s["replicas"] == 4 and at(s["at_utc"]) < killed, "Unbound sync receipt")
+        if i > first:
+            u = read(folder/f"update_{i}.json")
+            check(u["identity"] == req["identity"] and u["step"] == i
+                  and u["optimizer_updates_per_rollout_batch"] == 1 and u["direct"]["status"] == "PASS"
+                  and u["verifier"]["status"] == "PASS", "Incomplete prior update")
 
 
 def prove(a, rs, client):
@@ -165,6 +196,10 @@ def prove(a, rs, client):
     check(step >= max(dr.route.TARGET[a],req["start"],state["last"]["checkpoint"])
           and not any(not (p/"mopd_complete.json").is_file()
                       for p in (root/"checkpoints").glob("global_step_*")), "Incomplete checkpoint")
+    if kind == "RAY_UPDATE_CANCELLED":
+        check(at(outcome["utc"]) < finished and step <= done
+              and done < req["limit"] and grant["start"] == req["start"], "Invalid update boundary")
+        verify_publication(f, req, done, killed)
     proof = dr.receipts.boundary(root,req,step)
     return dict(id=j, reason="EXTERNAL_ROOT", exit_status=271, checkpoint=step,
                 sampler=proof["sampler"]["sha256"], utc=finished.astimezone(timezone.utc).isoformat(),
@@ -191,188 +226,70 @@ def reconcile(a, rs, client, parent):
 
 
 def check_peer(rs):
-    """Only an already executing Direct B or an inactive cooldown may overlap rotation."""
-    a = "b"
+    """Only an already executing Direct A or an inactive cooldown may overlap rotation."""
+    a = "a"
     root = dr.ROOT / a
-    check(dr.allowed(a) and not read(dr.BASE/a/"state.json").get("job"), "B route changed")
+    check(dr.allowed(a) and not read(dr.BASE/a/"state.json").get("job"), "A route changed")
     leased = [active(root/k) for k in dr.LEASES]
     if rs["status"] == "PAUSED" and not rs.get("job"):
         last = rs["last"]
         check(last["reason"] == "EXTERNAL_ROOT" and not any(leased) and not rs.get("folder")
-              and 0 <= (now()-at(last["utc"])).total_seconds() < dr.DELAY-180, "B retry imminent")
+              and 0 <= (now()-at(last["utc"])).total_seconds() < dr.DELAY-180, "A retry imminent")
         return
-    check(rs["status"] in ("TRAINING","GRANTED") and all(leased), "B not past startup")
+    check(rs["status"] in ("TRAINING","GRANTED") and all(leased), "A not past startup")
     job = rs["job"]
     f = dr.pw.bound(a,job)
     req = dr.hand._request(root,job,f)
-    check(job["arm"] == a and job["name"] == "0390_di_b2r" and dr.pbs.ID.fullmatch(job["id"]) and job["revision"] == TRAIN and job["dual_training"]
+    check(job["arm"] == a and job["name"] == "0390_di_a2r" and dr.pbs.ID.fullmatch(job["id"]) and job["revision"] == TRAIN and job["dual_training"]
           and job["queue"] == "reserved" and req["root"] == str(root)
           and read(f/"grant.json")["id"] == read(f/"owner.json")["id"] == job["id"]
           and read(f/"result.json")["status"] == "RUNNING" and dr.hand.vh._phases(f)
-          and not (f/"outcome.json").exists(), "B worker identity or launch phase changed")
+          and not (f/"outcome.json").exists(), "A worker identity or launch phase changed")
 
 
-def precheck(queued=False):
+def precheck():
     check(not dr.pc.stopped() and read(dr.STOP)==dr.POLICY and dr.DELAY==1200,
           "Stopped or changed controller")
-    rs=read(dr.BASE/"a"/"reserved.json")
-    check(rs["job"]["id"] == BLOCKED_A and rs["reason"] == ACQUIRE, "A changed")
-    proof=prove("a",rs,PBS(dr.BASE/"observation.jsonl"))
+    rs=read(dr.BASE/"b"/"reserved.json")
+    check(rs["job"]["id"] == BLOCKED_B and rs["reason"] == UPDATE_RPC, "B changed")
+    proof=prove("b",rs,PBS(dr.BASE/"observation.jsonl"))
     print("PROVED",proof,flush=True)
-    check(proof["id"]==BLOCKED_A and proof["checkpoint"]==95 and proof["evidence"]=="RAY_ACQUIRE_CANCELLED",
-          "Unexpected A proof")
-    if queued:
-        waiting_peer()
-    else:
-        check_peer(read(dr.BASE/"b"/"reserved.json"))
+    check(proof["id"]==BLOCKED_B and proof["checkpoint"]==85 and proof["evidence"]=="RAY_UPDATE_CANCELLED",
+          "Unexpected B proof")
+    check_peer(read(dr.BASE/"a"/"reserved.json"))
+    prior=dr.EXEC/"operators"/PREVIOUS_OPERATOR
+    check(sha(prior/"direct_dual_signal.py")==PREVIOUS_SHA and not (prior/"DRAIN").exists()
+          and not (FILE.parent/"DRAIN").exists(), "Operator changed or draining")
     for k in ("supervisor","heartbeat"):
         h=read(dr.BASE/(k+".json"))
         check(h["revision"]==TRAIN and h["handoff_revision"]==PREVIOUS_OPERATOR
               and h["signal_operator_sha"]==PREVIOUS_SHA and h["mode"]==dr.MODE
               and h["reserved_root_retry_seconds"]==1200 and dr.hand.vh._fresh(h,180),
               "Unexpected previous operator")
-    check(read(dr.BASE/"a"/"reserved.json")==rs and not dr.pc.stopped()
+    check(read(dr.BASE/"b"/"reserved.json")==rs and not dr.pc.stopped()
           and all(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock")),
-          "Operator or A changed")
-
-
-def waiting_peer():
-    # Never publish EXEC/STOP during a queued peer's boot or standby handshake.
-    b = read(dr.BASE/"b/reserved.json")
-    job = b.get("job") or {}
-    check(b["status"] == "STANDBY" and b.get("pbs") == "Q" and job.get("id") == "3296722.pbs1"
-          and job["arm"] == "b" and job["queue"] == "reserved" and job["dual_training"]
-          and job["revision"] == TRAIN and job["name"] == "0390_di_b2r"
-          and dr.allowed("b") and not read(dr.BASE/"b/state.json").get("job")
-          and not any(active(dr.ROOT/"b"/k) for k in dr.LEASES), "Peer no longer waiting")
-    f = dr.pw.bound("b",job)
-    check(not any((f/(k+".json")).exists() for k in ("boot","grant","owner","result","outcome","revoked")),
-          "Peer began startup")
-    return job
-
-
-def idle_upgrade(commit):
-    """One-time handoff on login4 for two known idle operators, without a worker stop."""
-    import os, select, signal, socket
-    check(socket.gethostname().split(".")[0]=="login4", "Wrong operator host")
-    sup, watcher = 4114219, 4114516
-    old = FILE.parent.parent / PREVIOUS_OPERATOR / FILE.name
-    check(sha(old)==PREVIOUS_SHA and not (FILE.parent/"DRAIN").exists(), "Operator file changed")
-    headers = {sup: ("supervise",1,131765957), watcher: ("watch",sup,131766045)}
-    fds = {pid: os.pidfd_open(pid) for pid in headers}
-    def process(pid):
-        role,parent,ticks = headers[pid]
-        p = Path("/proc") / str(pid)
-        stat = (p/"stat").read_text().split()
-        cmd = (p/"cmdline").read_bytes().decode().split(chr(0))
-        check(p.stat().st_uid==os.getuid() and int(stat[3])==parent and int(stat[21])==ticks
-              and (p/"cwd").resolve(strict=True)==Path.cwd() and (p/"exe").samefile(sys.executable)
-              and cmd==[sys.executable,"-B","-E","-s","-u",str(old),PREVIOUS_SHA,role,""],
-              "Operator identity changed")
-    def idle():
-        h = read(dr.BASE/"heartbeat.json")
-        s = read(dr.BASE/"supervisor.json")
-        p = Path("/proc") / str(watcher)
-        check(s["pid"]==sup and s["child"]==h["pid"]==watcher
-              and all(x["host"]=="login4" and x["handoff_revision"]==PREVIOUS_OPERATOR
-                      and x["signal_operator_sha"]==PREVIOUS_SHA for x in (s,h)), "Operator changed")
-        return (dr.hand.vh._fresh(h,7) and h["arms"]["a"]["status"]=="BLOCKED"
-                and h["arms"]["b"]["status"]=="STANDBY"
-                and (p/"wchan").read_text().strip() in ("hrtimer_nanosleep","do_nanosleep")
-                and not (p/"task"/str(watcher)/"children").read_text().strip())
-    with lock(dr.BASE/"dual_switch.lock"):
-        precheck(queued=True)
-        job = waiting_peer()
-        row = PBS(dr.BASE/"observation.jsonl").observe(job)
-        check(row["job_state"]=="Q" and dr.pbs.nodes_for(row)==2, "B no longer queued")
-        end = time.monotonic()+100
-        while not idle():
-            check(time.monotonic()<end, "No idle window")
-            time.sleep(.5)
-        for pid in headers:
-            process(pid)
-        check(waiting_peer()==job and read(dr.BASE/"a/reserved.json")["status"]=="BLOCKED"
-              and not dr.pc.stopped() and idle(), "Lost idle window")
-        if not commit:
-            print("IDLE_VERIFIED", stamp(), flush=True)
-            return
-        # Only retire the specific previous supervisor and its idle child. PBS jobs
-        # do not receive signals. If B starts, its worker can wait for the new grant.
-        event(dr.JOURNAL,"IDLE_SIGNAL_HANDOFF",old=PREVIOUS_OPERATOR,new=REV,peer=job["id"],
-              target=BLOCKED_A,controllers=headers,signal="SIGTERM")
-        check(idle(),"Operator woke during journal write")
-        for pid in (sup,watcher):
-            poll = select.poll()
-            poll.register(fds[pid], select.POLLIN)
-            signal.pidfd_send_signal(fds[pid],signal.SIGTERM)
-            check(poll.poll(2500), "Operator has not exited")
-            event(dr.JOURNAL,"IDLE_OPERATOR_EXIT",pid=pid,prior=PREVIOUS_OPERATOR)
-        check(not any(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock"))
-              and not dr.pc.stopped() and read(dr.STOP)==dr.POLICY,"Operator fence changed")
-        child=dr.spawn("supervise")
-        print("SIGNAL_OPERATOR",REV,child.pid,stamp(),flush=True)
+          "Operator or B changed")
 
 
 def upgrade():
-    # The previous watch holds watch.lock for its lifetime. Only its own loop fence
-    # is used. Active training checks the per-arm run directory, never this marker.
-    stop=dr.EXEC/"STOP"
+    # Only the old operator sees its private DRAIN. No shared STOP or PBS mutation.
+    prior=dr.EXEC/"operators"/PREVIOUS_OPERATOR
+    drain=prior/"DRAIN"
     with lock(dr.BASE/"dual_switch.lock"):
         precheck()
         token=dict(operator=REV,nonce=uuid.uuid4().hex,**stamp())
-        with stop.open("x") as file:
+        event(dr.JOURNAL,"SIGNAL_OPERATOR_DRAIN",operator=REV,prior=PREVIOUS_OPERATOR,job=BLOCKED_B)
+        with drain.open("x") as file:
             json.dump(token,file)
-        event(dr.JOURNAL,"SIGNAL_OPERATOR_DRAIN",operator=REV,prior=PREVIOUS_OPERATOR,job=BLOCKED_A)
         deadline=time.monotonic()+210
         while any(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock")):
             check(time.monotonic()<deadline, "Previous operator still running")
             time.sleep(2)
-        check(read(stop)==token and read(dr.STOP)==dr.POLICY and not (dr.BASE/"STOP").exists(),
-              "Operator fence changed")
-        stop.rename(dr.EXEC/("drained_"+token["nonce"]+".json"))
-        # The normal watch loop re-proves A under watch.lock before writing.
+        check(read(drain)==token and read(dr.STOP)==dr.POLICY and not dr.pc.stopped()
+              and not (FILE.parent/"DRAIN").exists(), "Operator fence changed")
+        # Keep the prior DRAIN as a fence. Only the new watch loop may reconcile B.
         child=dr.spawn("supervise")
         print("SIGNAL_OPERATOR",REV,child.pid,stamp(),flush=True)
-
-
-def inspect():
-    client = PBS(dr.BASE/"observation.jsonl")
-    check(read(dr.STOP)==dr.POLICY and not dr.pc.stopped(), "Control changed")
-    names = {f"0390_di_{a}{suffix}" for a in "ab" for suffix in ("2r","3r","3")}
-    check(not any(r["Job_Name"] in names and r["job_state"] not in dr.pbs.TERMINAL
-                  for r in client.live().values()),"Active formal tickets")
-    for a in "ab":
-        rs=read(dr.BASE/a/"reserved.json")
-        check(rs["job"]["id"] == PRIOR[a], "Attempt changed")
-        print("PROVED",a,prove(a,rs,client),flush=True)
-
-
-def install():
-    # Cooperative shutdown using only the idle execution's own private stop marker.
-    stop=dr.EXEC/"STOP"
-    with lock(dr.BASE/"dual_switch.lock"):
-        inspect()
-        for k in ("supervisor","heartbeat"):
-            h=read(dr.BASE/(k+".json"))
-            check(h["revision"]==TRAIN and h["handoff_revision"]==TRAIN and h["mode"]==dr.MODE
-                  and dr.hand.vh._fresh(h,180), "Unrecognized live operator")
-        locks=[dr.BASE/k for k in ("supervisor.lock","watch.lock")]
-        check(all(active(p) for p in locks) and not dr.pc.stopped(), "Controller not ready")
-        token=dict(operator=REV,nonce=uuid.uuid4().hex,**stamp())
-        with stop.open("x") as file:
-            json.dump(token,file)
-        event(dr.JOURNAL,"IDLE_OPERATOR_DRAIN",operator=REV,prior=TRAIN)
-        deadline=time.monotonic()+100
-        while any(active(p) for p in locks):
-            check(time.monotonic()<deadline, "Prior operator still running")
-            time.sleep(2)
-        check(read(stop)==token and read(dr.STOP)==dr.POLICY and not (dr.BASE/"STOP").exists(),
-              "Operator fence changed")
-        check(all(read(dr.BASE/a/"reserved.json")["status"]=="BLOCKED"
-                  and not any(active(dr.ROOT/a/k) for k in dr.LEASES) for a in "ab"),"Writer changed")
-        stop.rename(dr.EXEC/("drained_"+token["nonce"]+".json"))
-        child=dr.spawn("supervise")
-        print("DUAL_SIGNAL_OPERATOR",REV,child.pid,stamp(),flush=True)
 
 
 if __name__=="__main__":
@@ -383,14 +300,8 @@ if __name__=="__main__":
     dr.ARGS=[sys.executable,"-B","-E","-s","-u",str(FILE),OP]
     if role=="precheck":
         precheck()
-    elif role in ("idlecheck","idleupgrade"):
-        idle_upgrade(role=="idleupgrade")
     elif role=="upgrade":
         upgrade()
-    elif role=="inspect":
-        inspect()
-    elif role=="install":
-        install()
     elif role in ("supervise","watch"):
         check(not dr.pc.stopped(), "Operator stopped")
         # Future upgrades can drain this operator without signalling queued workers.

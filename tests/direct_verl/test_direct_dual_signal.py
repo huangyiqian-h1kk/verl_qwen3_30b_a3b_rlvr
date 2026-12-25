@@ -156,7 +156,7 @@ def test_rotation_during_cooldown(tmp_path,monkeypatch,age,permit):
 
 @pytest.mark.parametrize("change",["ok","wrong_job","no_phase","leftover_result","lost_lease","terminal"])
 def test_peer_already_inside_training(tmp_path,monkeypatch,change):
-    root=tmp_path/"b"
+    root=tmp_path/"a"
     root.mkdir()
     f=root/"attempt"
     f.mkdir()
@@ -173,7 +173,7 @@ def test_peer_already_inside_training(tmp_path,monkeypatch,change):
     monkeypatch.setattr(op.dr.hand.vh,"_phases",lambda f:[] if change=="no_phase" else [{"event":"START"}])
     monkeypatch.setattr(op,"read",lambda p:reads[p.name])
     monkeypatch.setattr(op,"active",lambda p:change!="lost_lease" or p.parent!=root)
-    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid, "arm":"b", "name":"0390_di_b2r",
+    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid, "arm":"a", "name":"0390_di_a2r",
                                         "queue":"reserved","revision":op.TRAIN,"dual_training":True}}
     if change=="ok":
         op.check_peer(state)
@@ -225,18 +225,109 @@ def test_ambiguous_acquire(acquire,change):
         op.verify_cause(**c)
 
 
-@pytest.mark.parametrize("change",["ok","role","queue","other","running","lease","boot","grant","parent"])
-def test_waiting_peer(tmp_path,monkeypatch,change):
-    job=dict(id="3296722.pbs1",arm="b",queue="reserved",dual_training=True,revision=op.TRAIN,name="0390_di_b2r")
-    if change=="role": job["arm"]="a"
-    if change=="queue": job["queue"]="spot"
-    if change=="other": job["id"]="3296723.pbs1"
-    if change in ("boot","grant"): (tmp_path/(change+".json")).touch()
-    monkeypatch.setattr(op.dr,"allowed",lambda a: True)
-    monkeypatch.setattr(op,"read",lambda p:dict(job=job,status="STANDBY",pbs="R" if change=="running" else "Q") if p.name=="reserved.json" or change=="parent" else {})
-    monkeypatch.setattr(op,"active",lambda p:change=="lease")
-    monkeypatch.setattr(op.dr.pw,"bound",lambda a,j:tmp_path)
+@pytest.fixture
+def update_rpc(case):
+    case.update(first=80, reason=op.UPDATE_RPC)
+    for e in case["events"]:
+        e.update(stage="student_update",step=87)
+    case["events"][:0]=[dict(stage="student_weight_sync",event="FINISH",step=i) for i in range(80,87)]
+    case["events"][-1].update(error_type="ActorUnavailableError",error=(
+        "The actor 141d5f712d3ecb9d26e16bc201000000 is unavailable: "
+        "The actor is temporarily unavailable: RpcError: RPC error: Socket closed rpc_code: 14. "
+        "The task may or may not have been executed on the actor."))
+    return case
+
+
+def test_update_rpc(update_rpc):
+    assert op.verify_cause(**update_rpc) == "RAY_UPDATE_CANCELLED"
+
+
+@pytest.mark.parametrize("change", ["sync_gap","wrong_step","no_step","prior_failure","wrong_code",
+                                   "phase","extra","wrong_signal","late","before","after_exit","digest",
+                                   "wrong_type","wrong_cause","already_done","wrong_result","too_early"])
+def test_update_must_be_isolated_and_after_termjob(update_rpc,change):
+    c=update_rpc
+    events=c["events"]
+    start,err=events[-2:]
+    if change=="sync_gap": del events[4]
+    if change=="wrong_step": start["step"]=err["step"]=88
+    if change=="no_step": start["step"]=err["step"]=0
+    if change=="prior_failure": events[1]["error_type"]="SystemExit"
+    if change=="wrong_code": err["error"]=err["error"].replace("rpc_code: 14","rpc_code: 13")
+    if change=="phase": start["stage"]=err["stage"]="validation_generation"
+    if change=="extra": err["error"]+="\nCUDA out of memory"
+    if change=="wrong_signal": c["outcome"]["signals"]=[9]
+    if change=="late": err["utc"]=ts(17); c["outcome"]["utc"]=ts(18)
+    if change=="before": err["utc"]=ts(-1)
+    if change=="after_exit": err["utc"]=ts(8)
+    if change=="digest": c["digest"]="altered"
+    if change=="wrong_type": err["error_type"]="WorkerCrashedError"
+    if change=="wrong_cause": c["reason"]=op.INTERRUPTED
+    if change=="already_done": start["step"]=err["step"]=86
+    if change=="wrong_result": c["result"]["status"]="FAIL"
+    if change=="too_early": err["utc"]=ts(.01)
+    with pytest.raises(RuntimeError):
+        op.verify_cause(**c)
+
+
+@pytest.mark.parametrize("change",["ok","missing","extra","late","wrong_sync","wrong_id","failed",
+                                   "bad_count","bad_verifier","stale","unpublished"])
+def test_update_prefix(tmp_path,change):
+    req=dict(start=80,identity="run")
+    for n in (80,81):
+        op.write(tmp_path/f"sync_{n}.json",dict(status="PASS",step=n,identity="run",replicas=4,at_utc=ts(n-85)))
+    s=tmp_path/"sync_81.json"
+    sync=op.read(s)
+    if change=="late": sync["at_utc"]=ts(1)
+    if change=="wrong_sync": sync["replicas"]=6
+    if change=="stale": sync["step"]=80
+    op.write(s,sync)
+    u=dict(identity="run",step=81,optimizer_updates_per_rollout_batch=1,direct={"status":"PASS"},verifier={"status":"PASS"})
+    if change=="wrong_id": u["identity"]="other"
+    if change=="failed": u["direct"]["status"]="FAIL"
+    if change=="bad_count": u["optimizer_updates_per_rollout_batch"]=2
+    if change=="bad_verifier": u["verifier"]["status"]="FAIL"
+    op.write(tmp_path/"update_81.json",u)
+    if change=="extra": (tmp_path/"sync_82.json").touch()
+    if change=="missing": s.unlink()
+    if change=="unpublished": (tmp_path/"update_82.json").touch()
     if change=="ok":
-        assert op.waiting_peer()==job
+        op.verify_publication(tmp_path,req,81,op._kill)
     else:
-        with pytest.raises(RuntimeError): op.waiting_peer()
+        with pytest.raises(RuntimeError):
+            op.verify_publication(tmp_path,req,81,op._kill)
+
+
+@pytest.mark.parametrize("failure",["none","prior_drain","precheck","still_running","halted","new_drain"])
+def test_private_rotation(tmp_path,monkeypatch,failure):
+    base=tmp_path/"base"
+    base.mkdir()
+    prior=tmp_path/"operators"/op.PREVIOUS_OPERATOR
+    prior.mkdir(parents=True)
+    current=tmp_path/"operators"/"current"
+    current.mkdir()
+    monkeypatch.setattr(op.dr,"BASE",base)
+    monkeypatch.setattr(op.dr,"EXEC",tmp_path)
+    monkeypatch.setattr(op.dr,"STOP",tmp_path/"old_STOP")
+    monkeypatch.setattr(op.dr,"JOURNAL",tmp_path/"journal")
+    monkeypatch.setattr(op,"FILE",current/"direct_dual_signal.py")
+    monkeypatch.setattr(op.dr.pc,"stopped",lambda: failure=="halted")
+    monkeypatch.setattr(op,"active",lambda path:failure=="still_running")
+    monkeypatch.setattr(op,"precheck",Mock(side_effect=RuntimeError("blocked") if failure=="precheck" else None))
+    monkeypatch.setattr(op.dr,"spawn",Mock())
+    op.write(op.dr.STOP,op.dr.POLICY)
+    if failure=="prior_drain": (prior/"DRAIN").write_text("keep")
+    if failure=="new_drain": (current/"DRAIN").touch()
+    if failure=="still_running": monkeypatch.setattr(op.time,"monotonic",Mock(side_effect=[0,211]))
+    if failure=="none":
+        op.upgrade()
+        op.dr.spawn.assert_called_once_with("supervise")
+        assert op.read(prior/"DRAIN")["operator"]==op.REV
+    else:
+        with pytest.raises((FileExistsError,RuntimeError)):
+            op.upgrade()
+        op.dr.spawn.assert_not_called()
+    assert not (tmp_path/"STOP").exists()
+    assert not (base/"STOP").exists()
+    if failure=="prior_drain": assert (prior/"DRAIN").read_text()=="keep"
+    if failure=="precheck": assert not (prior/"DRAIN").exists()
