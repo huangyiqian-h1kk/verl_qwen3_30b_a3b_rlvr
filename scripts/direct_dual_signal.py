@@ -19,9 +19,9 @@ from direct_verl import dual_reserved as dr
 from direct_verl.dual_retry import _ray, socket_exit
 
 TRAIN = "9a9c31168ad58e4bd2dbb49359c2400bb4d1891a"
-PREVIOUS_OPERATOR = "3a75a1fdef32e1aca0c8451c5842e8d88f45a85e"
-PREVIOUS_SHA = "ee7478dc5463d3b841abb2614c0fb8b9ae16429e198edf51f88fb3a2c01ab8bd"
-BLOCKED_B = "3298178.pbs1"
+PREVIOUS_OPERATOR = "71b1b265d1a11403c62881166970e7bac3aea0d8"
+PREVIOUS_SHA = "b8ca26914f8115b70ca7e62727fafafc73c2486e096c3424ad3137a6da0998c6"
+BLOCKED_A = "3303056.pbs1"
 PRIOR = {"a": "3282195.pbs1", "b": "3285012.pbs1"}
 SHUTDOWN = "BLOCKED: Unverified or conflicting exit: FAIL_application_failure_not_ray_signal_exit"
 INTERRUPTED = "BLOCKED: Unverified SystemExit(1)"
@@ -75,6 +75,17 @@ def check_acquire(events, first):
           "Not an isolated Direct load-balancer disconnect")
 
 
+def check_teacher_start(events):
+    # The two-node bootstrap loads one teacher at a time, before any restore.
+    expected = [(stage, event, domain) for domain in dr.receipts.DOMAINS
+                for stage in ("teacher_init", "teacher_initial_sleep")
+                for event in ("START", "FINISH")]
+    prefix = [(e["stage"], e["event"], e.get("teacher")) for e in events[:-1]]
+    check(len(prefix) % 4 == 1 and prefix == expected[:len(prefix)]
+          and events[-1].get("teacher") == prefix[-1][2]
+          and all(e.get("step") is None for e in events), "Unexpected teacher initialization trace")
+
+
 def verify_cause(reason, identity, killed, events, outcome, result, digest, first=None):
     check(outcome["rc"] == 1 and outcome["signals"] in ([15], [15, 15])
           and result["identity"] == identity and len(events) >= 2, "Missing matching SIGTERM")
@@ -89,15 +100,18 @@ def verify_cause(reason, identity, killed, events, outcome, result, digest, firs
     check(all(1 <= (t - killed).total_seconds() <= 30 for t in (end, at(err["utc"]))),
           "Unproven exit ordering")
     if reason == UPDATE_RPC:
-        # A direct actor call can raise the raw Ray exception during the update.
+        # Ray can return the same direct RPC error during initialization and updates.
         # A missing worker by itself never establishes an administrative exit.
         syncs = [e["step"] for e in events if (e["stage"], e["event"]) == ("student_weight_sync", "FINISH")]
-        check(err["stage"] == "student_update" and err["error_type"] == "ActorUnavailableError"
+        check(err["stage"] in ("student_update", "teacher_init") and err["error_type"] == "ActorUnavailableError"
               and _ray._RPC.fullmatch("ray.exceptions.ActorUnavailableError: " + err["error"])
               and outcome["signals"] == [15] and 1 <= (at(err["utc"])-killed).total_seconds() <= 15
-              and at(err["utc"]) <= end, "Unverified update cancellation")
-        check(first is not None and syncs and first < err["step"] <= 200
-              and syncs == list(range(first, err["step"])), "Unexpected pre-update sync history")
+              and at(err["utc"]) <= end, "Unverified actor cancellation")
+        if err["stage"] == "teacher_init":
+            check_teacher_start(events)
+        else:
+            check(first is not None and syncs and first < err["step"] <= 200
+                  and syncs == list(range(first, err["step"])), "Unexpected pre-update sync history")
     elif reason == ACQUIRE:
         check(err["stage"] == "student_generation" and err["error_type"] == "RayTaskError(ActorUnavailableError)"
               and outcome["signals"] == [15] and 1 <= (at(err["utc"])-killed).total_seconds() <= 15
@@ -110,7 +124,7 @@ def verify_cause(reason, identity, killed, events, outcome, result, digest, firs
               and at(result["at_utc"]) <= at(start["utc"]) and outcome["result_sha"] == digest,
               "Unbound interrupted driver")
         if reason == UPDATE_RPC:
-            return "RAY_UPDATE_CANCELLED"
+            return "RAY_TEACHER_INIT_CANCELLED" if err["stage"] == "teacher_init" else "RAY_UPDATE_CANCELLED"
         return "RAY_ACQUIRE_CANCELLED" if reason == ACQUIRE else "DRIVER_INTERRUPTED"
     check(reason == SHUTDOWN and result["status"] == "FAIL"
           and result["error"] == "[Errno 32] Broken pipe", "Unexpected result")
@@ -196,6 +210,11 @@ def prove(a, rs, client):
     check(step >= max(dr.route.TARGET[a],req["start"],state["last"]["checkpoint"])
           and not any(not (p/"mopd_complete.json").is_file()
                       for p in (root/"checkpoints").glob("global_step_*")), "Incomplete checkpoint")
+    if kind == "RAY_TEACHER_INIT_CANCELLED":
+        check(at(outcome["utc"]) < finished and step == req["start"] == grant["start"]
+              and not any((f/name).exists() for name in ("resume.json", "curriculum_resume.json"))
+              and not any(f.glob("sync_*.json")) and not any(f.glob("update_*.json")),
+              "Teacher startup conflicts with training evidence")
     if kind == "RAY_UPDATE_CANCELLED":
         check(at(outcome["utc"]) < finished and step <= done
               and done < req["limit"] and grant["start"] == req["start"], "Invalid update boundary")
@@ -226,37 +245,57 @@ def reconcile(a, rs, client, parent):
 
 
 def check_peer(rs):
-    """Only an already executing Direct A or an inactive cooldown may overlap rotation."""
-    a = "a"
+    """Only an verified queued or running Direct B or an inactive cooldown may overlap rotation."""
+    a = "b"
     root = dr.ROOT / a
-    check(dr.allowed(a) and not read(dr.BASE/a/"state.json").get("job"), "A route changed")
+    check(dr.allowed(a) and not read(dr.BASE/a/"state.json").get("job"), "B route changed")
     leased = [active(root/k) for k in dr.LEASES]
     if rs["status"] == "PAUSED" and not rs.get("job"):
         last = rs["last"]
         check(last["reason"] == "EXTERNAL_ROOT" and not any(leased) and not rs.get("folder")
-              and 0 <= (now()-at(last["utc"])).total_seconds() < dr.DELAY-180, "A retry imminent")
+              and 0 <= (now()-at(last["utc"])).total_seconds() < dr.DELAY-180, "B retry imminent")
         return
-    check(rs["status"] in ("TRAINING","GRANTED") and all(leased), "A not past startup")
+    if rs["status"] == "STANDBY" and rs.get("job"):
+        job = rs["job"]
+        check(rs.get("pbs") == "Q" and not any(leased) and job["arm"] == a
+              and job["queue"] == "reserved" and job["name"] == "0390_di_b2r"
+              and job["revision"] == TRAIN and job["dual_training"] and dr.pbs.ID.fullmatch(job["id"]),
+              "Unexpected queued peer")
+        f = dr.pw.bound(a,job)
+        check(str(f) == rs["folder"] == job["folder"] and read(f/"submitted.json")["id"] == job["id"]
+              and not any((f/name).exists() for name in ("grant.json","owner.json","boot.json",
+                                                        "outcome.json","terminal.json","revoked.json")),
+              "Queued peer already booting")
+        return
+    check(rs["status"] in ("TRAINING","GRANTED") and all(leased), "B not past startup")
     job = rs["job"]
     f = dr.pw.bound(a,job)
     req = dr.hand._request(root,job,f)
-    check(job["arm"] == a and job["name"] == "0390_di_a2r" and dr.pbs.ID.fullmatch(job["id"]) and job["revision"] == TRAIN and job["dual_training"]
+    check(job["arm"] == a and job["name"] == "0390_di_b2r" and dr.pbs.ID.fullmatch(job["id"]) and job["revision"] == TRAIN and job["dual_training"]
           and job["queue"] == "reserved" and req["root"] == str(root)
           and read(f/"grant.json")["id"] == read(f/"owner.json")["id"] == job["id"]
           and read(f/"result.json")["status"] == "RUNNING" and dr.hand.vh._phases(f)
-          and not (f/"outcome.json").exists(), "A worker identity or launch phase changed")
+          and not (f/"outcome.json").exists(), "B worker identity or launch phase changed")
 
 
 def precheck():
     check(not dr.pc.stopped() and read(dr.STOP)==dr.POLICY and dr.DELAY==1200,
           "Stopped or changed controller")
-    rs=read(dr.BASE/"b"/"reserved.json")
-    check(rs["job"]["id"] == BLOCKED_B and rs["reason"] == UPDATE_RPC, "B changed")
-    proof=prove("b",rs,PBS(dr.BASE/"observation.jsonl"))
+    rs=read(dr.BASE/"a"/"reserved.json")
+    check(rs["job"]["id"] == BLOCKED_A and rs["reason"] == UPDATE_RPC, "A changed")
+    client=PBS(dr.BASE/"observation.jsonl")
+    proof=prove("a",rs,client)
     print("PROVED",proof,flush=True)
-    check(proof["id"]==BLOCKED_B and proof["checkpoint"]==85 and proof["evidence"]=="RAY_UPDATE_CANCELLED",
-          "Unexpected B proof")
-    check_peer(read(dr.BASE/"a"/"reserved.json"))
+    check(proof["id"]==BLOCKED_A and proof["checkpoint"]==95 and proof["evidence"]=="RAY_TEACHER_INIT_CANCELLED",
+          "Unexpected A proof")
+    peer=read(dr.BASE/"b"/"reserved.json")
+    check_peer(peer)
+    if peer["status"] == "STANDBY":
+        row=client.observe(peer["job"])
+        check(row["job_state"]=="Q" and dr.pbs.nodes_for(row)==2, "Peer no longer queued")
+    check(not any(r["Job_Name"] in {"0390_di_a2r","0390_di_a3r","0390_di_a3"}
+                  and r["job_state"] not in dr.pbs.TERMINAL for r in client.live().values()),
+          "Unexpected live A ticket")
     prior=dr.EXEC/"operators"/PREVIOUS_OPERATOR
     check(sha(prior/"direct_dual_signal.py")==PREVIOUS_SHA and not (prior/"DRAIN").exists()
           and not (FILE.parent/"DRAIN").exists(), "Operator changed or draining")
@@ -266,9 +305,10 @@ def precheck():
               and h["signal_operator_sha"]==PREVIOUS_SHA and h["mode"]==dr.MODE
               and h["reserved_root_retry_seconds"]==1200 and dr.hand.vh._fresh(h,180),
               "Unexpected previous operator")
-    check(read(dr.BASE/"b"/"reserved.json")==rs and not dr.pc.stopped()
+    check(read(dr.BASE/"a"/"reserved.json")==rs and read(dr.BASE/"b"/"reserved.json")==peer
+          and not dr.pc.stopped()
           and all(active(dr.BASE/k) for k in ("supervisor.lock","watch.lock")),
-          "Operator or B changed")
+          "Operator or arms changed")
 
 
 def upgrade():
@@ -278,7 +318,7 @@ def upgrade():
     with lock(dr.BASE/"dual_switch.lock"):
         precheck()
         token=dict(operator=REV,nonce=uuid.uuid4().hex,**stamp())
-        event(dr.JOURNAL,"SIGNAL_OPERATOR_DRAIN",operator=REV,prior=PREVIOUS_OPERATOR,job=BLOCKED_B)
+        event(dr.JOURNAL,"SIGNAL_OPERATOR_DRAIN",operator=REV,prior=PREVIOUS_OPERATOR,job=BLOCKED_A)
         with drain.open("x") as file:
             json.dump(token,file)
         deadline=time.monotonic()+210
@@ -287,7 +327,7 @@ def upgrade():
             time.sleep(2)
         check(read(drain)==token and read(dr.STOP)==dr.POLICY and not dr.pc.stopped()
               and not (FILE.parent/"DRAIN").exists(), "Operator fence changed")
-        # Keep the prior DRAIN as a fence. Only the new watch loop may reconcile B.
+        # Keep the prior DRAIN as a fence. Only the new watch loop may reconcile A.
         child=dr.spawn("supervise")
         print("SIGNAL_OPERATOR",REV,child.pid,stamp(),flush=True)
 

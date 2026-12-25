@@ -156,7 +156,7 @@ def test_rotation_during_cooldown(tmp_path,monkeypatch,age,permit):
 
 @pytest.mark.parametrize("change",["ok","wrong_job","no_phase","leftover_result","lost_lease","terminal"])
 def test_peer_already_inside_training(tmp_path,monkeypatch,change):
-    root=tmp_path/"a"
+    root=tmp_path/"b"
     root.mkdir()
     f=root/"attempt"
     f.mkdir()
@@ -173,7 +173,7 @@ def test_peer_already_inside_training(tmp_path,monkeypatch,change):
     monkeypatch.setattr(op.dr.hand.vh,"_phases",lambda f:[] if change=="no_phase" else [{"event":"START"}])
     monkeypatch.setattr(op,"read",lambda p:reads[p.name])
     monkeypatch.setattr(op,"active",lambda p:change!="lost_lease" or p.parent!=root)
-    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid, "arm":"a", "name":"0390_di_a2r",
+    state={"status":"GRANTED","job":{"id":"bad" if change=="wrong_job" else jid, "arm":"b", "name":"0390_di_b2r",
                                         "queue":"reserved","revision":op.TRAIN,"dual_training":True}}
     if change=="ok":
         op.check_peer(state)
@@ -331,3 +331,72 @@ def test_private_rotation(tmp_path,monkeypatch,failure):
     assert not (base/"STOP").exists()
     if failure=="prior_drain": assert (prior/"DRAIN").read_text()=="keep"
     if failure=="precheck": assert not (prior/"DRAIN").exists()
+
+
+@pytest.fixture
+def init_rpc(update_rpc):
+    c=update_rpc
+    events=[dict(stage=s,event=e,teacher="math",utc=ts(-40+i))
+            for i,(s,e) in enumerate([("teacher_init","START"),("teacher_init","FINISH"),
+                                       ("teacher_initial_sleep","START"),("teacher_initial_sleep","FINISH")])]
+    events.append(dict(stage="teacher_init",event="START",teacher="if",utc=ts(-30)))
+    err=c["events"][-1]
+    events.append(dict(stage="teacher_init",event="ERROR",teacher="if",utc=ts(3.2),
+                       error_type=err["error_type"],error=err["error"].replace("Socket closed","Cancelling all calls")))
+    c.update(first=95,events=events)
+    return c
+
+
+@pytest.mark.parametrize("count",[0,1,2,3])
+def test_teacher_interrupt(init_rpc,count):
+    e=init_rpc["events"]
+    domains=op.dr.receipts.DOMAINS
+    prefix=[dict(z,teacher=d) for d in domains[:count] for z in e[:4]]
+    init_rpc["events"]=prefix+[dict(z,teacher=domains[count]) for z in e[-2:]]
+    assert op.verify_cause(**init_rpc)=="RAY_TEACHER_INIT_CANCELLED"
+
+
+@pytest.mark.parametrize("change", ["missing","prior","changed_teacher","wrong_order","sync","bad_phase","signal",
+                                    "too_early","too_late","wrong_error","wrong_driver","training_step","mixed"])
+def test_init_is_not_general_actor_retry(init_rpc,change):
+    e=init_rpc["events"]
+    if change=="missing": del e[1]
+    if change=="prior": e[0]["error"]="out of memory"
+    if change=="changed_teacher": e[-1]["teacher"]="math"
+    if change=="wrong_order": e[0]["teacher"]="if"
+    if change=="sync": e[1].update(stage="student_weight_sync",step=95)
+    if change=="bad_phase": e[-2]["stage"]=e[-1]["stage"]="teacher_initial_sleep"
+    if change=="signal": init_rpc["outcome"]["signals"]=[]
+    if change=="too_early": e[-1]["utc"]=ts(-3)
+    if change=="too_late": e[-1]["utc"]=ts(16)
+    if change=="wrong_error": e[-1]["error"]="CUDA out of memory"
+    if change=="wrong_driver": init_rpc["result"]["status"]="FAIL"
+    if change=="training_step": e[-1]["step"]=e[-2]["step"]=96
+    if change=="mixed": e[-1]["error"]+="\nCUDA error"
+    with pytest.raises(RuntimeError):
+        op.verify_cause(**init_rpc)
+
+
+@pytest.mark.parametrize("change",["none","active","prior_job","name","job_id","queue","pbs","boot","owner",
+                                   "revision","grant","submitted","arm","folder","dual","outcome","terminal"])
+def test_private_rotation_queued_peer(tmp_path,monkeypatch,change):
+    monkeypatch.setattr(op.dr,"ROOT",tmp_path)
+    monkeypatch.setattr(op.dr,"BASE",tmp_path)
+    monkeypatch.setattr(op.dr,"allowed",lambda a:a=="b")
+    monkeypatch.setattr(op.dr.pw,"bound",lambda a,j:tmp_path)
+    monkeypatch.setattr(op,"active",lambda p:change=="active")
+    jid="3305905.pbs1"
+    op.write(tmp_path/"submitted.json",dict(id="3305904.pbs1" if change=="submitted" else jid))
+    (tmp_path/"b").mkdir()
+    op.write(tmp_path/"b"/"state.json",dict(job=change=="prior_job"))
+    job=dict(id=jid,arm="b",name="0390_di_b2r",dual_training=True,queue="reserved",revision=op.TRAIN,folder=str(tmp_path))
+    if change in ("name","queue","revision","arm","folder"):job[change]="wrong"
+    if change=="dual":job["dual_training"]=False
+    if change=="job_id":job["id"]="invalid"
+    if change in ("grant","owner","boot","terminal","outcome"):(tmp_path/(change+".json")).touch()
+    rs=dict(job=job,folder=str(tmp_path),status="STANDBY",pbs="R" if change=="pbs" else "Q")
+    if change=="none":
+        op.check_peer(rs)
+    else:
+        with pytest.raises(RuntimeError):
+            op.check_peer(rs)
