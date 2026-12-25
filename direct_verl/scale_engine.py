@@ -28,12 +28,15 @@ def check(value, message):
         raise RuntimeError("Direct scale: " + message)
 
 
-def verify_metrics(metrics, step, *, training=False, dual_recovery=False):
+def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimized_dual=False):
     """Require real, concurrent backwards and exactly one trainer step."""
     check(type(training) is bool and type(dual_recovery) is bool and type(step) is int
           and ((not training and step == 56) if dual_recovery else 1 <= step <= (200 if training else 2))
           and all(isinstance(x, (float, int)) and math.isfinite(x) for x in metrics.values()),
           "invalid scale step or nonfinite metrics")
+    check(type(optimized_dual) is bool and metrics.get("scale_optimized_dual", 0) == int(optimized_dual)
+          and (not optimized_dual or (training and not dual_recovery and step > 55)),
+          "wrong optimized dual mode")
     reference = dual_recovery or (not training and step == 1)
     required = dict(step=step, world_size=8, probe=0, verified=1, scale_transport_verified=1,
                     optimizer_steps=1, scheduler_steps=1, scale_reward_world=8,
@@ -62,8 +65,14 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False):
                   and not any(k.startswith(("packing_", "pack_", "aligned_")) for k in metrics),
                   "missing same-rollout serial comparison or unexpected packing control")
         else:
-            check(not any(k.startswith(("packing_", "pack_", "serial_", "aligned_")) for k in metrics),
+            check(not any(k.startswith(("packing_", "pack_", "serial_", "aligned_")) for k in metrics)
+                  and "scale_comparison_seconds" not in metrics,
                   "training executed calibration controls")
+            if optimized_dual:
+                check(metrics.get("preclip_norm", 0) > 0 and all(
+                    metrics.get(stage + "_seconds", 0) > 0 for stage in
+                    ("scale_merge", "load_optimizer", "adam", *("scale_mopd_" + d for d in DOMAINS))),
+                    "missing optimized training stages")
     else:
         check(counts == ([512]*4 if step == 1 else [939, 475, 369, 265]), "wrong scale batch")
     check(all("influence_" + d in metrics for d in DOMAINS), "missing influence")
@@ -79,6 +88,33 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False):
     else:
         check(not set(LIMITS).intersection(metrics) and "scale_reference_seconds" not in metrics,
               "timed step included reference calculation")
+    return True
+
+
+def verify_shared_reward(folder, identity, step, metrics):
+    """Require a fresh, complete offload report from the eight shared ranks."""
+    from pathlib import Path
+    from d4_teachers.common import read
+
+    proof = read(Path(folder) / f"shared_reward_{step}.json")
+    check(proof["identity"] == identity and proof["step"] == step == metrics["step"]
+          and metrics["scale_weight_step"] == step - 1 and metrics["scale_optimized_dual"] == 1,
+          "stale shared reward proof")
+    rows = proof["workers"]
+    check([row["rank"] for row in rows] == list(range(8))
+          and sum(row["reward_bytes"] for row in rows) == metrics["scale_reward_bytes"],
+          "incomplete shared rank coverage")
+    for row in rows:
+        offload, times = row["offload"], row["timings"]
+        check(row["step"] == step and row["optimizer_steps"] == row["scheduler_steps"] == 0
+              and row["weight_bytes"] == metrics["scale_weight_bytes"]
+              and row["reward_bytes"] > 0 and offload["rank"] == row["rank"]
+              and offload["threads"] == 1 and offload["buffers"] > 0
+              and 0 <= offload["reserved_gib"] < math.inf,
+              "invalid shared reward worker or retained GPU buffers")
+        check([t["domain"] for t in times] == list(DOMAINS)
+              and all(0 < t["backward_s"] < math.inf and 0 <= t["host_merge_s"] < math.inf
+                      and t["cpu_threads"] == 1 for t in times), "missing reward domain timing")
     return True
 
 

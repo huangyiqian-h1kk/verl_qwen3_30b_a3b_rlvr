@@ -32,6 +32,10 @@ def _fenced(root, state_dir):
 
 def _slot(root, job, queue):
     f = Path(job["folder"])
+    if job.get("optimized_dual") or (queue == "reserved" and job.get("revision") ==
+            "9a9c31168ad58e4bd2dbb49359c2400bb4d1891a"):
+        from . import spot_route
+        return spot_route.handoff_slot(root, job, queue)
     script = f / "stage.pbs"
     dual = job.get("dual_training", False)
     if dual:
@@ -57,6 +61,9 @@ def _slot(root, job, queue):
 
 
 def _request(root, job, f):
+    optimized = job.get("optimized_dual", False)
+    check(type(optimized) is bool and (not optimized or (job["queue"] == "spot"
+          and job.get("dual_training") is True)), "Invalid optimized grant")
     grant = read(f / "grant.json")
     owner = read(f / "owner.json")
     if grant is None:
@@ -92,7 +99,8 @@ def _request(root, job, f):
         and req["stage"] == "train"
         and req["limit"] == 200
         and req["fast_validation"] is True
-        and req["queue"] == "reserved"
+        and req.get("optimized_dual", False) is optimized
+        and req["queue"] == ("spot" if optimized else "reserved")
         and req["job_name"] == job["name"]
         and req["revision"] == job["revision"]
         and (owner is None or (owner["id"] == job["id"] and owner["request_sha"] == grant["request_sha"])),
@@ -290,7 +298,20 @@ def advance(root, client, source_job, successor, state_dir):
             checkpoint = receipts.latest(root, req or plan)
             check((req["start"] if req else 8) <= checkpoint <= 200, "Invalid recovery checkpoint")
             if ended:
-                reason = _terminal(job, row, plan, req, intent, checkpoint, result)
+                try:
+                    reason = _terminal(job, row, plan, req, intent, checkpoint, result)
+                except ValueError:
+                    if not (successor and successor.get("optimized_dual") and intent and req
+                            and _standby(root, successor) and row["job_state"] == "F"
+                            and str(row.get("Exit_status")) == "271"):
+                        raise
+                    from . import spot_route, dual_retry
+                    trace = client.command(["tracejob", "-n", "2", job["id"]])
+                    proof = dual_retry._ray._verify(spot_route.legacy().pc, root.name, job,
+                                                    successor, f, req, intent, row, trace)
+                    event(state_dir / "priority_handoff.jsonl", "RESERVED_RAY_EXIT_VERIFIED",
+                          source=job["id"], successor=successor["id"], proof=proof)
+                    reason = "retired_for_spot"
                 return report("READY", reason, exit_status=row.get("Exit_status"))
             progress = {}
             if req:

@@ -59,7 +59,7 @@ def layouts(arm):
 
 
 def request_nodes(req):
-    if req.get("dual_recovery") or "dual_training" in req:
+    if req.get("dual_recovery") or "dual_training" in req or "optimized_dual" in req:
         return allocation(req)[0]
     if req.get("validation_only"):
         from .val_replay import check_request
@@ -170,6 +170,8 @@ def compose(m, req):
         c.mopd.three_spot = not dual_training
         if dual_training:
             c.mopd.dual_training = True
+            if req.get("optimized_dual"):
+                c.mopd.optimized_dual = True
         if fast:
             c.mopd.fast_validation = True
         if arm == "probe":

@@ -105,7 +105,7 @@ def main():
         plan = {}
     elif req.get("fast_validation"):
         from .val_execution import verify_request
-        if req.get("queue") == "reserved":
+        if req.get("queue") == "reserved" or req.get("optimized_dual"):
             from .priority_worker import verify_grant
         else:
             from .val_continue import verify_grant
@@ -128,7 +128,8 @@ def main():
     elif req.get("validation_only"):
         need(request_nodes(req) == 3, "Expected three validation nodes")
     elif req.get("dual_training"):
-        need(three_spot(req) and req["arm"] in ("a", "b") and req["queue"] == "reserved"
+        need(three_spot(req) and req["arm"] in ("a", "b")
+             and req["queue"] == ("spot" if req.get("optimized_dual") else "reserved")
              and request_nodes(req) == 2, "Wrong formal Direct allocation")
     elif three_spot(req):
         need(request_nodes(req) == 3 and (req["queue"] == "spot" or

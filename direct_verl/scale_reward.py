@@ -1,7 +1,7 @@
-"""Independent REINFORCE replica for Direct scaling probes and 3-node A/B.
+"""Independent REINFORCE replica for Direct scaling probes and parallel A/B training.
 
 Node 1 alone updates the optimizer. The reward replica (on node 2 after
-teacher sleep for the isolated A55 replay, otherwise on node 3) synchronizes
+teacher sleep for optimized two-node layouts, otherwise on node 3) synchronizes
 from the live student. Both use the same verl dispatch and Megatron
 topology. Pairing is by *global* rank, with parameter, shard and data checks.
 """
@@ -17,6 +17,13 @@ from . import engine, scale_engine as wire
 from .gradients import (BATCH, DOMAINS, bank, blocks, inventory, require, shards_for, snapshot,
                         squared_norm, sum_world)
 from .probe import RNG
+from .scale_rollout import dual_training_start
+
+
+# Freeze the arm *and* pool assignment for the lifetime of both worker groups.
+_OPTIMIZED = ("optimized_a", "optimized_b")
+_SHARED = ("dual_recovery", *_OPTIMIZED)
+_TRAINING = ("a", "b", *_OPTIMIZED)
 
 
 def _reserve(update, banks):
@@ -104,9 +111,12 @@ def merge(shards, counts, lr, saved, h, baseline_h=None):
 
 class Student(engine.ActorUpdate):
     """Override grouped backward only. The native Direct optimizer remains in charge."""
-    def __init__(self, actor, step, sock, *, training=False, dual_recovery=False):
+    def __init__(self, actor, step, sock, *, training=False, dual_recovery=False, optimized_dual=False):
         super().__init__(actor, step, False)
         require(not dual_recovery or (not training and step == 56), "unexpected recovery control")
+        if optimized_dual:
+            require(training and not dual_recovery and 55 < step <= 200, "unexpected optimized training control")
+            self.details["scale_optimized_dual"] = 1
         self.dual_recovery = dual_recovery
         self.reference = dual_recovery or (not training and step == 1)
         if dual_recovery:
@@ -281,6 +291,14 @@ def _schedule(c):
     """Freeze the run mode and resume boundary in both worker groups."""
     three = c.get("three_spot", False)
     arm, start, stop = c.direct_arm, c.segment_start, c.segment_limit
+    if c.get("optimized_dual", False) is not False:
+        require(c.get("optimized_dual") is True and c.get("dual_training") is True
+                and c.get("dual_recovery", False) is False and three is False
+                and c.get("fast_validation") is True and c.get("validation_only", False) is False
+                and type(c.scale_nodes) is int and c.scale_nodes == 2 and arm in ("a", "b")
+                and dual_training_start(start, arm) and type(stop) is int and stop == 200,
+                "invalid optimized dual training segment")
+        return "optimized_" + arm, start, stop
     if c.get("dual_recovery", False) is not False:
         require(c.get("dual_recovery") is True and c.get("dual_training", False) is False
                 and three is False and c.get("fast_validation") is True and arm == "a"
@@ -353,7 +371,8 @@ def install_worker(runner):
                 with wire.channel(self.scale_endpoint, step, dist.get_rank(), listener) as sock:
                     result = Student(self.actor.engine, step, sock,
                                      dual_recovery=self.scale_schedule[0] == "dual_recovery",
-                                     training=self.scale_schedule[0] in ("a", "b")).run(
+                                     optimized_dual=self.scale_schedule[0] in _OPTIMIZED,
+                                     training=self.scale_schedule[0] in _TRAINING).run(
                                          super().update_actor, data)
             self.scale_done = step
             del self.scale_endpoint
@@ -414,7 +433,7 @@ def _reward_class():
         @register(dispatch_mode=dispatch, blocking=False)
         def reward_backward(self, data):
             step = _step(data, self)
-            dual = self.scale_schedule[0] == "dual_recovery"
+            dual = self.scale_schedule[0] in _SHARED
             if dual:
                 torch.set_num_threads(1)
             with wire.channel(self.scale_endpoint, step, dist.get_rank()) as sock:
@@ -440,7 +459,8 @@ def init_replica(trainer):
 
     c = trainer.config
     manager = trainer.checkpoint_manager
-    dual = _schedule(c.mopd)[0] == "dual_recovery"
+    mode, start, _ = _schedule(c.mopd)
+    dual = mode in _SHARED
     pool = trainer.resource_pool_manager.resource_pool_dict["teacher_pool" if dual else "reward_pool"]
     if dual:
         trainer.phase_runtime.assert_training_ready()
@@ -468,7 +488,7 @@ def init_replica(trainer):
             rows = reward.prepare_shared_reward()
             _check_parked(rows)
             trainer.phase_runtime.assert_training_ready()
-            trainer.phase_runtime.recorder.event("shared_reward_idle", "VERIFIED", step=55, workers=rows)
+            trainer.phase_runtime.recorder.event("shared_reward_idle", "VERIFIED", step=start, workers=rows)
 
 
 def check_placement(devices):
@@ -498,7 +518,7 @@ def update(trainer, batch):
     require(trainer.checkpoint_manager.student_asleep and start < step <= stop
             and (mode != "calibration" or step == 1),
             "unexpected active rollout or update version")
-    if mode == "dual_recovery":
+    if mode in _SHARED:
         trainer.phase_runtime.assert_training_ready()
         trainer.phase_runtime.recorder.event("shared_reward_ready", "VERIFIED", step=step)
     endpoints = actor.open_replica_channel(step, schedule)
@@ -521,16 +541,19 @@ def update(trainer, batch):
     metrics = engine.read_result(result)["metrics"]
     confirm(rows, metrics, step)
     if mode != "speed":
-        wire.verify_metrics(metrics, step, training=mode in ("a", "b"),
-                            dual_recovery=mode == "dual_recovery")
-    if mode == "dual_recovery":
+        wire.verify_metrics(metrics, step, training=mode in _TRAINING,
+                            dual_recovery=mode == "dual_recovery", optimized_dual=mode in _OPTIMIZED)
+    if mode in _SHARED:
         from d4_teachers.common import write
         offload = [r["offload"] for r in rows]
         _check_parked(offload)
         trainer.phase_runtime.assert_training_ready()
         require(all(len(row["timings"]) == len(DOMAINS) for row in rows), "missing reward timing")
-        write(trainer.folder / f"shared_reward_{step}.json",
-              dict(identity=trainer.config.mopd.identity, step=step,
-                   workers=sorted(rows, key=lambda r: r["rank"])))
+        proof = trainer.folder / f"shared_reward_{step}.json"
+        require(not proof.exists(), "duplicate shared reward result")
+        write(proof, dict(identity=trainer.config.mopd.identity, step=step,
+                          workers=sorted(rows, key=lambda r: r["rank"])))
+        if mode in _OPTIMIZED:
+            wire.verify_shared_reward(trainer.folder, trainer.config.mopd.identity, step, metrics)
         trainer.phase_runtime.recorder.event("shared_reward_idle", "VERIFIED", step=step, workers=offload)
     return result

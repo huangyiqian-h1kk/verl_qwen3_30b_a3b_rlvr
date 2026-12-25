@@ -140,9 +140,11 @@ def _dual_training(req):
     # Both frozen plans bind the positive probe tau. Direct B's sampler uses
     # zero instead, checked below on every update including after restore.
     dual = req.get("dual_training", False)
+    optimized = req.get("optimized_dual", False)
+    need(type(optimized) is bool and (not optimized or dual is True), "Unexpected optimized path")
     need(type(dual) is bool and (not dual or (
         three_spot(req) and not req.get("dual_recovery") and not req.get("validation_only")
-        and req["arm"] in ("a", "b") and req["queue"] == "reserved" and req["stage"] == "train"
+        and req["arm"] in ("a", "b") and req["queue"] == ("spot" if optimized else "reserved") and req["stage"] == "train"
         and req.get("fast_validation") is True and type(req["nodes"]) is int and req["nodes"] == 2
         and dual_training_start(req["start"], req["arm"]) and type(req["limit"]) is int
         and req["start"] <= req["limit"] <= 200
@@ -179,7 +181,7 @@ def check_update(folder, req, step, previous):
         else:
             need(not three and arm == "a" and step == 56, "Wrong dual recovery update")
         scale_scoring.verify_receipt(folder, step)
-        if dual_training:
+        if dual_training and not req.get("optimized_dual"):
             _verify_serial(actor, obs, verifier, rows)
         else:
             from . import scale_engine, dual_forward
@@ -188,8 +190,13 @@ def check_update(folder, req, step, previous):
                  and m["influence_" + d] == obs["influence"][d] for d in DOMAINS),
                  "Parallel actor and reported curriculum differ")
             _verify_gol(verifier, rows)
-            scale_engine.verify_metrics(m, step, dual_recovery=True)
-            dual_forward.verify_receipt(folder, req["identity"])
+            if dual_training:
+                scale_engine.verify_metrics(m, step, training=True, optimized_dual=True)
+                scale_engine.verify_shared_reward(folder, req["identity"], step, m)
+                dual_forward.verify_receipt(folder, req["identity"], step=step, optimized_dual=True)
+            else:
+                scale_engine.verify_metrics(m, step, dual_recovery=True)
+                dual_forward.verify_receipt(folder, req["identity"])
     elif arm in SCALE or three:
         from . import scale_scoring, scale_engine
         scale_scoring.verify_receipt(folder, step)
@@ -285,7 +292,8 @@ def verify_trace(folder, req, *, sync_end=None):
         from . import scale_topology
         need(request_nodes(dict(req, limit=200)) == 2, "Wrong two-node training allocation")
         scale_topology.verify_trace(folder, req["identity"], start, end, nodes=2, training=True,
-                                    sync_end=sync_end, fast_validation=True, dual_training=True)
+                                    sync_end=sync_end, fast_validation=True, dual_training=True,
+                                    **({"optimized_dual": True} if req.get("optimized_dual") else {}))
     elif req.get("dual_recovery"):
         from . import scale_topology
         need(req["dual_recovery"] is True and req.get("fast_validation") is True and req["arm"] == "a"

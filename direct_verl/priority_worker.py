@@ -77,17 +77,25 @@ def authorized(a):
     return receipt
 
 
-def info(a, folder, *, dual=False):
+def info(a, folder, *, dual=False, optimized_dual=False):
     check(
         a in ("a", "b")
         and folder.parent == ROOT / a / "attempts"
         and folder.resolve() == folder
         and len(folder.name) == 32
         and all(c in "0123456789abcdef" for c in folder.name),
-        "Wrong Reserved attempt",
+        "Wrong priority attempt",
     )
+    check(type(dual) is bool and type(optimized_dual) is bool and (not optimized_dual or dual),
+          "Invalid priority worker layout")
     extra = {}
-    if dual:
+    name = cw.DUAL_TRAIN_NAMES[a] if dual else cw.THREE_NAMES[a]["train"] + "r"
+    if optimized_dual:
+        from . import spot_route
+        check((EXEC / a / "optimized_dual.json").is_file(), "Missing dual SPOT admission")
+        extra = dict(dual_training=True, optimized_dual=True, qualification_sha=spot_route.require(a))
+        name = cw.DUAL_SPOT_NAMES[a]
+    elif dual:
         from . import dual_gate
         from . import dual_route
         if dual_route.route(a).exists():
@@ -99,8 +107,8 @@ def info(a, folder, *, dual=False):
     return dict(
         **extra,
         arm=a,
-        queue="reserved",
-        name=cw.DUAL_TRAIN_NAMES[a] if dual else cw.THREE_NAMES[a]["train"] + "r",
+        queue="spot" if optimized_dual else "reserved",
+        name=name,
         folder=str(folder),
         execution=str(EXEC / a),
         revision=REV,
@@ -110,6 +118,10 @@ def info(a, folder, *, dual=False):
 
 
 def render(i):
+    optimized = i.get("optimized_dual", False)
+    check(type(optimized) is bool and i["queue"] == ("spot" if optimized else "reserved")
+          and (not optimized or (i.get("dual_training") is True and i["name"] == cw.DUAL_SPOT_NAMES[i["arm"]]
+                                 and "after" not in i)), "Wrong priority queue")
     argv = [
         sys.executable,
         "-B",
@@ -118,7 +130,7 @@ def render(i):
         "-u",
         "-m",
         "direct_verl.priority_worker",
-        "reserved",
+        "optimized" if optimized else "reserved",
         "--attempt",
         i["folder"],
     ]
@@ -126,8 +138,8 @@ def render(i):
         [
             "#!/bin/bash",
             "#PBS -P " + pbs.PROJECT,
-            "#PBS -q " + pbs.QUEUES["reserved"],
-            "#PBS -v RTYPE=rt_HF",
+            "#PBS -q " + pbs.QUEUES[i["queue"]],
+            *([] if optimized else ["#PBS -v RTYPE=rt_HF"]),
             "#PBS -l select=2" if i.get("dual_training") else "#PBS -l select=3",
             "#PBS -l walltime=24:00:00",
             "#PBS -N " + i["name"],
@@ -150,7 +162,10 @@ def render(i):
 
 def bound(a, job):
     f = Path(job["folder"])
-    if job["queue"] == "spot":
+    if job.get("optimized_dual"):
+        slot = info(a, f, dual=True, optimized_dual=True)
+        body = render(slot)
+    elif job["queue"] == "spot":
         vc = original()
         slot = vc.slot(BASE / a, f)
         body = vc.render(slot)
@@ -172,16 +187,25 @@ def verify_grant(req):
     a = req["arm"]
     authorized(a)
     f = Path(req["folder"])
-    job = read(BASE / a / "reserved.json")["job"]
+    optimized = req.get("optimized_dual", False)
+    queue = "spot" if optimized else "reserved"
+    reserved_state = read(BASE / a / "reserved.json")
+    if optimized:
+        check(optimized is True and not reserved_state.get("job"),
+              "Reserved ticket still outstanding at SPOT grant")
+        job = read(EXEC / a / "spot.json")["job"]
+    else:
+        job = reserved_state["job"]
     check(
-        job["queue"] == "reserved"
+        job["queue"] == queue
         and job["id"] == os.environ["PBS_JOBID"]
         and f == bound(a, job)
-        and req["queue"] == "reserved"
+        and req["queue"] == queue
+        and job.get("optimized_dual", False) is optimized
         and req.get("dual_training", False) is job.get("dual_training", False)
         and req["job_name"] == job["name"]
         and not (f / "revoked.json").exists(),
-        "Not the Reserved owner",
+        "Not the priority owner",
     )
     g = read(f / "grant.json")
     check(
@@ -191,17 +215,22 @@ def verify_grant(req):
         and g["request_sha"] == sha(f / "request.json")
         and g["revision"] == REV
         and req == read(f / "request.json"),
-        "Unbound Reserved grant",
+        "Unbound priority grant",
     )
     spot = read(BASE / a / "state.json").get("job")
     check(not spot or not (Path(spot["folder"]) / "grant.json").exists(), "Concurrent SPOT grant")
 
 
 def reserved(f):
+    return _standby(f, optimized_dual=False)
+
+
+def _standby(f, *, optimized_dual):
     a = f.parent.parent.name
     authorized(a)
-    dual = os.environ["PBS_JOBNAME"] == cw.DUAL_TRAIN_NAMES[a]
-    i = info(a, f, dual=dual)
+    dual = optimized_dual or os.environ["PBS_JOBNAME"] == cw.DUAL_TRAIN_NAMES[a]
+    i = info(a, f, dual=dual, optimized_dual=optimized_dual)
+    state = EXEC / a / "spot.json" if optimized_dual else BASE / a / "reserved.json"
     jid = os.environ["PBS_JOBID"]
     hosts = list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
     unique = {h.split(".")[0] for h in hosts}
@@ -211,10 +240,10 @@ def reserved(f):
         and pwd.getpwuid(os.getuid()).pw_name == pbs.ACCOUNT
         and os.environ["PBS_JOBNAME"] == i["name"]
         and pbs.ID.fullmatch(jid)
-        and os.environ["PBS_QUEUE"] == pbs.QUEUES["reserved"]
+        and os.environ["PBS_QUEUE"] == pbs.QUEUES[i["queue"]]
         and (f / "stage.pbs").read_text() == render(i)
         and read(f / "intent.json")["job"] == dict(i, script_sha=sha(f / "stage.pbs")),
-        "Wrong Reserved boot",
+        "Wrong priority boot",
     )
     write(f / "boot.json", dict(id=jid, **cw.process()))
     write(f / "hosts", "".join(h + "\n" for h in hosts))
@@ -228,7 +257,7 @@ def reserved(f):
             or (EXEC / "STOP").exists()
             or (
                 (EXEC / a / "STOP").exists()
-                or (read(BASE / a / "reserved.json") or {}).get("status") == "BLOCKED"
+                or (read(state) or {}).get("status") == "BLOCKED"
                 or (read(BASE / a / "state.json") or {}).get("status") == "BLOCKED"
             )
             or (
@@ -247,13 +276,15 @@ def reserved(f):
     root = ROOT / a
     with lock(root / "guardian/writer.lock", wait=True) as lease:
         req = read(f / "request.json")
+        check(req.get("optimized_dual", False) is optimized_dual and req["queue"] == i["queue"],
+              "Grant queue differs from standby")
         verify_grant(req)
         ve.verify_request(req)
         check(
             cw.allocation(req) == ((2 if dual else 3), 24)
             and not active(root / "writer.lock")
             and receipts.latest(root, req) == req["start"],
-            "Reserved resume drift",
+            "Priority resume drift",
         )
         write(f / "owner.json", dict(id=jid, request_sha=sha(f / "request.json"), **cw.process()))
         return cw.run_mpi(f, req, lease, pbs.PBS(f / "commands.jsonl"))
@@ -344,14 +375,14 @@ def spot_check(f):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("role", choices=["reserved", "proof", "train"])
+    parser.add_argument("role", choices=["reserved", "optimized", "proof", "train"])
     parser.add_argument("--attempt", type=Path, required=True)
     parser.add_argument("--rank", type=int)
     args = parser.parse_args()
     f = args.attempt.resolve(strict=True)
-    if args.role == "reserved":
+    if args.role in ("reserved", "optimized"):
         try:
-            return reserved(f)
+            return _standby(f, optimized_dual=args.role == "optimized")
         except Exception as e:
             write(f / "worker_error.json", dict(error=repr(e), **cw.process()))
             raise

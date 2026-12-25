@@ -11,7 +11,7 @@ import sys
 
 from d4_teachers.common import digest, file_sha, lock, need, now, read, write
 from . import control, plan
-from .control_worker import DUAL_TRAIN_NAMES, THREE_NAMES, THREE_PREFIX, THREE_SCHEMA, allocation
+from .control_worker import DUAL_SPOT_NAMES, DUAL_TRAIN_NAMES, THREE_NAMES, THREE_PREFIX, THREE_SCHEMA, allocation
 from .scale_rollout import DUAL_FIRST_STEP
 from .val_replay import SOURCE
 
@@ -95,8 +95,10 @@ def _binding(root, execution, p):
                 release=str(plan.RELEASE), sources=plan.sources(), fast_validation=True)
 
 
-def _build(p, binding, folder, start, *, queue="spot", dual_training=False):
-    need(queue in ("spot", "reserved") and type(dual_training) is bool and "dual_training" not in p,
+def _build(p, binding, folder, start, *, queue="spot", dual_training=False, optimized_dual=False):
+    need(queue in ("spot", "reserved") and type(dual_training) is bool and "dual_training" not in p
+         and type(optimized_dual) is bool and "optimized_dual" not in p
+         and (not optimized_dual or dual_training and queue == "spot"),
          "Unknown fast-validation queue or layout")
     req = dict(p, execution=binding["execution"], revision=binding["revision"], release=binding["release"],
                sources=binding["sources"], plan_sha=binding["plan_sha"], fast_validation=True,
@@ -104,6 +106,8 @@ def _build(p, binding, folder, start, *, queue="spot", dual_training=False):
                job_name=THREE_NAMES[p["arm"]]["train"] + ("r" if queue == "reserved" else ""))
     if dual_training:
         req.update(dual_training=True, nodes=2, job_name=DUAL_TRAIN_NAMES[p["arm"]])
+        if optimized_dual:
+            req.update(optimized_dual=True, job_name=DUAL_SPOT_NAMES[p["arm"]])
     allocation(req)
     return req
 
@@ -131,9 +135,11 @@ def _native(m, req, cpu):
     if req.get("dual_training"):
         nodes, _ = allocation(req)
         # Same CPU placeholder basename keeps the NCCL group identical. The
-        # Reserved validator requires even a dry run to live under attempts/.
+        # dual validator requires even a dry run to live under attempts/.
         expected["trainer"]["validation_data_dir"] = str(root / "attempts/cpu_config_3n_200/validation_generations")
         expected["mopd"].update(three_spot=False, dual_training=True, scale_nodes=2, segment_start=DUAL_FIRST_STEP[req["arm"]])
+        if req.get("optimized_dual"):
+            expected["mopd"]["optimized_dual"] = True
     with scale_topology.install():
         cfg = plan.compose(m, req)
         checks = validate_native_config(cfg)
@@ -177,7 +183,13 @@ def _preflight(root, p, cpu, binding):
                   queue="reserved", dual_training=True)
     proof = _native(m, dual, cpu)
     _check_dual_config(checks, proof)
+    optimized = _build(p, binding, root / "attempts" / "cpu_config_3n_200", DUAL_FIRST_STEP[p["arm"]],
+                       queue="spot", dual_training=True, optimized_dual=True)
+    optimized_proof = _native(m, optimized, cpu)
+    _check_dual_config(checks, optimized_proof)
+    need(optimized_proof["config_digest"] != proof["config_digest"], "Missing SPOT configuration change")
     checks["dual_config"] = proof
+    checks["optimized_config"] = optimized_proof
     need(compiler_runtime()[1] == runtime, "Compiler runtime changed during preflight")
     return checks
 
@@ -194,14 +206,18 @@ def prepare(root: Path, execution: Path) -> dict:
         need(binding == _binding(root, execution, p), "Execution inputs changed during preflight")
         # Preserve the exact three-node configuration used by queued SPOT jobs.
         dual = config.pop("dual_config", None)
+        optimized = config.pop("optimized_config", None)
         record = dict(binding, config=config, versions=cpu["versions"], at_utc=now())
         if dual is not None:
             record["dual_config"] = dual
+        if optimized is not None:
+            record["optimized_config"] = optimized
         write(path, dict(record, sha256=digest(record)))
         return read(path)
 
 
-def request(execution: Path, folder: Path, start: int, *, queue="spot", dual_training=False) -> dict:
+def request(execution: Path, folder: Path, start: int, *, queue="spot", dual_training=False,
+            optimized_dual=False) -> dict:
     execution, folder = Path(execution), Path(folder)
     root = plan.RELEASE.parents[1] / "campaigns" / (THREE_PREFIX + SOURCE) / execution.name
     _paths(root, execution)
@@ -216,15 +232,21 @@ def request(execution: Path, folder: Path, start: int, *, queue="spot", dual_tra
     need(all(record[k] == v for k, v in binding.items()) and record["versions"] == cpu["versions"]
          and record["config"]["original_recipe"] == cpu["configs"]["3n_200"]["recipe"]
          and record["config"]["val_batch_size"] == 1024, "Stale fast-validation CPU receipt")
-    req = _build(p, binding, folder, start, queue=queue, dual_training=dual_training)
+    req = _build(p, binding, folder, start, queue=queue, dual_training=dual_training, optimized_dual=optimized_dual)
     if dual_training:
         _check_dual_config(record["config"], record.get("dual_config"))
+    if optimized_dual:
+        _check_dual_config(record["config"], record.get("optimized_config"))
+        need(record["optimized_config"]["config_digest"] != record["dual_config"]["config_digest"],
+             "Duplicate SPOT and Reserved configuration")
     return dict(req, execution_sha=file_sha(path))
 
 
 def verify_request(req: dict) -> None:
     args = (Path(req["execution"]), Path(req["folder"]), req["start"])
-    if "dual_training" in req:
+    if "optimized_dual" in req:
+        expected = request(*args, queue="spot", dual_training=True, optimized_dual=True)
+    elif "dual_training" in req:
         expected = request(*args, queue="reserved", dual_training=True)
     else:
         expected = request(*args, queue="reserved") if req.get("queue") == "reserved" else request(*args)

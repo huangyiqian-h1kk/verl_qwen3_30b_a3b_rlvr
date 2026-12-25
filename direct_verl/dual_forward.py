@@ -1,4 +1,4 @@
-"""Overlap the A55 probe's native student log probabilities with teacher scoring.
+"""Overlap native student log probabilities with teacher scoring on two nodes.
 
 Only Node 1 runs actor inference. The phased runtime still owns all wake/sleep
 transitions. The teacher and verifier see the original rollout order. The actor
@@ -11,10 +11,10 @@ from types import SimpleNamespace
 
 from d4_mopd import phase_runtime as phase
 from d4_teachers.common import digest, need, read, write
-from .scale_rollout import BATCH
+from .scale_rollout import BATCH, dual_training_start
 
 _INPUTS = ("input_ids", "position_ids", "attention_mask", "response_mask", "prompts", "responses")
-_FILE = "dual_forward_56.json"
+
 
 
 def _view(batch, temperature):
@@ -84,31 +84,33 @@ def _check_inputs(view, batch):
     return uids
 
 
-def _receipt(folder, identity, clock, uids):
-    scoring = read(folder / "scoring_step_56.json")
-    scores = read(folder / "influence_verifier/step_56/scores.json")
+def _receipt(folder, identity, clock, uids, step):
+    scoring = read(folder / f"scoring_step_{step}.json")
+    scores = read(folder / f"influence_verifier/step_{step}/scores.json")
     source = [r["uid"] for r in scores["records"]]
-    need(scoring["status"] == "PASS" and scoring["step"] == 56 and scoring["rows"] == BATCH
+    need(scoring["status"] == "PASS" and scoring["step"] == step and scoring["rows"] == BATCH
          and scoring["records_sha256"] == digest(scores["records"])
          and len(source) == len(uids) == len(set(source)) == BATCH and set(source) == set(uids),
          "Student forward and verifier examples differ")
-    # A slow CPU pack may hide the RPC overlap. Preserve every subsequent
-    # backward timing in this private probe, but reject it at acceptance.
+    # A slow CPU pack may hide the RPC overlap. Record it for performance
+    # analysis without throwing away a numerically valid production step.
     times = _timings(clock, scoring)
     status = "PASS" if times["teacher_overlap_seconds"] > 0 else "NO_OVERLAP"
-    return dict(status=status, identity=identity, step=56, weight_step=55, rows=BATCH, input_checks=list(_INPUTS),
+    return dict(status=status, identity=identity, step=step, weight_step=step-1, rows=BATCH, input_checks=list(_INPUTS),
                 source_uid_sha256=digest(source), balanced_uid_sha256=digest(uids),
                 **clock, **times)
 
 
-def verify_receipt(folder, identity):
+def verify_receipt(folder, identity, *, step=56, optimized_dual=False):
     folder = Path(folder)
-    proof = read(folder / _FILE)
+    need(type(optimized_dual) is bool and type(step) is int and
+         (56 <= step <= 200 if optimized_dual else step == 56), "Unexpected dual forward step")
+    proof = read(folder / f"dual_forward_{step}.json")
     clock = {key: proof[key] for key in ("start_ns", "end_ns", "actor_start_ns", "actor_end_ns")}
     uids = proof["balanced_uids"]
-    need(proof == dict(_receipt(folder, identity, clock, uids), balanced_uids=uids),
+    need(proof == dict(_receipt(folder, identity, clock, uids, step), balanced_uids=uids),
          "Inconsistent student forward evidence")
-    need(proof["status"] == "PASS", "Student log probabilities did not overlap teacher RPCs")
+    need(optimized_dual or proof["status"] == "PASS", "Student log probabilities did not overlap teacher RPCs")
     return proof
 
 
@@ -116,47 +118,61 @@ def install(trainer):
     """One attempt-local hook. Validation never runs the training scorer."""
     cfg = trainer.config.mopd
     runtime = trainer.phase_runtime
-    need(cfg.get("dual_recovery") is True and not cfg.get("dual_training") and cfg.direct_arm == "a"
-         and (cfg.segment_start, cfg.segment_limit, cfg.scale_nodes) == (55, 56, 2)
-         and runtime is trainer.async_rollout_manager.phase_runtime
+    start, end = cfg.segment_start, cfg.segment_limit
+    optimized = cfg.get("optimized_dual", False)
+    if optimized is True:
+        need(cfg.get("dual_training") is True and cfg.get("dual_recovery", False) is False
+             and cfg.get("fast_validation") is True and cfg.direct_arm in ("a", "b")
+             and cfg.arm == "direct_" + cfg.direct_arm and dual_training_start(start, cfg.direct_arm)
+             and end == 200, "Invalid optimized training segment")
+    else:
+        need(optimized is False and cfg.get("dual_recovery") is True and not cfg.get("dual_training")
+             and cfg.direct_arm == "a" and (start, end) == (55, 56), "Expected isolated A55 probe")
+    need(cfg.scale_nodes == 2 and runtime is trainer.async_rollout_manager.phase_runtime
          and runtime.checkpoint is trainer.checkpoint_manager and runtime.checkpoint.nodes == 2
          and len(runtime.checkpoint.replicas) == 4 and trainer.config.actor_rollout_ref.rollout.n == 1
-         and not getattr(runtime, "_dual_forward", False), "Expected one isolated two-node A55 probe")
+         and not getattr(runtime, "_dual_forward", False), "Expected one two-node forward hook")
     runtime._dual_forward = True
     generate = runtime.generate
     pending = None
-    path = trainer.folder / _FILE
+    next_step = start + 1
 
     async def overlap(generation, scoring, *, validate, expected_count):
         async def score(batch):
             nonlocal pending
+            step = trainer.global_steps
             need(runtime.state == "SCORING" and runtime.teachers.phase_state == "AWAKE"
-                 and runtime.checkpoint.student_asleep and runtime.checkpoint.published_step == 55
-                 and trainer.global_steps == 56 and pending is None and not path.exists(),
+                 and runtime.checkpoint.student_asleep and runtime.checkpoint.published_step == step - 1
+                 and step == next_step <= end and pending is None
+                 and not (trainer.folder / f"dual_forward_{step}.json").exists(),
                  "Unexpected or duplicate student forward")
             view = _view(batch, trainer.config.actor_rollout_ref.rollout.temperature)
 
             async def student():
-                with runtime.recorder.stage("student_old_logprob", step=56):
+                with runtime.recorder.stage("student_old_logprob", step=step):
                     return await asyncio.to_thread(_forward, trainer, view)
 
             forward, scored = await phase.await_all([student(), scoring(batch)])
-            pending = forward
+            pending = step, forward
             return scored
 
         return await generate(generation, scoring if validate else score, validate=validate,
                               expected_count=expected_count)
 
     def consume(batch):
-        nonlocal pending
+        nonlocal pending, next_step
         runtime.assert_training_ready()
-        need(pending is not None and trainer.global_steps == 56 and runtime.checkpoint.published_step == 55
+        step = trainer.global_steps
+        path = trainer.folder / f"dual_forward_{step}.json"
+        need(pending is not None and pending[0] == step == next_step <= end
+             and runtime.checkpoint.published_step == step - 1
              and not path.exists(), "Missing, stale or reused student forward")
-        (view, result, clock), pending = pending, None
+        (view, result, clock), pending = pending[1], None
         uids = _check_inputs(view, batch)
-        proof = _receipt(trainer.folder, cfg.identity, clock, uids)
+        proof = _receipt(trainer.folder, cfg.identity, clock, uids, step)
         write(path, dict(proof, balanced_uids=uids))
         runtime.recorder.event("dual_forward", "VERIFIED" if proof["status"] == "PASS" else "OBSERVED", **proof)
+        next_step += 1
         return result
 
     runtime.generate = overlap

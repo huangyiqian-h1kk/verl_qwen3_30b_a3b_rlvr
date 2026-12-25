@@ -39,6 +39,9 @@ class Handoff(Exception):
 def _dual_training(c):
     """Keep the two-node production actor separate from the one-update recovery test."""
     enabled = c.get("dual_training", False)
+    optimized = c.get("optimized_dual", False)
+    need(type(optimized) is bool and (not optimized or enabled is True),
+         "Optimized Direct requires two-node training")
     need(type(enabled) is bool and (not enabled or (
         c.get("scale_nodes") == 2 and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
         and c.get("fast_validation") is True and not c.get("three_spot") and not c.get("dual_recovery")
@@ -83,10 +86,11 @@ class Trainer(MOPDTrainer):
         super().init_workers()
         c = self.config.mopd
         self.folder = Path(c.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
-        if c.get("dual_recovery"):
+        shared = c.get("dual_recovery") or c.get("optimized_dual")
+        if shared:
             from . import dual_forward
             dual_forward.install(self)
-        if c.get("scale_nodes") in (3, 4) or c.get("dual_recovery"):
+        if c.get("scale_nodes") in (3, 4) or shared:
             from . import scale_reward
             scale_reward.init_replica(self)
         self.sampler = self.train_dataloader.sampler
@@ -217,7 +221,7 @@ class Trainer(MOPDTrainer):
         need((batch.batch["token_level_rewards"] == 0).all().item(), "Leaked verifier into MOPD loss")
         started = time.monotonic()
         with self.phase_runtime.recorder.stage("student_update", step=step):
-            result = (scale_reward.update(self, batch) if (scale or dual) and not aligned
+            result = (scale_reward.update(self, batch) if (scale or dual or c.get("optimized_dual")) and not aligned
                       else RayPPOTrainer._update_actor(self, batch))
         metrics = plain(result.meta_info["metrics"])
         checked = {k: v for k, v in metrics.items() if "grad_norm" in k or "distillation/loss" in k}
@@ -266,9 +270,9 @@ class Runner(BaseTaskRunner):
         if _dual_training(c) or dual:
             from . import scale_topology
             need(not single and scale_topology.validate_config(config) == 2, "Invalid two-node Direct job")
-            # Only the independent A55 experiment shares node two with a reward replica.
+            # The optimized worker shares node two with the parked teachers.
             from . import scale_reward
-            context, workers = scale_topology.install(), scale_reward if dual else engine
+            context, workers = scale_topology.install(), scale_reward if dual or c.get("optimized_dual") else engine
         elif c.get("scale_nodes") is not None:
             from . import scale_reward, scale_topology
             need(not single and (c.scale_nodes == 3 if c.get("three_spot")

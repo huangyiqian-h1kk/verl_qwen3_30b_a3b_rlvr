@@ -46,6 +46,7 @@ THREE_NAMES = {
 THREE_HOURS = {"probe": 6, "a": 24, "b": 24}
 DUAL_TRAIN_NAME = "0390_di_a2r"
 DUAL_TRAIN_NAMES = {"a": DUAL_TRAIN_NAME, "b": "0390_di_b2r"}
+DUAL_SPOT_NAMES = {"a": "0390_di_a2s", "b": "0390_di_b2s"}
 
 
 def three_spot(plan):
@@ -76,9 +77,12 @@ def _three_allocation(request):
               "Reserved requires fast-validation Direct A/B training")
     if request.get("dual_training"):
         from .scale_rollout import dual_training_start
-        check(reserved and arm in DUAL_TRAIN_NAMES and dual_training_start(start, arm),
-              "Two-node Reserved training requires an eligible Direct checkpoint (A55+ or B80+)")
-        nodes, name = 2, DUAL_TRAIN_NAMES[arm]
+        optimized = request.get("optimized_dual", False)
+        check(arm in DUAL_TRAIN_NAMES and dual_training_start(start, arm)
+              and stage == "train" and request.get("fast_validation") is True
+              and request["queue"] == ("spot" if optimized else "reserved"),
+              "Two-node training requires a valid queue and eligible Direct checkpoint (A55+ or B80+)")
+        nodes, name = 2, (DUAL_SPOT_NAMES if optimized else DUAL_TRAIN_NAMES)[arm]
     else:
         nodes, name = 3, THREE_NAMES[arm][stage] + ("r" if reserved else "")
     check((request["queue"] == "spot" or reserved) and not request.get("flex") and not request.get("preflight_race")
@@ -114,6 +118,10 @@ def job_name(arm, stage, nodes):
 
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
+    if "optimized_dual" in request:
+        check(request["optimized_dual"] is True and request.get("dual_training") is True
+              and request.get("queue") == "spot" and request.get("dual_recovery", False) is False,
+              "Optimized dual SPOT requires a production training request")
     if "dual_training" in request:
         check(request["dual_training"] is True and three_spot(request)
               and not request.get("dual_recovery") and not request.get("validation_only"),

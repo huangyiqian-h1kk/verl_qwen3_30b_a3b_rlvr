@@ -77,11 +77,15 @@ def _classify(a, job, row, client):
     pbs.validate(job, row)
     f = Path(job["folder"])
     root = f.parents[1]
+    optimized = job.get("optimized_dual", False)
+    if optimized:
+        from . import priority_worker as pw
+        _need(optimized is True and pw.bound(a, job) == f, "Unbound optimized SPOT job")
     _need(
         a in ("a", "b")
         and job["arm"] == a == root.name
-        and job["queue"] == "reserved"
-        and job["name"] == f"0390_di_{a}2r"
+        and job["queue"] == ("spot" if optimized else "reserved")
+        and job["name"] == (f"0390_di_{a}2s" if optimized else f"0390_di_{a}2r")
         and job["dual_training"] is True
         and row["job_state"] in pbs.TERMINAL
         and pbs.nodes_for(row) == 2
@@ -90,7 +94,7 @@ def _classify(a, job, row, client):
         and sha(f / "stage.pbs") == job["script_sha"]
         and read(f / "submitted.json")["id"] == job["id"]
         and read(f / "intent.json")["job"] == {k: v for k, v in job.items() if k != "id"},
-        "Wrong two-node Reserved attempt",
+        "Wrong two-node Direct attempt",
     )
     _need(
         not any((f / k).exists() for k in ("worker_error.json", "revoked.json"))
@@ -120,7 +124,8 @@ def _classify(a, job, row, client):
         receipts.verify_pass(req)
         return reason
     _need(
-        reason in ("EXTERNAL_ROOT", "EXTERNAL_WALLTIME")
+        (optimized and reason == "EXTERNAL_NODE")
+        or reason in ("EXTERNAL_ROOT", "EXTERNAL_WALLTIME")
         or reason.startswith(("EXTERNAL_pbs_root_sigterm_", "EXTERNAL_pbs_walltime_")),
         "Unverified or conflicting exit: " + reason,
     )
@@ -147,6 +152,8 @@ def _classify(a, job, row, client):
                 (kind, message) in (("CancelledError", ""), ("SystemExit", "15")),
                 "Independent phase failure: " + kind,
             )
+    if reason == "EXTERNAL_NODE":
+        return reason
     return "EXTERNAL_WALLTIME" if str(row.get("Exit_status")) == "-29" else "EXTERNAL_ROOT"
 
 

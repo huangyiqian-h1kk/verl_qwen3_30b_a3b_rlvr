@@ -2,8 +2,8 @@
 
 Every node hosts two TP4 student engines. The teacher and optional reward pools
 reuse their GPUs only after all rollout engines have acknowledged sleep. In the
-two-node production layout the actor computes REINFORCE before MOPD. The
-isolated A55 replay instead lends the parked teacher pool to REINFORCE.
+optimized two-node layout the parked teacher pool runs REINFORCE in parallel
+with the actor. Serial two-node training remains available to old requests.
 """
 import json
 import math
@@ -44,6 +44,8 @@ def validate_config(config):
     dual_training = c.get("dual_training", False)
     _need(type(recovery) is bool and type(dual_training) is bool and not (recovery and dual_training),
           "Conflicting two-node modes")
+    optimized = c.get("optimized_dual", False)
+    _need(type(optimized) is bool and (not optimized or dual_training), "Invalid optimized two-node mode")
     dual = recovery or dual_training
     _need(type(nodes) is int and (nodes == 2 if dual else nodes in (3, 4))
           and roll.agent.agent_loop_manager_class == AGENT
@@ -134,9 +136,10 @@ def check_replicas(actor, replicas, nodes):
           "Hybrid replicas must share actor ranks")
 
 
-def check_placement(student, teachers, nodes, *, dual_recovery=False):
+def check_placement(student, teachers, nodes, *, dual_recovery=False, optimized_dual=False):
     _need(nodes in (2, 3, 4) and len(student) == nodes * 8, "Incomplete student placement")
-    _need(not dual_recovery or nodes == 2, "Unexpected shared teacher pool")
+    shared = dual_recovery or optimized_dual
+    _need(not shared or nodes == 2, "Unexpected shared teacher pool")
     proof = joint.check_placement(student[:8], student[8:16], teachers)
     hosts = []
     for i in range(nodes):
@@ -145,7 +148,7 @@ def check_placement(student, teachers, nodes, *, dual_recovery=False):
         _need(host and host not in hosts and len(set(group)) == 8 and all(h == host for h, _ in group),
               "Student pools must map to distinct eight-GPU nodes")
         hosts.append(host)
-    reward_host = hosts[1] if dual_recovery else (None if nodes == 2 else hosts[2])
+    reward_host = hosts[1] if shared else (None if nodes == 2 else hosts[2])
     proof.update(student_devices=student, node_ids=hosts, reward_pool_node=reward_host)
     return proof
 
@@ -198,7 +201,8 @@ async def _launch(manager, teachers, pools):
         _need(ranks == [i for i in range(2, nodes*2) for _ in range(4)], "Bad NCCL receiver ranks")
         recorder.event("joint_placement", "VERIFIED", nodes=nodes, auxiliary_ranks=ranks,
                        **check_placement(loc[:-8], loc[-8:], nodes,
-                                         dual_recovery=manager.config.mopd.get("dual_recovery", False)))
+                                         dual_recovery=manager.config.mopd.get("dual_recovery", False),
+                                         optimized_dual=manager.config.mopd.get("optimized_dual", False)))
     manager.rollout_replicas = fleet
     manager.server_handles = [r.server_handle for r in fleet]
     manager.server_addresses = [r.server_address for r in fleet]
@@ -449,7 +453,7 @@ def install():
 
 
 def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, training=False, replay=False,
-                 fast_validation=False, dual_recovery=False, dual_training=False):
+                 fast_validation=False, dual_recovery=False, dual_training=False, optimized_dual=False):
     """Recheck placement, all actual response work, and every publication offline."""
     folder = Path(folder)
     if nodes is None:
@@ -462,6 +466,8 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
         _need(training and start == end == last == 10, "Replay must have no update")
     _need(type(dual_recovery) is bool and type(dual_training) is bool and not (dual_recovery and dual_training),
           "Conflicting two-node traces")
+    _need(type(optimized_dual) is bool and (not optimized_dual or dual_training),
+          "Invalid optimized two-node trace")
     if dual_recovery:
         _need(training and fast_validation and nodes == 2 and (start, end, last) == (55, 56, 56),
               "Missing or unexpected dual recovery segment")
@@ -480,13 +486,14 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
     verified = [e for e in events if e["event"] == "VERIFIED"]
     placement, = [e for e in verified if e["stage"] == "joint_placement"]
     fields = check_placement([tuple(i) for i in placement["student_devices"]],
-                             [tuple(i) for i in placement["teacher_devices"]], nodes, dual_recovery=dual_recovery)
+                             [tuple(i) for i in placement["teacher_devices"]], nodes,
+                             dual_recovery=dual_recovery, optimized_dual=optimized_dual)
     _need(placement["nodes"] == nodes and all(fields[k] == placement[k] for k in
           ("node_ids", "actor_node", "teacher_node", "reward_pool_node")) and
           placement["auxiliary_ranks"] == [i for i in range(2, nodes*2) for _ in range(4)],
           "Changed rollout placement")
     rewards = [e for e in verified if e["stage"] == "reward_replica"]
-    if dual_recovery:
+    if dual_recovery or optimized_dual:
         _need(len(rewards) == 1 and len(rewards[0].get("devices", [])) == 8
               and {tuple(d) for d in rewards[0]["devices"]} == set(fields["teacher_devices"]),
               "Reward replica did not reuse exactly the eight teacher GPUs")
@@ -494,12 +501,16 @@ def verify_trace(folder, identity, start, end, *, nodes=None, sync_end=None, tra
                   "teachers_sleep", "teachers_wake", "student_sleep"}
         trace = [(e["stage"], e["event"], e.get("step")) for e in events if e["stage"] in stages
                  and e["event"] in ("VERIFIED", "FINISH")]
-        _need(trace == [
-            ("shared_reward_idle", "VERIFIED", 55), ("joint_versions", "VERIFIED", 55),
-            ("student_sleep", "FINISH", None), ("teachers_wake", "FINISH", None),
-            ("teachers_sleep", "FINISH", None), ("shared_reward_ready", "VERIFIED", 56),
-            ("shared_reward_idle", "VERIFIED", 56), ("joint_versions", "VERIFIED", 56)],
-            "Missing or out-of-order teacher and reward handoff")
+        expected = [("shared_reward_idle", "VERIFIED", start), ("joint_versions", "VERIFIED", start)]
+        for step in range(start + 1, end + 1):
+            expected.extend([
+                ("student_sleep", "FINISH", None), ("teachers_wake", "FINISH", None),
+                ("teachers_sleep", "FINISH", None), ("shared_reward_ready", "VERIFIED", step),
+                ("shared_reward_idle", "VERIFIED", step), ("joint_versions", "VERIFIED", step)])
+        # A complete native checkpoint can precede the final weight publication.
+        # Only a missing final sync can be recovered in a fresh attempt.
+        _need(trace == expected or (last < end and trace == expected[:-1]),
+              "Missing or out-of-order teacher and reward handoff")
         for ev in verified:
             if ev["stage"] == "shared_reward_idle":
                 workers = ev.get("workers", [])
