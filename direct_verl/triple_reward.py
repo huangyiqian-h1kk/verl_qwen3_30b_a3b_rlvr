@@ -8,7 +8,7 @@ partitions and fixed macro denominator. Only N1 calls Adam or the scheduler.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import struct
 import time
+import traceback
 from types import SimpleNamespace
 
 import torch
@@ -135,6 +136,41 @@ def _maxima(details, minima=()):
     return dict(zip(details, (device * sign).tolist(), strict=True))
 
 
+@contextmanager
+def _reward_sync(config, node, domain):
+    """Give NCCL the unused allocator segments on the teacher-sharing node.
+
+    Megatron reaches this hook after the final microbatch of this domain,
+    immediately before finish_grad_sync. Live gradients stay in their native
+    buffers. Include the release time in the measured backward interval.
+    """
+    record = {}
+    if node != 2:
+        yield record
+        return
+    original = config.finalize_model_grads_func
+    require(callable(original), "missing native gradient finalizer")
+
+    def finalize(*args, **kwargs):
+        require(not record, "repeated reward gradient finalization")
+        torch.cuda.synchronize()
+        record["free_before"] = torch.cuda.mem_get_info()[0]
+        record["reserved_before"] = torch.cuda.memory_reserved()
+        torch.cuda.empty_cache()
+        record["free_after"] = torch.cuda.mem_get_info()[0]
+        record["reserved_after"] = torch.cuda.memory_reserved()
+        record["allocated"] = torch.cuda.memory_allocated()
+        print(f"[triple] N2 rank={dist.get_rank()} {domain} before gradient sync bytes={record}", flush=True)
+        return original(*args, **kwargs)
+
+    config.finalize_model_grads_func = finalize
+    try:
+        yield record
+        require(bool(record), "reward gradient finalization bypassed")
+    finally:
+        config.finalize_model_grads_func = original
+
+
 class Reward(shared.Reward):
     """Evaluate whole domains. Each local gradient already includes 1/4."""
     def __init__(self, actor, node, weight_bytes):
@@ -167,7 +203,8 @@ class Reward(shared.Reward):
             self.start = time.monotonic()
             for j, d in enumerate(self.domains):
                 before = time.monotonic()
-                self._backward(engine._select(data, data["di_domain"] == d), reinforce_loss)
+                with _reward_sync(self.engine.tf_config, self.node, DOMAINS[d]) as memory:
+                    self._backward(engine._select(data, data["di_domain"] == d), reinforce_loss)
                 torch.cuda.synchronize()
                 boundary = time.monotonic()
                 for shard, local, flat in blocks(self.shards):
@@ -176,7 +213,7 @@ class Reward(shared.Reward):
                     else:
                         self.partial[flat].add_(shard.grad[local].cpu())
                 torch.cuda.synchronize()
-                self.timings.append(dict(domain=DOMAINS[d], backward_s=boundary-before,
+                self.timings.append(dict(domain=DOMAINS[d], sync_memory_bytes=memory, backward_s=boundary-before,
                                          host_merge_s=time.monotonic()-boundary))
             self.end = time.monotonic()
         return self.last_output
@@ -374,7 +411,14 @@ def _reward_class():
                 _check_step(self, data)
                 torch.set_num_threads(1)
                 u = Reward(self.actor.engine, self.triple_node, self.size)
-                row = u.backward_only(super().update_actor, data)
+                try:
+                    row = u.backward_only(super().update_actor, data)
+                except Exception:
+                    # N1 may report a secondary connection reset before Ray
+                    # retrieves this worker's exception. Keep the source trace.
+                    print(f"[triple] N{self.triple_node} rank={dist.get_rank()} reward failed", flush=True)
+                    traceback.print_exc()
+                    raise
                 del u.last_output
                 return u.finish(self.sock, row)
 

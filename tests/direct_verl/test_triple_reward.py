@@ -14,6 +14,57 @@ from direct_verl import triple_reward as t
 from direct_verl.gradients import DOMAINS, reward_objective
 
 
+@pytest.mark.parametrize("fail_at", [None, "backward", "sync", "finalize"])
+def test_n2_releases_only_cached_memory_before_native_sync(monkeypatch, fail_at):
+    calls = []
+    model, receipt = object(), object()
+
+    def event(tag):
+        calls.append(tag)
+        if tag == fail_at:
+            raise RuntimeError(tag)
+
+    def original(m, *, num_tokens):
+        assert m is model and num_tokens == 42
+        event("finalize")
+        return receipt
+
+    cfg = SimpleNamespace(finalize_model_grads_func=original)
+    monkeypatch.setattr(t.dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: event("sync"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: event("release"))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (8 if "release" in calls else 1, 16))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 7 if "release" in calls else 14)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 6)
+
+    def run():
+        with t._reward_sync(cfg, 2, "math") as record:
+            event("backward")
+            assert cfg.finalize_model_grads_func(model, num_tokens=42) is receipt
+        assert record == dict(free_before=1, free_after=8, reserved_before=14,
+                              reserved_after=7, allocated=6)
+
+    if fail_at:
+        with pytest.raises(RuntimeError, match=fail_at):
+            run()
+    else:
+        run()
+    order = ["backward", "sync", "release", "finalize"]
+    assert calls == (order[:order.index(fail_at)+1] if fail_at else order)
+    assert cfg.finalize_model_grads_func is original
+
+
+def test_n3_unchanged_and_missing_n2_finalizer_fails_closed():
+    original = lambda: "native"
+    cfg = SimpleNamespace(finalize_model_grads_func=original)
+    with t._reward_sync(cfg, 3, "math") as record:
+        assert not record and cfg.finalize_model_grads_func is original
+    with pytest.raises(RuntimeError, match="bypassed"):
+        with t._reward_sync(cfg, 2, "math"):
+            pass
+    assert cfg.finalize_model_grads_func is original
+
+
 def test_two_nodes_get_minimum_gap_nonempty_whole_domains():
     for tokens in itertools.product((3, 9, 16, 200), repeat=4):
         got = t.partition(tokens)
