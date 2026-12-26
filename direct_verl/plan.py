@@ -174,7 +174,8 @@ def compose(m, req):
         c.trainer.test_freq = -1
         roll = c.actor_rollout_ref.rollout
         roll.enable_rollout_routing_replay = True
-        roll.enable_prefix_caching = False
+        # vLLM's AuxOutput connector stores expert traces alongside KV blocks.
+        roll.enable_prefix_caching = True
         roll.calculate_log_probs = False
         scale_topology.configure(c, nodes)
     elif three_spot(req):

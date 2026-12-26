@@ -53,6 +53,7 @@ def server(monkeypatch, example):
 
 def test_new_and_retry(root, monkeypatch):
     sample = result(1)
+    sample.extra_fields["num_cached_tokens"] = 1
     client, events = server(monkeypatch, sample)
     params = inputs(1)
     a = asyncio.run(p.generate(client, "req", *params))
@@ -62,6 +63,7 @@ def test_new_and_retry(root, monkeypatch):
     assert [e[0] for e in events] == [("req",1,2,5), (), ("req",2,2,10)]
     assert events[1][1]["sampling_params"]["logprobs"] is True
     row = p.read_row(1)
+    assert row["num_cached_tokens"] == 1
     assert row["routes"].dtype == np.uint8
     np.testing.assert_array_equal(row["routes"], sample.routed_experts)
     assert row["ids"].tolist() == [1,1,12,12] and row["prompt_len"] == 2

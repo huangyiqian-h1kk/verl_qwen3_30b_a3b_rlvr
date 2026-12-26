@@ -58,6 +58,27 @@ def test_script(env,case,q):
     assert Path(req['folder']).parents[1]==env/case
 
 
+def test_routing_requires_vllm_prefix_cache(env, monkeypatch):
+    from d4_mopd import DOMAINS, phase_runtime as phase
+    from d4_mopd.spec import load_spec
+    from direct_verl import scale_topology as top
+
+    verl = os.environ.get("D4_MOPD_VERL_SRC", str(Path(__file__).resolve().parents[3] / "upstream_verl"))
+    monkeypatch.syspath_prepend(verl)
+    manifest = dict(spec=load_spec(), verl_src=verl, max_prompt_tokens=4096,
+                    data={s: [str(env / (s + ".parquet"))] for s in ("train", "validation", "test")},
+                    student={"path": "student"}, teachers={d: {"path": d} for d in DOMAINS},
+                    manifest_path=str(env / "manifest.json"), identity="original")
+    with top.install():
+        cfg = c.plan.compose(manifest, c.build("a10", "spot", "a"*32))
+        roll = cfg.actor_rollout_ref.rollout
+        assert roll.enable_rollout_routing_replay and roll.enable_prefix_caching is True
+        assert top.validate_config(cfg) == 2
+        roll.enable_prefix_caching = False
+        with pytest.raises(phase.PhaseContractError, match="Invalid isolated joint diagnostic"):
+            top.validate_config(cfg)
+
+
 def test_no_duplicate(env):
     cl=Client()
     for _ in range(2):

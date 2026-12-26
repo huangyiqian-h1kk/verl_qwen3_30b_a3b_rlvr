@@ -124,7 +124,8 @@ def _store(meta, ids, result):
     for i in range(0, p+r-1, 4096):
         ordered = np.sort(routes[i:i+4096], axis=-1)
         need((ordered[..., 1:] != ordered[..., :-1]).all(), "Incomplete vLLM Top-8")
-    meta = dict(meta, response_len=r, preemptions=result.num_preempted)
+    meta = dict(meta, response_len=r, preemptions=result.num_preempted,
+                num_cached_tokens=result.extra_fields.get("num_cached_tokens"))
     sig = _commit(_file(meta["row"]), meta, tokens.astype("<i4"), lp, routes)
     return _answer(meta, result.token_ids, sig, False)
 

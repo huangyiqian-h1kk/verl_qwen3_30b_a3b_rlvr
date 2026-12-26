@@ -60,7 +60,7 @@ def validate_config(config):
               and start == int(diag[1:]) and limit == start+1 and optimized and fast
               and not c.get("three_spot") and not config.trainer.val_only
               and not config.trainer.val_before_train and roll.enable_rollout_routing_replay
-              and not roll.enable_prefix_caching and not roll.calculate_log_probs
+              and roll.enable_prefix_caching is True and not roll.calculate_log_probs
               and config.trainer.save_freq == config.trainer.test_freq == -1,
               "Invalid isolated joint diagnostic")
     elif recovery:
