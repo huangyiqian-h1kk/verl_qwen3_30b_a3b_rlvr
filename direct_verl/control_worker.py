@@ -118,6 +118,9 @@ def job_name(arm, stage, nodes):
 
 def allocation(request):
     """Standby candidates bind the arm and resources before the stage is known."""
+    if "cost_case" in request:
+        from .cost_control import allocation as cost_allocation
+        return cost_allocation(request)
     if "optimized_dual" in request:
         check(request["optimized_dual"] is True and request.get("dual_training") is True
               and request.get("queue") == "spot" and request.get("dual_recovery", False) is False,
@@ -197,7 +200,9 @@ def render(request):
     queue = request["queue"]
     argv = _standby_command(request) if request.get("flex") else command(request, "worker")
     folder = Path(request["folder"])
-    if request.get("dual_recovery"):
+    if "cost_case" in request:
+        argv = [request["python"], "-B", "-s", "-E", "-m", "direct_verl.cost_control", "worker", str(folder)]
+    elif request.get("dual_recovery"):
         argv = [request["python"], "-B", "-s", "-E", "-m", "direct_verl.dual_recovery", "worker"]
     else:
         argv += ["--attempt", str(folder)]

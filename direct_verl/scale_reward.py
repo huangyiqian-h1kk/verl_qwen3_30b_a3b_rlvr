@@ -33,7 +33,7 @@ def _reserve(update, banks):
     require(available.item() >= needed, f"insufficient host RAM for {banks} scale buffers")
 
 
-def _sync(u, data, sock, source):
+def _sync(u, data, sock, source, *, cost=False):
     # Copy only the current model tensors, excluding the optimizer's FP32
     # masters. This happens while both Megatron groups are in train mode.
     named = [(f"{i}.{key}", p) for i, chunk in enumerate(u.engine.module)
@@ -41,7 +41,7 @@ def _sync(u, data, sock, source):
     require(named and all(p.is_cuda and p.is_contiguous() for _, p in named),
             "weights not resident on the expected worker")
     digest = wire.fingerprint(data, dist.get_rank(), u.step, u.engine.get_data_parallel_rank(),
-                              named, u.shards)
+                              named, u.shards, cost=cost)
     wire.check_layout(sock, digest)
     size = wire.transfer(sock, (p for _, p in named), source)
     return int(sum_world(torch.tensor(size, device="cuda", dtype=torch.int64)).item())
@@ -452,15 +452,23 @@ def _reward_class():
     return ray.remote(RewardWorker)
 
 
-def init_replica(trainer):
+def init_replica(trainer, *, cost_mode=None):
     import ray
     from verl.single_controller.ray.base import RayClassWithInitArgs
     from d3_verl.topology import _worker_location
 
     c = trainer.config
     manager = trainer.checkpoint_manager
-    mode, start, _ = _schedule(c.mopd)
-    dual = mode in _SHARED
+    if cost_mode is None:
+        mode, start, _ = _schedule(c.mopd)
+        dual = mode in _SHARED
+        factory = _reward_class
+    else:
+        from .cost_engine import peer_class, schedule
+        mode, start, _ = schedule(c.mopd, cost_mode)
+        require(mode in ("split", "dual_probe"), "invalid cost replica")
+        dual = True
+        factory = lambda: peer_class(mode)
     pool = trainer.resource_pool_manager.resource_pool_dict["teacher_pool" if dual else "reward_pool"]
     if dual:
         trainer.phase_runtime.assert_training_ready()
@@ -469,7 +477,7 @@ def init_replica(trainer):
     require(pool.world_size == 8 and pool.pgs and manager.student_asleep
             and len(manager.replicas) == c.mopd.scale_nodes * 2,
             "expected sleeping student and existing eight-GPU pool")
-    cls = RayClassWithInitArgs(cls=_reward_class(), config=c.actor_rollout_ref,
+    cls = RayClassWithInitArgs(cls=factory(), config=c.actor_rollout_ref,
                                distillation_config=c.get("distillation"), role="actor")
     reward = trainer.ray_worker_group_cls(resource_pool=pool, ray_cls_with_init=cls,
                                          device_name=trainer.device_name)

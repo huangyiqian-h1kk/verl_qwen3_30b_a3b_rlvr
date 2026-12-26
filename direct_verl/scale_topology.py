@@ -38,6 +38,9 @@ def configure(config, nodes):
 
 def validate_config(config):
     c = config.mopd
+    if "cost_case" in c:
+        from .cost_topology import validate_dual
+        return validate_dual(config)
     nodes = c.scale_nodes
     roll = config.actor_rollout_ref.rollout
     recovery = c.get("dual_recovery", False)
@@ -112,6 +115,9 @@ def _means(update, identity, step):
 def _resume_means(c):
     """Restore scheduling estimates from the update that produced the selected checkpoint."""
     step = c.segment_start
+    if getattr(c, "cost_case", None) is not None:
+        # A vanilla checkpoint has no Direct rollout predictor.
+        return {}
     if not step:
         return {}
     root = Path(c.run_dir)
@@ -202,7 +208,8 @@ async def _launch(manager, teachers, pools):
         recorder.event("joint_placement", "VERIFIED", nodes=nodes, auxiliary_ranks=ranks,
                        **check_placement(loc[:-8], loc[-8:], nodes,
                                          dual_recovery=manager.config.mopd.get("dual_recovery", False),
-                                         optimized_dual=manager.config.mopd.get("optimized_dual", False)))
+                                         optimized_dual=manager.config.mopd.get("optimized_dual", False)
+                                         or manager.config.mopd.get("cost_helper", False)))
     manager.rollout_replicas = fleet
     manager.server_handles = [r.server_handle for r in fleet]
     manager.server_addresses = [r.server_address for r in fleet]
@@ -283,7 +290,8 @@ def _load_adapters():
                                    validation_batch=self.config.data.val_batch_size,
                                    fast_validation=c.get("fast_validation", False),
                                    dual_recovery=c.get("dual_recovery", False),
-                                   dual_training=c.get("dual_training", False))
+                                   dual_training=c.get("dual_training", False),
+                                   cost_limit=c.segment_limit if "cost_case" in c else None)
 
         def get_client(self):
             return super().get_client(client_cls=ScaleClient)
@@ -360,6 +368,9 @@ def _load_adapters():
                 return batch
 
             async def scoring(batch):
+                if getattr(self, "cost_case", None):
+                    from .cost_topology import score_teachers
+                    return await score_teachers(self, batch, step)
                 return await scale_scoring.parallel_score(self, prompts, batch)
 
             return await runtime.generate(generation, scoring, validate=validation, expected_count=size)
@@ -393,6 +404,7 @@ def _bind(trainer, observer=None):
     agent.fast_validation = trainer.config.mopd.get("fast_validation", False)
     agent.dual_recovery = trainer.config.mopd.get("dual_recovery", False)
     agent.dual_training = trainer.config.mopd.get("dual_training", False)
+    agent.cost_case = trainer.config.mopd.get("cost_case")
     agent.scale_tokenizer = trainer.tokenizer
     agent.scale_folder = Path(trainer.config.mopd.run_dir) / "attempts" / os.environ["D4_MOPD_ATTEMPT"]
     if observer is not None:

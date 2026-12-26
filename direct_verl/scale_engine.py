@@ -166,15 +166,16 @@ def _bytes(tensor):
     return memoryview(tensor.detach().contiguous().view(-1).view(torch.uint8).cpu().numpy())
 
 
-def fingerprint(data, rank, step, dp, named, shards):
+def fingerprint(data, rank, step, dp, named, shards, *, cost=False):
     """Match parameter ownership and the ordered, actual no-padding inputs."""
     ids = {id(param): key for key, param in named}
     layout = dict(step=step, rank=rank, dp=dp,
                   weights=[(key, list(p.shape), str(p.dtype)) for key, p in named],
                   shards=[(ids[id(s.param)], s.start, s.end, s.unique, s.expert) for s in shards])
     h = hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode())
-    for name in ("input_ids", "position_ids", "response_mask", "di_count", "di_domain",
-                 "di_step", "influence_reward"):
+    shared = ("input_ids", "position_ids", "response_mask", "di_count", "di_domain", "di_step")
+    extra = ("teacher_logprobs", "old_log_probs", "loss_mask") if cost else ("influence_reward",)
+    for name in shared + extra:
         tensor = data[name]
         if tensor.is_nested:
             h.update(_bytes(tensor.offsets()))

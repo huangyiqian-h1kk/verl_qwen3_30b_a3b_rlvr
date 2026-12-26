@@ -98,6 +98,9 @@ def main():
         print(json.dumps(prepare(a.root,a.manifest,a.upstream,a.peer),indent=2))
         return
     req = read(a.request)
+    if "cost_case" in req:
+        from . import cost_runtime
+        return cost_runtime.dispatch(a.action, a.request, req, a.rank)
     root, folder = Path(req["root"]), Path(req["folder"])
     if req.get("dual_recovery"):
         from .dual_recovery import verify_worker

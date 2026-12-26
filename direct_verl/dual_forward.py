@@ -54,7 +54,7 @@ def _forward(trainer, view):
     return view, result, clock
 
 
-def _timings(clock, scoring):
+def _timings(clock, scoring, *, teacher_only=False):
     """Intersect actor waiting time with the union of teacher RPCs, counting each ns once."""
     start, end = clock["actor_start_ns"], clock["actor_end_ns"]
     need(0 < clock["start_ns"] <= start < end <= clock["end_ns"], "Bad dual forward clock")
@@ -64,7 +64,8 @@ def _timings(clock, scoring):
         cursor = max(cursor, call["end_ns"])
     return dict(actor_seconds=(end-start)/1e9, old_logprob_seconds=(clock["end_ns"]-clock["start_ns"])/1e9,
                 teacher_overlap_seconds=overlap/1e9,
-                cpu_overlap_seconds=max(0, min(end, scoring["cpu_end_ns"])-max(start, scoring["cpu_start_ns"]))/1e9)
+                cpu_overlap_seconds=(max(0, min(end, scoring["cpu_end_ns"])-max(start, scoring["cpu_start_ns"]))/1e9
+                                     if not teacher_only else None))
 
 
 def _check_inputs(view, batch):
@@ -120,7 +121,11 @@ def install(trainer):
     runtime = trainer.phase_runtime
     start, end = cfg.segment_start, cfg.segment_limit
     optimized = cfg.get("optimized_dual", False)
-    if optimized is True:
+    cost = "cost_case" in cfg
+    if cost:
+        from .cost_topology import validate_dual
+        validate_dual(trainer.config)
+    elif optimized is True:
         need(cfg.get("dual_training") is True and cfg.get("dual_recovery", False) is False
              and cfg.get("fast_validation") is True and cfg.direct_arm in ("a", "b")
              and cfg.arm == "direct_" + cfg.direct_arm and dual_training_start(start, cfg.direct_arm)
@@ -169,7 +174,11 @@ def install(trainer):
              and not path.exists(), "Missing, stale or reused student forward")
         (view, result, clock), pending = pending[1], None
         uids = _check_inputs(view, batch)
-        proof = _receipt(trainer.folder, cfg.identity, clock, uids, step)
+        if cost:
+            from .cost_topology import forward_receipt
+            proof = forward_receipt(trainer.folder, cfg.identity, clock, uids, step)
+        else:
+            proof = _receipt(trainer.folder, cfg.identity, clock, uids, step)
         write(path, dict(proof, balanced_uids=uids))
         runtime.recorder.event("dual_forward", "VERIFIED" if proof["status"] == "PASS" else "OBSERVED", **proof)
         next_step += 1

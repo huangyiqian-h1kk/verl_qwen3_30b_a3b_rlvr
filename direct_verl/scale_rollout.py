@@ -33,14 +33,20 @@ class SlotRouter:
     """Async Ray actor. A synchronous queue mutation is atomic on its event loop."""
 
     def __init__(self, servers, start=0, means=None, validation_batch=VALIDATION_BATCH, fast_validation=False,
-                 *, dual_recovery=False, dual_training=False):
+                 *, dual_recovery=False, dual_training=False, cost_limit=None):
         _need(validation_batch in (VALIDATION_BATCH, 1024), "Unsupported validation window")
         self.validation_batch = validation_batch
         self.validation_rounds = 1024 // validation_batch
         self.servers = list(servers)
         _need(type(dual_recovery) is bool and type(dual_training) is bool
               and not (dual_recovery and dual_training), "Conflicting dual rollout modes")
-        if dual_recovery or dual_training:
+        self.cost_limit = cost_limit
+        if cost_limit is not None:
+            _need(not (dual_recovery or dual_training or fast_validation) and len(self.servers) == 4
+                  and start == 170 and type(cost_limit) is int and cost_limit in (174, 180)
+                  and validation_batch == VALIDATION_BATCH and not means,
+                  "Only the isolated two-node cost replay accepts a cold predictor at 170")
+        elif dual_recovery or dual_training:
             _need(len(self.servers) == 4 and fast_validation
                   and (start == 55 if dual_recovery else dual_training_start(start)),
                   "Unexpected two-node rollout fleet or starting step")
@@ -55,7 +61,7 @@ class SlotRouter:
               "Invalid live validation window")
         self.fast_validation = fast_validation
         _need(type(start) is int and 0 <= start <= 200 and
-              (not means if not start else set(means or {}) == set(DOMAINS) and
+              (not means if not start or cost_limit is not None else set(means or {}) == set(DOMAINS) and
                all(type(v) is int and 0 < v < 65536 for v in means.values())),
               "Missing or stale rollout history")
         self.step = None
@@ -66,6 +72,8 @@ class SlotRouter:
     def begin(self, step, version, domains, validation=False):
         _need(self.step is None and version == self.last and step == version + int(not validation),
               "Unfinished draw or stale policy")
+        if self.cost_limit is not None:
+            _need(not validation and step <= self.cost_limit, "Unexpected cost replay draw")
         if self.dual_recovery:
             _need(version == 55 and (validation or self.validation_batches == 1),
                   "Expected fresh validation at 55 followed by a single update at 56")
