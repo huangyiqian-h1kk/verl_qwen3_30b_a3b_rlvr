@@ -116,8 +116,13 @@ def _resume_means(c):
     """Restore scheduling estimates from the update that produced the selected checkpoint."""
     step = c.segment_start
     if getattr(c, "cost_case", None) is not None:
-        # A vanilla checkpoint has no Direct rollout predictor.
-        return {}
+        if step == 170:  # The source Mix checkpoint has no rollout predictor.
+            return {}
+        folder = Path(c.cost_resume_folder)
+        _need(step == c.cost_resume_step and 170 < step < c.segment_limit
+              and folder.resolve(strict=True) == folder and folder.parent == Path(c.run_dir) / "attempts",
+              "Wrong benchmark rollout history")
+        return _means(read(folder / f"update_{step}.json"), c.identity, step)
     if not step:
         return {}
     root = Path(c.run_dir)

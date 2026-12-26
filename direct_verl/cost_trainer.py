@@ -20,6 +20,7 @@ from d4_mopd import checkpoints, phase_runtime
 from d4_mopd.integration import MOPDTrainer, check_batch, plain
 from d4_teachers.common import digest, need, now, read, write
 from .cost_sampler import CostSampler, PROBES, START
+from . import cost_checkpoint as recovery
 
 
 class Boundary(Exception):
@@ -29,7 +30,9 @@ class Boundary(Exception):
 def guard(config, folder):
     c, t = config.mopd, config.trainer
     probe = c.cost_case in PROBES
-    need(c.cost_case in (*PROBES, "vanilla", "d3") and c.segment_start == START
+    need(c.cost_case in (*PROBES, "vanilla", "d3") and START <= c.segment_start < c.segment_limit
+         and c.segment_start == c.get("cost_resume_step", START)
+         and bool(c.get("cost_resume_folder")) == (c.segment_start > START)
          and c.segment_limit == START + (4 if probe else 10)
          and not c.qualification and c.test_checkpoint is None and not t.val_before_train
          and not t.val_only and t.save_freq <= 0 and t.test_freq <= 0
@@ -53,15 +56,22 @@ def summary(folder, c, windows, endpoint):
     nodes = 1 if c.cost_case == "single" else 2
     steps = list(range(START + 1 + int(probe), c.segment_limit + 1))
     need([w["step"] for w in windows] == list(range(START + 1, c.segment_limit + 1))
-         and all(a["end_ns"] == b["start_ns"] for a, b in zip(windows, windows[1:]))
-         and all(w["end_ns"] > w["start_ns"] for w in windows)
+         and all((a.get("attempt") != b.get("attempt") and a.get("next_draw") == b.get("draw")
+                  and b.get("resumed_from") == a["step"])
+                 or (a.get("attempt") == b.get("attempt") and a["end_ns"] == b["start_ns"])
+                 for a, b in zip(windows, windows[1:]))
+         and all(w["end_ns"] - w["start_ns"] > w.get("excluded_save_ns", 0) >= 0 for w in windows)
          and endpoint["model_step"] == c.segment_limit + 1, "Incomplete timing boundaries")
     rows = [read(folder / f"update_{step}.json") for step in steps]
     need(all(row["identity"] == c.identity and row["step"] == step
              and row["optimizer_updates_per_rollout_batch"] == 1
              and sum(row["domains"][d]["prompts"] for d in DOMAINS) == BATCH
              for step, row in zip(steps, rows, strict=True)), "Missing complete benchmark update")
-    seconds = (windows[-1]["end_ns"] - windows[int(probe)]["start_ns"]) / 1e9
+    # No subtraction of monotonic times across different hosts or processes.
+    measured = windows[int(probe):]
+    excluded = sum(w.get("excluded_save_ns", 0) for w in measured)
+    seconds = (sum(w["end_ns"] - w["start_ns"] for w in measured) - excluded) / 1e9
+    attempts = list(dict.fromkeys(w.get("attempt") for w in windows))
     tokens = sum(row["domains"][d]["response_tokens"] for row in rows for d in DOMAINS)
     hours = seconds * nodes / 3600
     need(tokens > 0 and seconds > 0, "Missing timing or generation evidence")
@@ -77,7 +87,8 @@ def summary(folder, c, windows, endpoint):
                 scope="paired_components_including_both_paths" if probe else "ten_update_cycle",
                 seconds=seconds, node_hours=hours, response_tokens=tokens,
                 node_hours_per_million_tokens=hours*1e6/tokens, endpoint=endpoint,
-                windows=windows, **paired)
+                windows=windows, attempts=attempts, segmented=len(attempts) > 1,
+                excluded_save_seconds=excluded/1e9, **paired)
 
 
 class Trainer(MOPDTrainer):
@@ -97,13 +108,24 @@ class Trainer(MOPDTrainer):
     def _install_clocks(self):
         c = self.config.mopd
         self.windows = []
-        self.synced = START - 1
+        self.synced = c.segment_start - 1
+        self.recovered = self.staged = self.yielded = None
+        self.save_ns = 0
         sync = self.checkpoint_manager.update_weights
         generate = self.async_rollout_manager.generate_sequences
 
         def record_sync(global_steps=None):
             need(global_steps == self.global_steps == self.synced + 1 == self.plan.completed
                  and global_steps <= self.plan.end, "Stale benchmark sync")
+            # The regular verl checkpoint point precedes publication while the
+            # rollout replicas are still asleep. Publish the proof only after
+            # this sync and the next verified draw, never from a partial save.
+            if (c.get("cost_queue") == "reserved" and c.segment_start < global_steps < self.plan.end - 1
+                    and (global_steps == (172 if c.cost_case in PROBES else 175)
+                         or recovery.handoff(self.folder))):
+                save_start = time.monotonic_ns()
+                self.staged = recovery.stage(self, global_steps)
+                self.save_ns += time.monotonic_ns() - save_start
             before = time.monotonic()
             metrics = sync(global_steps)
             elapsed = time.monotonic() - before
@@ -130,15 +152,31 @@ class Trainer(MOPDTrainer):
             # including the final unused lookahead. Contiguous windows count
             # wall time of concurrent work only once, including the next draw.
             boundary = time.monotonic_ns()
-            if step > START + 1:
+            if step == c.segment_start + 1 and self.recovered:
+                need(self.recovered["next_draw"] == draw, "Recovery lookahead mismatch")
+            if step > c.segment_start + 1:
+                duration = boundary - self.window_start - self.save_ns
+                need(duration > 0, "Invalid net cost timing")
                 window = dict(step=step-1, start_ns=self.window_start, end_ns=boundary,
-                              seconds=(boundary-self.window_start)/1e9, next_draw=draw)
+                              seconds=duration/1e9, next_draw=draw, draw=self.current_draw,
+                              excluded_save_ns=self.save_ns, attempt=self.folder.name,
+                              resumed_from=c.segment_start, queue=c.get("cost_queue", "spot"))
                 self.windows.append(window)
                 write(self.folder / f"cost_step_{step-1}.json", window)
+            self.save_ns = 0
+            if self.staged is not None:
+                publication_start = time.monotonic_ns()
+                recovery.publish(self.folder, step-1, draw)
+                self.staged = None
+                if recovery.handoff(self.folder):
+                    self.yielded = dict(step=step-1, identity=c.identity, attempt=self.folder.name)
+                    raise Boundary()
+                self.save_ns = time.monotonic_ns() - publication_start
             if step == self.plan.end + 1:
                 self.endpoint = draw
                 raise Boundary()
             self.window_start = boundary
+            self.current_draw = draw
             return generate(prompts)
 
         self.checkpoint_manager.update_weights = record_sync
@@ -156,18 +194,25 @@ class Trainer(MOPDTrainer):
         checkpoints.validate_native(src, START)
         need(checkpoints.inventory(src) == proof["contents"], "Benchmark source inventory changed")
         self.mopd_started = time.monotonic()
-        self.global_steps = self.mopd_loaded_step = START
+        start = c.segment_start
+        if start > START:
+            self.recovered, self.windows = recovery.prefix(self.folder, self.plan, start, c.cost_resume_folder)
+            src = Path(self.recovered["path"])
+            proof = read(src / "mopd_complete.json")
+            need(proof["sampler_identity"] == self.plan.sampler.identity, "Recovery sampler changed")
+        self.global_steps = self.mopd_loaded_step = start
         # Same actor loader as RayPPOTrainer._load_checkpoint. Deliberately avoid
         # loading vanilla data.pt into a different sampler. The common Mix plan
         # is checked against the native marker, then positioned at exactly 170.
-        with self.phase_runtime.recorder.stage("checkpoint_load", step=START):
+        with self.phase_runtime.recorder.stage("checkpoint_load", step=start):
             self.actor_rollout_wg.load_checkpoint(str(src / "actor"), del_local_after_load=False)
             driver = torch.load(src / "driver.pt", weights_only=False, map_location="cpu")
             random.setstate(driver["random"])
             np.random.set_state(driver["numpy"])
             torch.set_rng_state(driver["torch"])
         write(self.folder / "resume.json", dict(
-            identity=c.identity, step=START, checkpoint=str(src), source_marker=digest(proof),
+            identity=c.identity, step=start, checkpoint=str(src), source_marker=digest(proof),
+            restore_seconds=time.monotonic()-self.mopd_started, resumed_from=c.get("cost_resume_folder", ""),
             model_optimizer_scheduler_rng=True, vllm_sampling_rng_bitwise_restored=False,
             sampler_reconstructed=True, sampler_identity=self.plan.sampler.identity,
             sampler_step=self.plan.sampler.cursor//BATCH, d3_history_steps=self.plan.base,
@@ -257,12 +302,16 @@ class Runner(BaseTaskRunner):
             try:
                 trainer.fit()
             except Boundary:
-                need(trainer.global_steps == c.segment_limit + 1 and trainer.synced == c.segment_limit
-                     and trainer.plan.completed == c.segment_limit, "Unexpected cost boundary")
+                end = trainer.yielded["step"] if trainer.yielded else c.segment_limit
+                need(trainer.global_steps == end + 1 and trainer.synced == end
+                     and trainer.plan.completed == end, "Unexpected cost boundary")
             else:
                 raise RuntimeError("Cost benchmark missed the lookahead boundary")
             finally:
                 trainer._shutdown_dump_executor()
+            if trainer.yielded:
+                write(folder / "yield.json", trainer.yielded)
+                return
             report = summary(folder, c, trainer.windows, trainer.endpoint)
             write(folder / "cost_summary.json", report)
             write(folder / "driver_done.json", dict(identity=c.identity, start=START, step=c.segment_limit,

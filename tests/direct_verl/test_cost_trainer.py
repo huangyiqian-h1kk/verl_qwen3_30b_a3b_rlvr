@@ -141,3 +141,22 @@ def test_summary_omits_warmup_and_checks_paired_measurements(tmp_path, case):
     windows[1]["start_ns"] += 1
     with pytest.raises(RuntimeError, match="boundaries"):
         tr.summary(folder, cfg.mopd, windows, {"model_step":175})
+
+
+def test_segmented_timing_excludes_restore_and_saves(tmp_path):
+    from direct_verl import cost_trainer as tr
+    cfg, f, _ = configuration(tmp_path)
+    windows = []
+    for step in range(171, 181):
+        # Intentionally unrelated monotonic epochs on the two hosts.
+        start = (step + (100000 if step <=175 else 0))*10**9
+        windows.append(dict(step=step, attempt="first" if step<=175 else "second",
+                            draw=step, next_draw=step+1, resumed_from=170 if step<=175 else 175,
+                            start_ns=start, end_ns=start+10**9, excluded_save_ns=5*10**8 if step==175 else 0))
+        write(f/f"update_{step}.json", dict(identity="cost",step=step,optimizer_updates_per_rollout_batch=1,
+              domains={d:dict(response_tokens=10000,prompts=512) for d in cs.DOMAINS}))
+    result = tr.summary(f, cfg.mopd, windows, {"model_step":181})
+    assert result["segmented"] and result["seconds"]==9.5 and result["excluded_save_seconds"]==.5
+    windows[5]["draw"] = 177
+    with pytest.raises(RuntimeError,match="boundaries"):
+        tr.summary(f, cfg.mopd, windows, {"model_step":181})

@@ -53,6 +53,7 @@ class CostSampler:
         self.case = case
         self.end = START + (4 if case in PROBES else 10)
         self.ids = [r["sample_id"] for r in rows]
+        self.domains = [r["domain"] for r in rows]
         self.mix = PlannedSampler(rows, spec, "domain_mix")
         self.mix.load_state_dict(dict(identity=self.mix.identity, cursor=START * BATCH))
         self.base = HISTORY if case == "d3" else 156 if case in PROBES else None
@@ -117,3 +118,25 @@ class CostSampler:
         self.pending = None
         self.completed = step
         return row
+
+    def recover(self, receipts, step):
+        """Recreate the exact pre-lookahead state, including the probes' pending shadow draw."""
+        need(self.completed == START and START < step < self.end
+             and len(receipts) == step - START, "Unexpected recovery range")
+        for k, row in enumerate(receipts, START + 1):
+            old = row["curriculum"]
+            indices = list(islice(iter(self.sampler), BATCH))
+            ids = [self.ids[i] for i in indices]
+            domains = [self.domains[i] for i in indices]
+            draw = self.bind(k, ids, domains)
+            need(row["case"] == self.case and row["step"] == k and old["draw"] == draw,
+                 "Changed recovery batch or order")
+            new = self.commit(k, old["d3"]["kl"] if self.d3 is not None else None)
+            need(new["applied"] == old["applied"], "Changed curriculum mode")
+            if self.d3 is not None:
+                for key in ("step", "ordered_ids", "counts", "kl", "ratios", "next_ratios"):
+                    need(new["d3"][key] == old["d3"][key], "Changed D3 replay")
+            if self.case in PROBES:
+                for key in ("ordered_ids", "counts", "ratios"):
+                    need(new["shadow_next_draw"][key] == old["shadow_next_draw"][key],
+                         "Changed shadow sampler")

@@ -31,7 +31,9 @@ def schedule(c, mode):
              "vanilla": ("native", "split"), "d3": ("native", "split")}
     start, limit = c.segment_start, c.segment_limit
     require(mode in valid.get(case, ()) and mode == c.cost_method
-            and type(start) is type(limit) is int and start == 170
+            and type(start) is type(limit) is int and 170 <= start < limit
+            and start == c.get("cost_resume_step", 170)
+            and bool(c.get("cost_resume_folder")) == (start > 170)
             and limit == (174 if mode in PROBES else 180)
             and c.get("scale_nodes", 1) == (1 if case == "single" else 2)
             and not any(c.get(k) for k in ("optimized_dual", "dual_training", "three_spot",
@@ -308,16 +310,39 @@ class Primary(engine.ActorUpdate):
         return native, influence
 
 
-def install_worker(runner, mode):
+def resume_tolerance(config, mode):
+    """Reuse the original step 171 repeatability threshold on all eight ranks."""
+    from pathlib import Path
+    from d4_teachers.common import read
+    _, start, _ = schedule(config, mode)
+    if start == 170 or mode not in PROBES:
+        return None
+    receipt = read(Path(config.cost_resume_folder) / "update_171.json")
+    require(receipt["identity"] == config.identity and receipt["step"] == 171
+            and receipt["method"] == mode and receipt["case"] == config.cost_case,
+            "wrong cost calibration receipt")
+    metrics = receipt["metrics"]
+    expected = tolerance(metrics[engine.PREFIX + "cost_native_repeat_relative"])
+    require(metrics[engine.PREFIX + "cost_tolerance"] == expected, "changed cost calibration")
+    return expected
+
+
+def install_worker(runner, mode, config=None):
     import ray
     from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
     from verl.trainer.ppo.ray_trainer import Role
     from verl.workers.engine_workers import ActorRolloutRefWorker
 
+    if config is None:
+        start, stop, threshold = 170, 174 if mode in PROBES else 180, None
+    else:
+        _, start, stop = schedule(config, mode)
+        threshold = resume_tolerance(config, mode)
+
     class PrimaryWorker(ActorRolloutRefWorker):
         @register(dispatch_mode=Dispatch.ONE_TO_ALL)
         def open_cost_channel(self, step, spec):
-            require(mode in PEER and spec[0] == mode, "unexpected peer")
+            require(mode in PEER and spec == (mode, start, stop), "unexpected peer")
             sr._begin(self, spec, step)
             self.scale_listener, self.scale_endpoint = wire.listen(
                 ray.util.get_node_ip_address(), step, dist.get_rank())
@@ -326,11 +351,13 @@ def install_worker(runner, mode):
         @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
         def update_actor(self, data):
             step = int(data["di_step"][0])
-            require(step == getattr(self, "scale_done", 170) + 1
-                    and 170 < step <= (174 if mode in PROBES else 180)
+            require(step == getattr(self, "scale_done", start) + 1
+                    and start < step <= stop
                     and (data["di_step"] == step).all().item() and not data["di_probe"].any().item()
                     and ("influence_reward" in data) == (mode == "single_probe")
                     and not self.enable_routing_replay, "unexpected cost step")
+            if step == start + 1 and threshold is not None:
+                self.actor.engine.cost_tolerance = threshold
             if mode in PEER:
                 sr._step(data, self)
                 with self.scale_listener as listener:

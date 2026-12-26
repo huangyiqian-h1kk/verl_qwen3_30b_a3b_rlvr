@@ -43,9 +43,9 @@ class SlotRouter:
         self.cost_limit = cost_limit
         if cost_limit is not None:
             _need(not (dual_recovery or dual_training or fast_validation) and len(self.servers) == 4
-                  and start == 170 and type(cost_limit) is int and cost_limit in (174, 180)
-                  and validation_batch == VALIDATION_BATCH and not means,
-                  "Only the isolated two-node cost replay accepts a cold predictor at 170")
+                  and type(start) is int and type(cost_limit) is int and cost_limit in (174, 180)
+                  and 170 <= start < cost_limit and validation_batch == VALIDATION_BATCH,
+                  "Invalid two-node cost rollout segment")
         elif dual_recovery or dual_training:
             _need(len(self.servers) == 4 and fast_validation
                   and (start == 55 if dual_recovery else dual_training_start(start)),
@@ -61,7 +61,7 @@ class SlotRouter:
               "Invalid live validation window")
         self.fast_validation = fast_validation
         _need(type(start) is int and 0 <= start <= 200 and
-              (not means if not start or cost_limit is not None else set(means or {}) == set(DOMAINS) and
+              (not means if not start or (cost_limit is not None and start == 170) else set(means or {}) == set(DOMAINS) and
                all(type(v) is int and 0 < v < 65536 for v in means.values())),
               "Missing or stale rollout history")
         self.step = None

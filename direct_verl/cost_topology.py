@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 import json
 import math
+import re
 from pathlib import Path
 
 from d3_verl import topology as joint
@@ -32,9 +33,41 @@ def check_layout(case, method, nodes, start, limit):
     return method
 
 
+def restore_segment(req):
+    """Resolve only the immutable per-attempt assignment, never a moving latest pointer."""
+    check_layout(req["cost_case"], req["cost_method"], req["nodes"], req["start"], req["limit"])
+    folder = Path(req["folder"])
+    if req.get("schema") != "verl-r1-cost-v2":
+        need(req.get("queue", "spot") == "spot", "Legacy cost request must use SPOT")
+        return 170, ""
+    need(req["queue"] in ("reserved", "spot") and req.get("queue_binding") == req["queue"],
+         "Mismatched benchmark queue")
+    if folder.name == "0" * 32 and not (folder / "restore.json").exists():
+        return 170, ""  # CPU preflight only
+    restore = read(folder / "restore.json")
+    step, attempt = restore["step"], restore["attempt"]
+    need(restore["identity"] == req["identity"] and type(step) is int and 170 <= step < req["limit"]
+         and isinstance(attempt, str), "Unbound cost resume step")
+    if step == 170:
+        need(attempt == "", "Stale attempt for initial cost run")
+        return step, ""
+    source = Path(req["root"]) / "attempts" / attempt
+    need(re.fullmatch("[a-f0-9]{32}", attempt) and attempt not in ("0"*32, folder.name)
+         and source.resolve(strict=True) == source and source.is_dir(), "Invalid cost resume source")
+    update = read(source / f"update_{step}.json")
+    need(update["step"] == step and update["identity"] == req["identity"]
+         and update["case"] == req["cost_case"] and update["method"] == req["cost_method"],
+         "Incorrect benchmark history")
+    return step, str(source)
+
+
 def mode(config):
     c = config.mopd
-    return check_layout(c.cost_case, c.cost_method, c.get("scale_nodes", 1), c.segment_start, c.segment_limit)
+    need(type(c.segment_start) is int and 170 <= c.segment_start < c.segment_limit
+         and c.segment_start == c.get("cost_resume_step", 170)
+         and bool(c.get("cost_resume_folder")) == (c.segment_start > 170),
+         "Unbound cost segment")
+    return check_layout(c.cost_case, c.cost_method, c.get("scale_nodes", 1), 170, c.segment_limit)
 
 
 def validate(config):
@@ -100,7 +133,7 @@ def install(config):
 
 def install_worker(runner, config):
     from . import cost_engine
-    cost_engine.install_worker(runner, mode(config))
+    cost_engine.install_worker(runner, mode(config), config.mopd)
 
 
 def init_replica(trainer):
@@ -221,10 +254,17 @@ def _verify_dual(events, start, end, helper):
     return {e["step"]: e for e in dispatch}
 
 
-def verify_trace(req):
+def verify_trace(req, end_step=None):
     """Validate every measured batch and synchronization before exposing PASS."""
     root, folder = Path(req["root"]), Path(req["folder"])
-    identity, start, end, nodes = (req[k] for k in ("identity", "start", "limit", "nodes"))
+    identity, nodes = req["identity"], req["nodes"]
+    start, prior = restore_segment(req)
+    end = req["limit"] if end_step is None else end_step
+    need(type(end) is int and start < end <= req["limit"], "Invalid benchmark segment endpoint")
+    if req.get("schema") == "verl-r1-cost-v2":
+        resumed = read(folder / "resume.json")
+        need(resumed["step"] == start and resumed["identity"] == identity,
+             "Resume differs from assigned cost segment")
     helper = req["cost_method"] in HELPER
     events = [json.loads(line) for line in (folder / "phase_events.jsonl").read_text().splitlines()]
     need(not any(e["event"] == "ERROR" or e["stage"] == "validation_generation" for e in events)
@@ -241,6 +281,8 @@ def verify_trace(req):
     need([e["step"] for e in peers] == (list(range(start+1, end+1)) if helper else []),
          "Missing, repeated, or unexpected second-group update")
     overlap, history = [], {}
+    if prior and nodes == 2:
+        history = scale_topology._means(read(Path(prior) / f"update_{start}.json"), identity, start)
     for step in range(start, end+1):
         sync = read(folder / f"sync_{step}.json")
         need(sync["status"] == "PASS" and sync["identity"] == identity and sync["step"] == step

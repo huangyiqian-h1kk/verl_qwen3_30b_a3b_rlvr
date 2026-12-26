@@ -1,4 +1,4 @@
-"""Run the isolated SPOT cost comparison through the existing node launcher.
+"""Run the isolated SPOT / Reserved cost comparison through the existing node launcher.
 
 This entry point deliberately bypasses formal latest-checkpoint discovery,
 recovery, selection, cleanup and validation. All receipts use the private
@@ -16,9 +16,9 @@ from . import cost_topology as topology
 
 def compose(m, req):
     case, method = req["cost_case"], req["cost_method"]
-    topology.check_layout(case, method, req["nodes"], req["start"], req["limit"])
+    start, prior = topology.restore_segment(req)
     need(all(Path(req[k]).is_absolute() for k in ("cost_history", "cost_checkpoint", "root", "folder"))
-         and req.get("queue", "spot") == "spot" and not any(req.get(k) for k in
+         and not any(req.get(k) for k in
              ("dual_recovery", "dual_training", "validation_only", "optimized_dual")),
          "Cost configuration cannot be combined with training or diagnostic requests")
     # The data layer uses d3_r1's explicit-count check for every draw, including
@@ -32,7 +32,9 @@ def compose(m, req):
         cfg.mopd.update(common)
     else:
         cfg = joint.compose(m, req)
-    cfg.mopd.update(dict(cost_case=case, cost_method=method, cost_helper=method in topology.HELPER,
+    cfg.mopd.update(dict(segment_start=start, cost_resume_step=start, cost_resume_folder=prior,
+                         cost_queue=req.get("queue", "spot"), cost_case=case, cost_method=method,
+                         cost_helper=method in topology.HELPER,
                          cost_checkpoint=req["cost_checkpoint"], cost_history=req["cost_history"]))
     cfg.trainer.project_name = "0390_mopd_cost"
     cfg.trainer.experiment_name = "cost_" + case + "_" + method
@@ -49,10 +51,10 @@ def dispatch(action, path, req, rank):
     from .cost_control import inputs
     inputs(req)
     root, folder = Path(req["root"]), Path(req["folder"])
-    topology.check_layout(req["cost_case"], req["cost_method"], req["nodes"], req["start"], req["limit"])
+    topology.restore_segment(req)
     need(action in ("gpu-node", "execute") and folder / "request.json" == path
          and folder.resolve(strict=True) == folder and folder.parent == root / "attempts"
-         and req["queue"] == "spot" and os.environ["D4_MOPD_ATTEMPT"] == folder.name,
+         and os.environ["D4_MOPD_ATTEMPT"] == folder.name,
          "Unbound cost attempt")
     owner = read(folder / "owner.json")
     need(owner["id"] == os.environ["PBS_JOBID"] and owner["request_sha"] == file_sha(path),
@@ -82,6 +84,18 @@ def execute(req):
         except BaseException as exc:
             write(path, failure_record(exc, req["identity"]))
             raise
+
+
+def _yielded(req, folder):
+    from .cost_checkpoint import latest
+    record, saved = read(folder / "yield.json"), latest(req)
+    need(req["queue"] == "reserved" and saved and record["identity"] == req["identity"]
+         and record["attempt"] == saved["attempt"] == folder.name
+         and record["step"] == saved["step"] < req["limit"]
+         and not (folder / "driver_done.json").exists()
+         and not (folder / "cost_summary.json").exists(), "Unverified benchmark handoff")
+    return dict(status="YIELDED", identity=req["identity"], start=req["start"], step=saved["step"],
+                cost_case=req["cost_case"], cost_method=req["cost_method"], nodes=req["nodes"], at_utc=now())
 
 
 def _execute(req, root, folder):
@@ -119,6 +133,8 @@ def _execute(req, root, folder):
                  and proof["identity"] == manifest["identity"] and proof["versions"] == cpu["versions"],
                  "Missing or mismatched GPU preflight")
         run_ppo(cfg, Runner)
+        if (folder / "yield.json").exists():
+            return _yielded(req, folder)
         driver = read(folder / "driver_done.json")
         need(driver["identity"] == req["identity"] and driver["start"] == req["start"]
              and driver["step"] == req["limit"] and driver["summary_sha256"] == digest(read(folder / "cost_summary.json"))

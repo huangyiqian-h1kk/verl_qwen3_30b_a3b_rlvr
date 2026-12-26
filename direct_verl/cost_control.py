@@ -1,4 +1,4 @@
-"""Finite SPOT benchmark. All writes are under a new per-release diagnostics root."""
+"""Isolated dual-queue benchmark with checkpoint-bound handoff. All writes are under a new per-release diagnostics root."""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +21,8 @@ from d3_mopd.pbs import active, check, event, lock, read, sha, stamp, write
 from d4_teachers.common import digest
 from . import control_worker as cw, plan, val_execution as ve
 
-SCHEMA = "verl-r1-cost-v1"
+SCHEMA = "verl-r1-cost-v2"
+QUEUES = ("spot", "reserved")
 CASES = ("single", "dual", "vanilla", "d3")
 METHODS = {"single": ("single_probe",), "dual": ("dual_probe",),
            "vanilla": ("native", "split"), "d3": ("native", "split")}
@@ -44,7 +45,7 @@ def allocation(req):
     check(case in CASES and req["cost_method"] in METHODS[case], "unknown benchmark")
     n, h, end, name = RESOURCES[case]
     folder = Path(req["folder"])
-    check(req["schema"] == SCHEMA and req["queue"] == "spot" and req["arm"] == "d3_r1"
+    check(req["schema"] == SCHEMA and req["queue"] in QUEUES and req["queue"] == req.get("queue_binding") and req["arm"] == "d3_r1"
           and req["stage"] == "cost" and req["job_name"] == name
           and (req["nodes"], req["hours"], req["start"], req["limit"]) == (n, h, 170, end)
           and all(type(req[k]) is int for k in ("nodes","hours","start","limit"))
@@ -64,7 +65,7 @@ def validate_release():
           "foreign benchmark release or history")
 
 
-def build(case, method, token):
+def build(case, method, token, queue='spot'):
     p = read(SOURCE/"plan.json")
     n, h, end, name = RESOURCES[case]
     root = BASE/case
@@ -72,11 +73,13 @@ def build(case, method, token):
     req = {k:p[k] for k in ("manifest","manifest_id","manifest_sha","python","upstream","verl_src","tau","probe_result_sha")}
     req.update(cost_case=case, cost_method=method, schema=SCHEMA, revision=REV,
                release=str(cw.RELEASE), sources=plan.sources(), arm="d3_r1", stage="cost",
-               start=170, limit=end, root=str(root), nodes=n, hours=h, queue="spot",
+               start=170, limit=end, root=str(root), nodes=n, hours=h,
                fast_validation=True, reserve_bytes=SPACE, job_name=name, sampler_identity=MIX,
                cost_checkpoint=str(cp), cost_marker=MARKER, cost_history=str(HISTORY),
                cost_history_sha=HISTORY_SHA, source_identity=p["identity"])
+    # The computation has a single identity across queues. PBS binds the full request separately.
     req["identity"] = digest(req)
+    req.update(queue=queue, queue_binding=queue)
     req["folder"] = str(root/"attempts"/token)
     allocation(req)
     return req
@@ -86,7 +89,7 @@ def verify_request(req):
     validate_release()
     f = Path(req["folder"])
     allocation(req)
-    check(build(req["cost_case"],req["cost_method"],f.name) == req and f.resolve() == f
+    check(build(req["cost_case"],req["cost_method"],f.name,req["queue"]) == req and f.resolve() == f
           and req["python"] == sys.executable and sha(req["manifest"]) == req["manifest_sha"]
           and sha(Path(req["cost_checkpoint"])/"mopd_complete.json") == MARKER,
           "request, runtime or reference checkpoint changed")
@@ -144,7 +147,16 @@ def prepare():
                 folder.mkdir(parents=True,exist_ok=True)
                 check(cw.allocation(req) == RESOURCES[case][:2] and "#PBS -q rt_HF\n" in cw.render(req)
                       and "direct_verl.cost_control worker" in cw.render(req), "bad PBS")
+                alt=build(case,method,"0"*32,"reserved")
+                verify_request(alt)
+                reserved=cw.render(alt)
+                check(alt["identity"]==req["identity"] and "#PBS -q "+pbs.QUEUES["reserved"]+"\n" in reserved
+                      and "#PBS -v RTYPE=rt_HF\n" in reserved, "wrong Reserved script")
                 cfg = cost_runtime.compose(m,req)
+                cfg_alt = cost_runtime.compose(m,alt)
+                with cost_topology.install(cfg_alt):
+                    preflight.validate_native_config(cfg_alt)
+                cost_trainer.guard(cfg_alt, folder)
                 with cost_topology.install(cfg):
                     preflight.validate_native_config(cfg)
                 cost_trainer.guard(cfg, folder)
@@ -206,7 +218,7 @@ def results(req):
 
 def job_for(req):
     f=Path(req["folder"])
-    return dict(folder=str(f), name=req["job_name"], queue="spot", nodes=req["nodes"],
+    return dict(folder=str(f), name=req["job_name"], queue=req["queue"], nodes=req["nodes"],
                 hours=req["hours"], script_sha=sha(f/"stage.pbs"), request_sha=sha(f/"request.json"))
 
 
@@ -215,7 +227,11 @@ def choice(case):
         return METHODS[case][0]
     rec=read(BASE/"dual/pass.json")
     if not rec:
-        return None
+        legacy = read(BASE/"dual/legacy_pass.json")
+        if not legacy:
+            return None
+        from .cost_legacy import verified_choice
+        return verified_choice(legacy)
     f=BASE/"dual/attempts"/rec["attempt"]
     check(re.fullmatch("[a-f0-9]{32}",f.name) and sha(f/"accepted.json")==rec["accepted"]
           and rec["exit"]=="0" and rec["state"] in pbs.TERMINAL, "unconfirmed dependency")
@@ -228,47 +244,14 @@ def choice(case):
 
 def enabled(case):
     root=BASE/case
-    return (not any(p.exists() for p in (BASE/"STOP",root/"STOP",root/"pass.json",root/"blocked.json"))
+    return (not any(p.exists() for p in (BASE/"STOP",root/"STOP",root/"pass.json",root/"legacy_pass.json",root/"blocked.json"))
             and read(BASE/"enabled.json",{}).get("proof")==sha(BASE/"prepared.json")
             and choice(case) is not None)
 
 
 def worker(f):
-    req=read(f/"request.json")
-    inputs(req)
-    case,root=req["cost_case"],Path(req["root"])
-    jid=os.environ["PBS_JOBID"]
-    check(str(f)==req["folder"] and pbs.ID.fullmatch(jid) and os.environ["PBS_JOBNAME"]==req["job_name"]
-          and os.environ["PBS_QUEUE"]==pbs.QUEUES["spot"] and pwd.getpwuid(os.getuid()).pw_name==pbs.ACCOUNT
-          and os.environ.get("PBS_O_LOGNAME",pbs.ACCOUNT)==pbs.ACCOUNT, "unexpected owner or queue")
-    hosts=list(dict.fromkeys(Path(os.environ["PBS_NODEFILE"]).read_text().split()))
-    physical={h.split(".")[0] for h in hosts}
-    check(len(hosts)==len(physical)==req["nodes"] and socket.gethostname().split(".")[0] in physical,
-          "wrong benchmark allocation")
-    client=pbs.PBS(f/"commands.jsonl")
-    write(f/"boot.json",dict(id=jid,**cw.process()))
-    with lock(root/"dispatch.lock",wait=True):
-        job=job_for(req)
-        check(read(f/"intent.json")["job"]==job and client.reconcile(job)==jid and enabled(case)
-              and req["cost_method"]==choice(case) and read(root/"spot.json")==job
-              and not read(root/"owner.json") and not (f/"owner.json").exists(),"stale benchmark worker")
-        write(f/"hosts","".join(h+"\n" for h in hosts))
-        write(f/"python.txt",req["python"]+"\n")
-        owner=dict(job,id=jid,**cw.process())
-        write(root/"owner.json",owner)
-        write(f/"owner.json",owner)
-        event(BASE/"events.jsonl","START",case=case,id=jid,attempt=f.name)
-    try:
-        with lock(root/"mpi.lock") as lease:
-            rc=cw.run_mpi(f,req,lease,client)
-            if rc==0:
-                inputs(req)
-                check(owner==read(root/"owner.json") and job==job_for(req),"attempt binding changed")
-                write(f/"accepted.json",dict(id=jid,proof=results(req),**stamp()))
-            return rc
-    except BaseException as exc:
-        write(f/"worker_error.json",dict(id=jid,error=repr(exc),**stamp()))
-        raise
+    from .cost_race import worker as run
+    return run(f)
 
 
 def admission(client,case):
@@ -286,88 +269,23 @@ def admission(client,case):
     event(BASE/"events.jsonl","ADMISSION",case=case,used=str(used),reserved=str(amount))
 
 
-def submit(case,client):
-    root=BASE/case
-    path=root/"spot.json"
-    check(enabled(case) and not path.exists() and not read(root/"owner.json"),"inactive case")
-    admission(client,case)
-    req=build(case,choice(case),uuid.uuid4().hex)
-    inputs(req)
-    folder=Path(req["folder"])
-    folder.mkdir(parents=True,exist_ok=False)
-    write(folder/"request.json",req)
-    write(folder/"stage.pbs",cw.render(req))
-    job=job_for(req)
-    write(path,job)
-    jid=client.submit(job,continuation=lambda j: j==job and enabled(case) and read(path)==job)
-    event(BASE/"events.jsonl","SUBMITTED",case=case,id=jid,attempt=folder.name,method=req["cost_method"])
+def submit(case,client,queue="spot"):
+    from .cost_race import submit as enqueue
+    return enqueue(case,client,queue)
 
 
-def reconcile(case,client):
-    root=BASE/case
-    path=root/"spot.json"
-    job=read(path)
-    if not job:
-        return
-    f=Path(job["folder"])
-    req=read(f/"request.json")
-    check(req==build(case,choice(case),f.name) and job==job_for(req),"dispatch changed")
-    if (f/"rejected.json").exists() or not (f/"intent.json").exists():
-        check(not (f/"submitted.json").exists() and not (f/"boot.json").exists(),"ambiguous submission")
-        write(root/"retry.json",dict(after=time.time()+300,reason="rejected",**stamp()))
-        path.unlink()
-        return
-    check(read(f/"intent.json")["job"]==job,"foreign intent")
-    jid=client.reconcile(job)
-    row=client.observe(dict(job,id=jid))
-    record=dict(id=jid,state=row["job_state"],exit=str(row.get("Exit_status")),
-                resources=row.get("resources_used"),comment=row.get("comment"),attempt=f.name)
-    write(f/"pbs_state.json",dict(record,**stamp()))
-    if record["state"] not in pbs.TERMINAL or active(root/"mpi.lock") or active(root/"writer.lock"):
-        return
-    owner=read(root/"owner.json",{})
-    check(not owner or owner["id"]==jid,"different owner")
-    if record["exit"]=="0" and (f/"accepted.json").exists():
-        proof=read(f/"accepted.json")
-        check(proof["id"]==jid and proof["proof"]==results(req),"invalid cost receipt")
-        outcome="PASS"
-        write(root/"pass.json",dict(record,accepted=sha(f/"accepted.json"),**stamp()))
-    else:
-        # A cost window cannot splice two attempts. At most one fresh repeat
-        # for a confirmed external interruption. No retries of application failures.
-        if (record["exit"] in ("271","265","-11","-10","143","137","-9")
-                and re.search(r"(?:deleted at request of|terminated by) root@[\w.-]+",str(record["comment"]))
-                and not (root/"external.json").exists() and not (f/"worker_error.json").exists()):
-            outcome="EXTERNAL"
-            write(root/"external.json",dict(record,**stamp()))
-            write(root/"retry.json",dict(after=time.time()+60,reason=outcome,**stamp()))
-        else:
-            outcome="BLOCKED"
-            write(root/"blocked.json",dict(record,**stamp()))
-    write(f/"terminal.json",dict(record,outcome=outcome,**stamp()))
-    event(BASE/"events.jsonl",outcome,case=case,**record)
-    if owner:
-        (root/"owner.json").unlink()
-    path.unlink()
+def reconcile(case,client,queue="spot"):
+    from .cost_race import reconcile as poll
+    return poll(case,client,queue)
 
 
 def observe():
-    data=dict(revision=REV,watcher=read(BASE/"watcher.json"),supervisor=read(BASE/"supervisor.json"),
-              finished=read(BASE/"finished.json"),cases={})
-    for case in CASES:
-        root=BASE/case
-        d=data["cases"][case]=dict(passed=read(root/"pass.json"),blocked=read(root/"blocked.json"),
-                                   poll=read(root/"poll.json"),method=choice(case))
-        job=read(root/"spot.json")
-        if job:
-            f=Path(job["folder"])
-            d.update(id=read(f/"submitted.json",{}).get("id"),started=read(f/"boot.json"),
-                     pbs=read(f/"pbs_state.json"),worker=read(f/"worker_heartbeat.json"),
-                     attempt=f.name,updates=sorted(p.stem for p in f.glob("update_*.json")))
-    print(json.dumps(data,indent=2),flush=True)
+    from .cost_race import snapshot
+    print(json.dumps(snapshot(),indent=2),flush=True)
 
 
 def supervisor():
+    from . import cost_race as race
     with lock(BASE/"supervisor.lock"):
         client=pbs.PBS(BASE/"commands.jsonl")
         while not (BASE/"STOP").exists():
@@ -377,21 +295,16 @@ def supervisor():
                 error=None
                 try:
                     with lock(root/"dispatch.lock",wait=True):
-                        reconcile(case,client)
-                        if (enabled(case) and not (root/"spot.json").exists() and not read(root/"owner.json")
-                                and time.time()>=read(root/"retry.json",{}).get("after",0)):
-                            submit(case,client)
+                        race.cycle(case,client)
                 except Exception:
                     error=traceback.format_exc()
                     event(BASE/"events.jsonl","POLL_ERROR",case=case,error=error)
                 write(root/"poll.json",dict(error=error,**stamp()))
-            if all(not (BASE/c/"spot.json").exists() and
-                   ((BASE/c/"pass.json").is_file() or (BASE/c/"blocked.json").is_file()
-                    or (c in ("vanilla","d3") and (BASE/"dual/blocked.json").exists())) for c in CASES):
-                ok=all((BASE/c/"pass.json").exists() for c in CASES)
+            if all(race.done(c) for c in CASES):
+                ok=all(race.passed(c) for c in CASES)
                 write(BASE/"finished.json",dict(status="PASS" if ok else "BLOCKED",**stamp()))
                 break
-            time.sleep(45)
+            time.sleep(30)
 
 
 def spawn(action):
@@ -423,6 +336,9 @@ def launch():
         for case in CASES:
             for method in METHODS[case]:
                 inputs(build(case,method,"0"*32))
+        from .cost_legacy import prepare_legacy
+        check(not active(BASE/"watcher.lock") and not active(BASE/"supervisor.lock"),"already active")
+        prepare_legacy(pbs.PBS(BASE/"commands.jsonl"),replace=False)
         proof=sha(BASE/"prepared.json")
         if not (BASE/"enabled.json").exists():
             write(BASE/"enabled.json",dict(proof=proof,**stamp()))
