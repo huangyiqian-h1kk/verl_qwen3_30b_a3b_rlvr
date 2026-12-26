@@ -610,9 +610,12 @@ class Guardian:
         # candidates already carry their own PBS IDs and resource reservations.
         # Retain the original queue policy for qualification and older runs.
         formal_only = False
+        per_job_storage = False
         if self.registrations and (self.control / "prefer_t4.json").exists():
             from . import handoff
-            formal_only = handoff.options(self).get("admission_mode") == "d3_formal_only"
+            policy = handoff.options(self)
+            formal_only = policy.get("admission_mode") == "d3_formal_only"
+            per_job_storage = formal_only and policy.get("storage_admission") == "per_job"
         counts, points, reserved = account({} if formal_only else self.pbs.live(), states)
         point_room = None
         ready = {}
@@ -635,8 +638,11 @@ class Guardian:
                 if refusal and now() < dt.datetime.fromisoformat(refusal["retry_after"]):
                     continue
                 need_bytes = 0 if st["jobs"] else spec["reserve_bytes"]
-                if used["headroom"] < reserved + need_bytes:
-                    st["admission"] = dict(reason="storage", reserved=reserved, required=need_bytes, **used)
+                # A queued alternative has not allocated its checkpoint space.
+                # Always require enough real space for this worker to start.
+                charged = 0 if per_job_storage else reserved
+                if used["headroom"] < charged + need_bytes:
+                    st["admission"] = dict(reason="storage", reserved=charged, required=need_bytes, **used)
                     self.save(st)
                     continue
                 if q not in ready:

@@ -17,12 +17,24 @@ def options(ctrl):
           and cfg["release"] == g.RELEASE.name and cfg["mode"] == "prefer_t4_v1",
           "stale layout policy")
     check(type(cfg.get("r1_reserved_only", False)) is bool, "invalid R1 route")
+    check(cfg.get("storage_admission", "aggregate") in ("aggregate", "per_job"),
+          "unknown storage admission mode")
     return cfg
 
 
 def spec_for(ctrl, name, nodes):
     cfg = options(ctrl)
     rel = g.RELEASE
+    # Allow a controller-only upgrade without changing pending PBS requests,
+    # running grants or the training release used for future attempts.
+    if "worker_release" in cfg:
+        from .promotion import frozen
+        revision = cfg["worker_release"]
+        check(isinstance(revision, str) and Path(revision).name == revision,
+              "invalid worker release")
+        rel = rel.parent / revision
+        frozen(rel, revision)
+        check(rel.resolve() == rel, "worker release must be a frozen sibling")
     path = rel/"d3_mopd/payload.sh"
     queues = ["reserved"] if name == "r4" or cfg.get("r1_reserved_only") else ["reserved", "spot"]
     check(name in ctrl.registrations and nodes in (1,2), "invalid topology")
@@ -294,7 +306,8 @@ def advance(ctrl,st,ch):
     else:
         trial=t4_worker.verify(cf)
         check(trial["identity"]==options(ctrl)["identities"][name] and trial["generation"]==token
-              and trial["id"]==cj["id"] and trial["release"]==g.RELEASE.name, "stale qualification")
+              and trial["id"]==cj["id"] and trial["release"]==Path(ch["spec"]["release"]).name,
+              "stale qualification")
     gate=Path(st["pair"])/"gate.lock" if st["jobs"] else ctrl.control/(name+".empty.lock")
     with lock(gate,wait=True):
         old,job=owner_job(st)
