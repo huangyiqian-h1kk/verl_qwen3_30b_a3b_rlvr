@@ -171,3 +171,56 @@ def test_accept_only_complete_receipts(attempt, monkeypatch):
     monkeypatch.setattr(dr.receipts, "verify_pass", proof)
     assert r.run() == "PASS"
     proof.assert_called_once_with(r.req)
+
+
+@pytest.mark.parametrize("change", [
+    "ok", "foreign", "too_early", "late", "delayed", "reserved", "deletion",
+    "status", "comment", "accounting", "signal", "phase", "worker", "cuda",
+])
+def test_spot_rpc_at_walltime_requires_clean_attributed_exit(tmp_path, change):
+    jid = "3306513.pbs1"
+    job = dict(id=jid, queue="spot", optimized_dual=True)
+    row = dict(stime="Sat Dec 26 02:03:15 2026", job_state="F", Exit_status=-29, queue="rt_HF",
+               Resource_List={"walltime": "24:00:00"}, resources_used={"walltime": "24:01:49"},
+               comment="Job run and exceeded resource walltime")
+    client = Mock()
+    client.command.return_value = ("Job: " + jid + "\n12/27/2026 02:05:30 S Exit_status=-29 "
+                                   "resources_used.walltime=24:01:49\n")
+    err = dict(stage="student_generation", event="ERROR", utc="2026-12-26T17:04:36+00:00",
+               error=ERROR, error_type="RayTaskError(ActorUnavailableError)")
+    events = [dict(stage="student_weight_sync", event="FINISH", step=145),
+              dict(stage="student_generation", event="START", utc="2026-12-26T16:56:19+00:00"), err]
+    outcome = dict(rc=1, id=jid, signals=[15], utc="2026-12-26T17:04:38+00:00")
+    write(tmp_path / "pbs.log", "CUDA error" if change == "cuda" else "")
+    if change == "foreign":
+        client.command.return_value = client.command.return_value.replace(jid, "other.pbs1")
+    if change == "too_early":
+        outcome["utc"] = err["utc"] = "2026-12-26T17:03:10+00:00"
+    if change == "late":
+        outcome["utc"] = err["utc"] = "2026-12-26T17:09:10+00:00"
+    if change == "delayed":
+        outcome["utc"] = "2026-12-26T17:05:10+00:00"
+    if change == "reserved":
+        job.update(optimized_dual=False, queue="reserved")
+    if change == "deletion":
+        client.command.return_value += TRACE
+    if change == "status":
+        row.update(Exit_status=271)
+    if change == "comment":
+        row.update(comment="unconfirmed")
+    if change == "accounting":
+        row["resources_used"]["walltime"] = "23:59:59"
+    if change == "signal":
+        outcome["signals"] = []
+    if change == "phase":
+        err["stage"] = "student_update"
+    if change == "worker":
+        err["error"] += "\nTraceback"
+    def verify():
+        dr._rpc_after_kill(job, row, tmp_path, {"start": 145}, events,
+                           outcome, {"status": "RUNNING"}, client)
+    if change == "ok":
+        verify()
+    else:
+        with pytest.raises(pbs.Unknown if change in {"reserved","status"} else ValueError):
+            verify()

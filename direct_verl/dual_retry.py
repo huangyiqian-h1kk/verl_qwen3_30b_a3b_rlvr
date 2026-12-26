@@ -1,4 +1,5 @@
-"""Classify a drained Direct A/B two-node Reserved allocation. Never mutate PBS."""
+"""Classify a drained Direct A/B two-node Reserved or SPOT allocation. Never mutate PBS."""
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
@@ -40,6 +41,44 @@ def _queued_root(job, row, folder, client):
     )
 
 
+def _walltime_rpc(job, row, trace, start, err, outcome):
+    """Require both PBS's walltime ruling and an isolated socket loss at the deadline.
+
+    tracejob records the final accounting time, not the instant SIGTERM was sent.
+    """
+    jid = job["id"]
+    used = row["resources_used"]["walltime"]
+    _need(
+        job.get("optimized_dual") is True and job["queue"] == "spot"
+        and row["queue"] == "rt_HF" and row["job_state"] == "F"
+        and str(row["Exit_status"]) == "-29"
+        and row["comment"].endswith("exceeded resource walltime")
+        and row["Resource_List"]["walltime"] == "24:00:00"
+        and re.fullmatch(r"24:[0-5]\d:[0-5]\d", used)
+        and outcome["id"] == jid,
+        "Missing SPOT walltime ruling",
+    )
+    lines = [" ".join(x.split()) for x in trace.splitlines() if "Exit_status=" in x]
+    _need(
+        re.findall(r"^\s*Job:\s*(\S+)", trace, re.M) == [jid]
+        and not re.search(r"delete job request|sent signal|deleted at request|terminated by", trace, re.I)
+        and len(lines) == 1 and " S Exit_status=-29 " in lines[0]
+        and ("resources_used.walltime=" + used) in lines[0].split(),
+        "Conflicting SPOT accounting",
+    )
+    jst = socket_exit._JST
+    deadline = datetime.strptime(row["stime"], "%a %b %d %H:%M:%S %Y").replace(tzinfo=jst) + timedelta(hours=24)
+    finished = datetime.strptime(lines[0][:19], "%m/%d/%Y %H:%M:%S").replace(tzinfo=jst)
+    error, exit_at = (socket_exit._time(x["utc"]) for x in (err, outcome))
+    _need(
+        socket_exit._time(start["utc"]) < error <= exit_at <= finished + timedelta(seconds=1)
+        and 0 <= (error - deadline).total_seconds() <= 180
+        and (exit_at - error).total_seconds() <= 15
+        and (finished - deadline).total_seconds() <= 300,
+        "Ray loss outside SPOT walltime shutdown",
+    )
+
+
 def _rpc_after_kill(job, row, folder, req, events, outcome, result, client):
     """A closed Ray connection alone is not proof of interruption."""
     _need(
@@ -62,6 +101,10 @@ def _rpc_after_kill(job, row, folder, req, events, outcome, result, client):
         intent = dict(phase="student_generation", generation_utc=start["utc"], completed=done)
         _ray._isolated_error(events, intent, req["start"])
     trace = client.command(["tracejob", "-n", "2", job["id"]])
+    if job.get("optimized_dual") and str(row.get("Exit_status")) == "-29":
+        _walltime_rpc(job, row, trace, start, err, outcome)
+        _ray._check_log(folder / "pbs.log", req["start"], done)
+        return
     killed, _ = socket_exit._delete_time(row, trace, job["id"])
     error = socket_exit._time(err["utc"])
     _need(
