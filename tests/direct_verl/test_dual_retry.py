@@ -224,3 +224,34 @@ def test_spot_rpc_at_walltime_requires_clean_attributed_exit(tmp_path, change):
     else:
         with pytest.raises(pbs.Unknown if change in {"reserved","status"} else ValueError):
             verify()
+
+
+@pytest.mark.parametrize("case", ["recovered", "missing", "late", "fatal", "unverified", "sync"])
+def test_optimized_spot_allocation_warning_needs_all_rank_proof(tmp_path, case):
+    warning = ("(RewardWorker pid=602578, ip=10.0.80.21) [rank5]:[W1226 17:53:19.680525483 "
+               "CUDACachingAllocator.cpp:3933] memory allocation failed with OOM on device 0 "
+               "while trying to allocate 1855979520 bytes (free: 218300416, total: 150101688320). "
+               "[repeated 2x across cluster]\n")
+    if case == "fatal":
+        warning += "torch.OutOfMemoryError: CUDA out of memory\n"
+    if case == "late":
+        warning = warning.replace("17:53", "17:58")
+    write(tmp_path / "pbs.log", warning)
+    write(tmp_path / "sync_124.json", dict(at_utc="2026-12-26T08:40:00+00:00"))
+    shared = dict(identity="b", step=125)
+    write(tmp_path / "sync_125.json", dict(**shared, status="FAIL" if case == "sync" else "PASS",
+                                          replicas=4, at_utc="2026-12-26T08:56:00+00:00"))
+    metrics = dict(scale_transport_verified=int(case != "unverified"), scale_weight_step=124,
+                   scale_reward_world=8, scale_reward_bytes=8000)
+    write(tmp_path / "update_125.json", dict(**shared, direct=dict(status="PASS", metrics=metrics),
+            verifier=dict(status="PASS"), optimizer_updates_per_rollout_batch=1, at_utc="2026-12-26T08:55:00+00:00"))
+    workers = [dict(rank=i, step=125, reward_bytes=1000, optimizer_steps=0,
+                    scheduler_steps=0, timings=[{}]*4) for i in range(8)]
+    if case == "missing":
+        workers.pop(5)
+    write(tmp_path / "shared_reward_125.json", dict(**shared, workers=workers))
+    if case == "recovered":
+        dr._check_spot_log(tmp_path, dict(start=124, identity="b"), 125)
+    else:
+        with pytest.raises(ValueError):
+            dr._check_spot_log(tmp_path, dict(start=124, identity="b"), 125)

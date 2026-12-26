@@ -79,6 +79,56 @@ def _walltime_rpc(job, row, trace, start, err, outcome):
     )
 
 
+def _check_spot_log(folder, req, done):
+    """Only rank zero prints reward_macro. Check every rank's receipt instead."""
+    warnings = []
+    with (folder / 'pbs.log').open() as log:
+        for line in log:
+            if not _ray._BAD.search(line):
+                continue
+            clean = _ray._ANSI.sub("", line).rstrip()
+            if clean.endswith(_ray._RAY_WARNING) and len(_ray._BAD.findall(clean)) == 1:
+                continue
+            if ("WARNING:" in clean and "flash_attn.cute (FlashAttention-4)" in clean
+                    and len(_ray._BAD.findall(clean)) == 1
+                    and re.search(r"Cause: AttributeError: module 'cutlass\.cute\.core' has no attribute "
+                                  r"'ThrMma'(?: \[repeated \d+x across cluster\])?$", clean)):
+                continue
+            alloc = _ray._ALLOCATOR.fullmatch(re.sub(r" \[repeated [1-9]\d*x across cluster\]$", "", clean))
+            _need(alloc and re.search(r"\[rank[0-7]\]:", clean), "Independent failure in SPOT log")
+            warnings.append(alloc["at"])
+    if not warnings:
+        return
+    # An allocator retry is benign only if all eight workers returned gradients
+    # and the student's update and publication succeeded after that warning.
+    jst = socket_exit._JST
+    previous = socket_exit._time(read(folder / f"sync_{req['start']}.json")["at_utc"]).astimezone(jst)
+    pending = set(warnings)
+    for step in range(req["start"] + 1, done + 1):
+        u, s, r = [read(folder / f"{key}_{step}.json") for key in ("update", "sync", "shared_reward")]
+        t = socket_exit._time(u["at_utc"]).astimezone(jst)
+        synced = socket_exit._time(s["at_utc"]).astimezone(jst)
+        workers = r["workers"]
+        metrics = u['direct']['metrics']
+        _need(all(p["identity"] == req["identity"] and p["step"] == step for p in (u, s, r))
+              and previous < t <= synced and s["replicas"] == 4
+              and s["status"] == u["direct"]["status"] == u["verifier"]["status"] == "PASS"
+              and u["optimizer_updates_per_rollout_batch"] == 1
+              and metrics["scale_transport_verified"] == 1 and metrics["scale_reward_world"] == 8
+              and metrics["scale_weight_step"] == step - 1
+              and sorted(w["rank"] for w in workers) == list(range(8))
+              and all(w["step"] == step and w["reward_bytes"] > 0 and len(w["timings"]) == 4
+                      and w["optimizer_steps"] == w["scheduler_steps"] == 0 for w in workers)
+              and sum(w["reward_bytes"] for w in workers) == metrics["scale_reward_bytes"],
+              "Incomplete reward gradient or update after allocation warning")
+        for at in tuple(pending):
+            warned = datetime.strptime(str(t.year) + at, "%Y%m%d %H:%M:%S").replace(tzinfo=jst)
+            if previous <= warned and warned + timedelta(seconds=1) <= t:
+                pending.remove(at)
+        previous = synced
+    _need(not pending, "Unresolved reward allocation failure")
+
+
 def _rpc_after_kill(job, row, folder, req, events, outcome, result, client):
     """A closed Ray connection alone is not proof of interruption."""
     _need(
@@ -103,7 +153,7 @@ def _rpc_after_kill(job, row, folder, req, events, outcome, result, client):
     trace = client.command(["tracejob", "-n", "2", job["id"]])
     if job.get("optimized_dual") and str(row.get("Exit_status")) == "-29":
         _walltime_rpc(job, row, trace, start, err, outcome)
-        _ray._check_log(folder / "pbs.log", req["start"], done)
+        _check_spot_log(folder, req, done)
         return
     killed, _ = socket_exit._delete_time(row, trace, job["id"])
     error = socket_exit._time(err["utc"])
