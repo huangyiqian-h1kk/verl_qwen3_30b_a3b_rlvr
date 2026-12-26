@@ -272,7 +272,7 @@ def _student_pass(sess, data, mode):
     output = {"loss": [], "metrics": {}, "model_output": {}}
     grouped = mode not in ("mixed", "fixed")
     # For X/Y only the merged vectors are used. Accumulate one bank directly
-    # so keeping the X pair and natural pair needs no more than six banks.
+    # so keeping X on the host during Y needs at most three host banks.
     halves = mode in ("x", "y")
     saved = []
     partial = bank(u.shards) if halves else None
@@ -318,10 +318,28 @@ def _domain_layers(sess, h, saved):
     }
 
 
+def _reference_pair(u, mode, h):
+    """Only the long-lived natural pair shares the student GPUs with backward."""
+    require(mode in ("natural", "self", "x"), "unexpected reference mode")
+    if mode != "natural":
+        return h, snapshot(u.shards)
+    # Natural has just executed all four domains without references. Budget
+    # its maximum activation peak again plus both full FP32 shards and 8 GiB.
+    peak = max(u.clock.stats["p01_natural_" + d][1] for d in DOMAINS)
+    margin = engine._reference_guard(h, peak)
+    device = u.shards[0].grad.device
+    u.details.update(p01_reference_margin_gib=margin, p01_host_banks=4)
+    if dist.get_rank() == 0:
+        print("[p01] natural references", device, "min extra GiB", margin, flush=True)
+    return h.to(device, copy=True), snapshot(u.shards, device=device)
+
+
 def student_rounds(u, data, counts):
     from .scale_reward import merge, _reserve
 
-    _reserve(u, 6)
+    # Three domain snapshots and h. self/fixed and x/y never keep the
+    # paired CPU references at the same time as three domain snapshots.
+    _reserve(u, 4)
     sess = Session(u, data, counts, "g")
     for mode in sess.modes:
         sess.initial.restore()
@@ -383,7 +401,7 @@ def student_rounds(u, data, counts):
                             for d in DOMAINS
                         }
             if mode in ("natural", "self", "x"):
-                sess.refs[mode] = (h, snapshot(u.shards))
+                sess.refs[mode] = _reference_pair(u, mode, h)
             elif mode in ("fixed", "y"):
                 del sess.refs["self" if mode == "fixed" else "x"]
         sess.commit(mode, row)
@@ -391,6 +409,10 @@ def student_rounds(u, data, counts):
             u.p01_reward = h
         del h
     sess.refs.clear()
+    # The natural pair must be gone before AdamW is reloaded. Only the
+    # repeat h remains on CPU for the actual displacement projection.
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
     if sess.rank == 0:
         u.p01_result = dict(
             status="PENDING_ADAM",

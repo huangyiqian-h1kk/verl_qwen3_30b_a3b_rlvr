@@ -315,3 +315,51 @@ def test_loss_ownership_and_durability(tmp_path):
     assert worker._losses(tmp_path, "natural") == {
         side: {name: 1.5 for name in DOMAINS} for side in ("h", "g")
     }
+
+
+@pytest.mark.parametrize("mode", ["natural", "self", "x"])
+def test_p01_reference_placement_preserves_fp32_and_gradient(mode, monkeypatch):
+    s = shard(torch.tensor([9., 8., 7.]))
+    h = torch.tensor([1.125, 2.25, -0.000017])
+    s.grad.copy_(torch.tensor([1.025, -4.21, 0.000123]))
+    saved_g = s.grad.clone()
+    calls = []
+    monkeypatch.setattr(worker.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(engine, "_reference_guard", lambda x, peak: calls.append((id(x), peak)) or 9.75)
+    clock = NS(stats={"p01_natural_" + d: [1., n] for d,n in zip(DOMAINS, [41.,58.,43.,52.])})
+    u = NS(shards=[s], clock=clock, details={})
+    x, y = worker._reference_pair(u, mode, h)
+    s.grad.zero_()
+    assert torch.equal(y, saved_g) and torch.equal(x, h)
+    assert x.dtype == y.dtype == torch.float32
+    if mode == "natural":
+        assert x.data_ptr() != h.data_ptr() and calls == [(id(h), 58.)]
+        assert u.details == dict(p01_reference_margin_gib=9.75, p01_host_banks=4)
+    else:
+        assert x is h and not calls
+
+
+def test_p01_reference_rejects_insufficient_device_room(monkeypatch):
+    def guard(*args):
+        raise RuntimeError("insufficient GPU space")
+    monkeypatch.setattr(engine, "_reference_guard", guard)
+    clock = NS(stats={"p01_natural_" + d: [1., 70.] for d in DOMAINS})
+    with pytest.raises(RuntimeError, match="insufficient GPU space"):
+        worker._reference_pair(NS(clock=clock), "natural", torch.zeros(1))
+
+
+def test_p01_host_reference_lifetime():
+    # Grouped snapshots are dropped before saving the self pair, and the
+    # X/Y sum is dropped before receiving h. Both comparison pairs are
+    # freed immediately after they are used.
+    refs = set()
+    high = 0
+    for mode in worker.ROUNDS:
+        host = len(refs) * 2
+        working = 4 if mode in ("natural", "self", "r3", "repeat") else 1
+        high = max(high, host + working)
+        if mode in ("self", "x"):
+            refs.add(mode)
+        if mode in ("fixed", "y"):
+            refs.remove("self" if mode == "fixed" else "x")
+    assert not refs and high == 4

@@ -431,7 +431,9 @@ class ActorUpdate:
             compare = AdamCheck(self.shards, native, self.details["native_norm"])
         if p01_active(self.step):
             from .p01_grad_math import AdamProjection
+            from .scale_reward import _reserve
             require(not self.probe and hasattr(self, "p01_reward"), "missing diagnostic gradient")
+            _reserve(self, 3)  # Old FP32 master, first and second moments. h is already allocated.
             projection = AdamProjection(self.shards, self.p01_reward, self.details["preclip_norm"], self.step)
             del self.p01_reward
         norm = self.optimizer_step()

@@ -115,7 +115,7 @@ def _compare(own, ref, distance, dot):
 
 @torch.no_grad()
 def project(shards, h, index, lr, refs, full=True):
-    """Stream the current live g and CPU h. References are CPU pairs (h, g)."""
+    """Stream the current live g and CPU h. Reference pairs can be on either device."""
     device = shards[0].grad.device
     accum = torch.zeros((1 + LAYERS, len(PARTS), 4), dtype=torch.float64, device=device)
     extra = torch.zeros((len(refs), 8), dtype=torch.float64, device=device)
