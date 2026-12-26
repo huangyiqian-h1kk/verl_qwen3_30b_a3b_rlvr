@@ -165,6 +165,18 @@ def compose(m, req):
         c.mopd.dual_recovery = True
         c.mopd.fast_validation = True
         scale_topology.configure(c, 2)
+    elif req.get("p01"):
+        from . import scale_topology
+        c.mopd.update(dict(three_spot=False, fast_validation=True, dual_training=True,
+                           optimized_dual=True, p01=req["p01"]))
+        c.trainer.val_before_train = False
+        c.trainer.save_freq = -1
+        c.trainer.test_freq = -1
+        roll = c.actor_rollout_ref.rollout
+        roll.enable_rollout_routing_replay = True
+        roll.enable_prefix_caching = False
+        roll.calculate_log_probs = False
+        scale_topology.configure(c, nodes)
     elif three_spot(req):
         from . import scale_topology
         c.mopd.three_spot = not dual_training

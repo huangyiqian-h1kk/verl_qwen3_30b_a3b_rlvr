@@ -20,7 +20,10 @@ def execute(req):
         try:
             write(folder / "result.json", dict(status="RUNNING", identity=req["identity"], at_utc=now()))
             _execute(req, root, folder)
-            if not req.get("validation_only"):
+            if req.get("p01"):
+                from .p01_control import verify_results
+                verify_results(req)
+            elif not req.get("validation_only"):
                 verify_pass(req)
         except BaseException as exc:
             write(folder / "result.json", failure_record(exc, req["identity"]))
@@ -47,6 +50,8 @@ def _execute(req, root, folder):
     OmegaConf.save(cfg, folder / "resolved.yaml")
     env = {k:os.environ[k] for k in ("PYTHONPATH","D4_MOPD_ATTEMPT","HF_HUB_OFFLINE","TRANSFORMERS_OFFLINE",
                                       "HF_DATASETS_OFFLINE","VLLM_ALLOW_LONG_MAX_MODEL_LEN","CUDA_DEVICE_MAX_CONNECTIONS")}
+    if req.get("p01"):
+        env.update({k: os.environ[k] for k in ("DIRECT_P01_DIR","DIRECT_P01_CASE")})
     if req.get("validation_only") or req.get("dual_recovery"):
         diagnostics = folder / "math_diagnostics"
         diagnostics.mkdir(exist_ok=True)
@@ -71,6 +76,11 @@ def _execute(req, root, folder):
         driver = read(folder / "driver_done.json")
         result = dict(status="PASS", identity=req["identity"], step=driver["step"], start=req["start"],
                       at_utc=now(), physical_gpu_memory=memory_summary(folder, expected_nodes, max_age_seconds=60))
+        if req.get("p01"):
+            from .p01_routes import compare_sides
+            report = compare_sides(root)
+            need(report["status"] == "PASS", "Cross-side route check failed")
+            write(folder / "routes.json", report)
         if req.get("validation_only"):
             from .val_replay import finalize
             result.update(finalize(req, driver))
@@ -99,7 +109,11 @@ def main():
         return
     req = read(a.request)
     root, folder = Path(req["root"]), Path(req["folder"])
-    if req.get("dual_recovery"):
+    if req.get("p01"):
+        from .p01_control import verify_worker
+        verify_worker(req)
+        plan = {}
+    elif req.get("dual_recovery"):
         from .dual_recovery import verify_worker
         verify_worker(req)
         plan = {}
@@ -123,7 +137,9 @@ def main():
     need(all(req[k]==v for k,v in plan.items()) and folder / "request.json" == a.request and
          os.environ["PBS_JOBID"] == owner["id"] and owner["request_sha"] == file_sha(a.request) and
          os.environ["D4_MOPD_ATTEMPT"] == folder.name, "Unbound MPI request")
-    if req.get("dual_recovery"):
+    if req.get("p01"):
+        need(request_nodes(req) == 2, "Wrong diagnostic allocation")
+    elif req.get("dual_recovery"):
         need(request_nodes(req) == 2, "Wrong dual recovery allocation")
     elif req.get("validation_only"):
         need(request_nodes(req) == 3, "Expected three validation nodes")

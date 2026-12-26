@@ -38,6 +38,13 @@ class Handoff(Exception):
 
 def _dual_training(c):
     """Keep the two-node production actor separate from the one-update recovery test."""
+    if c.get("p01"):
+        need(c.p01 in ("a10","a55","b50") and c.p01 == os.environ["DIRECT_P01_CASE"]
+             and os.environ["DIRECT_P01_DIR"] == c.run_dir and c.direct_arm == c.p01[0]
+             and int(c.p01[1:]) == c.segment_start == c.segment_limit-1
+             and c.scale_nodes == 2 and c.optimized_dual and c.dual_training,
+             "Unbound diagnostic trainer")
+        return True
     enabled = c.get("dual_training", False)
     optimized = c.get("optimized_dual", False)
     need(type(optimized) is bool and (not optimized or enabled is True),
@@ -112,7 +119,7 @@ class Trainer(MOPDTrainer):
                   dict(status="PASS", identity=c.identity, step=global_steps, at_utc=now(),
                        seconds=time.monotonic()-before, metrics=plain(metrics),
                        replicas=len(self.checkpoint_manager.replicas), **evidence))
-            if global_steps == c.segment_limit and (global_steps in (2, 4, 8) or c.get("dual_recovery")):
+            if global_steps == c.segment_limit and (global_steps in (2, 4, 8) or c.get("dual_recovery") or c.get("p01")):
                 raise Boundary()
             if (c.execution_profile == phase_runtime.PROFILE and c.segment_limit == 200
                     and c.segment_start < global_steps < 200 and global_steps % 5 == 0
@@ -146,7 +153,7 @@ class Trainer(MOPDTrainer):
                 need(self.global_steps == 55 and c.segment_limit == 56 and c.direct_arm == "a"
                      and self.sampler.tau == c.direct_tau > 0, "Unexpected A55 curriculum or boundary")
                 self.config.trainer.val_before_train = True
-            if self.global_steps % 10 == 0:
+            if self.global_steps % 10 == 0 and not c.get("p01"):
                 need(self.config.trainer.val_before_train and self.config.trainer.test_freq == 10,
                      "Required validation disabled at checkpoint restart")
         self.expected_cursor = self.sampler.cursor
@@ -154,13 +161,14 @@ class Trainer(MOPDTrainer):
               dict(step=self.global_steps, identity=c.identity, ratios=self.sampler.ratios, sampler=self.sampler.state_dict()["sha256"]))
 
     def _save_checkpoint(self):
-        need(self.config.mopd.direct_arm != "probe" and not self.config.mopd.get("dual_recovery"),
+        need(not self.config.mopd.get("p01") and self.config.mopd.direct_arm != "probe" and not self.config.mopd.get("dual_recovery"),
              "Diagnostics may never save a training checkpoint")
         require_save_headroom(self.folder)
         return super()._save_checkpoint()
 
     def _validate(self):
         c = self.config.mopd
+        need(not c.get("p01"), "Unexpected diagnostic validation")
         if not c.get("dual_recovery"):
             return super()._validate()
         # The regular MOPD validation path writes canonical scores and prunes
@@ -305,8 +313,11 @@ class Runner(BaseTaskRunner):
             try:
                 trainer.fit()
             except Boundary:
-                need(c.segment_limit == trainer.global_steps and (c.segment_limit in (2, 4, 8) or dual),
+                need(c.segment_limit == trainer.global_steps and (c.segment_limit in (2, 4, 8) or dual or c.get("p01")),
                      "Unexpected qualification interrupt")
+                if c.get("p01"):
+                    evidence["p01"] = c.p01
+                    evidence["terminal_draw"] = sampler.cursor
                 if dual:
                     evidence["dual_recovery"] = True
                     evidence["sampler_after"] = sampler.state_dict()
@@ -316,7 +327,7 @@ class Runner(BaseTaskRunner):
                      "Unexpected checkpoint handoff")
                 evidence["handoff_to_nodes"] = 2
             finally:
-                if dual:
+                if dual or c.get("p01"):
                     trainer._shutdown_dump_executor()
             need(not dual or evidence.get("dual_recovery"), "Dual recovery missed its final sync boundary")
             need((folder / f"sync_{end}.json").exists(), "Missing final weight sync")

@@ -101,10 +101,12 @@ def _receipt(folder, identity, clock, uids, step):
                 **clock, **times)
 
 
-def verify_receipt(folder, identity, *, step=56, optimized_dual=False):
+def verify_receipt(folder, identity, *, step=56, optimized_dual=False, p01=None):
     folder = Path(folder)
     need(type(optimized_dual) is bool and type(step) is int and
-         (56 <= step <= 200 if optimized_dual else step == 56), "Unexpected dual forward step")
+         ((56 <= step <= 200 if optimized_dual else step == 56) if p01 is None else
+          optimized_dual and p01 in ("a10", "a55", "b50") and step == int(p01[1:])+1),
+         "Unexpected dual forward step")
     proof = read(folder / f"dual_forward_{step}.json")
     clock = {key: proof[key] for key in ("start_ns", "end_ns", "actor_start_ns", "actor_end_ns")}
     uids = proof["balanced_uids"]
@@ -121,10 +123,13 @@ def install(trainer):
     start, end = cfg.segment_start, cfg.segment_limit
     optimized = cfg.get("optimized_dual", False)
     if optimized is True:
+        p01 = cfg.get("p01")
         need(cfg.get("dual_training") is True and cfg.get("dual_recovery", False) is False
              and cfg.get("fast_validation") is True and cfg.direct_arm in ("a", "b")
              and cfg.arm == "direct_" + cfg.direct_arm and dual_training_start(start, cfg.direct_arm)
-             and end == 200, "Invalid optimized training segment")
+             and (end == 200 if p01 is None else p01 in ("a10", "a55", "b50")
+                  and p01 == f"{cfg.direct_arm}{start}" and end == start+1),
+             "Invalid optimized training segment")
     else:
         need(optimized is False and cfg.get("dual_recovery") is True and not cfg.get("dual_training")
              and cfg.direct_arm == "a" and (start, end) == (55, 56), "Expected isolated A55 probe")

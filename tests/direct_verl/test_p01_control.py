@@ -1,0 +1,125 @@
+import os
+from pathlib import Path
+import pytest
+from direct_verl import p01_control as c
+
+
+@pytest.fixture
+def env(tmp_path,monkeypatch):
+    monkeypatch.setattr(c,'BASE',tmp_path)
+    monkeypatch.setattr(c,'SOURCE',tmp_path/'source')
+    monkeypatch.setattr(c,'verify_request',lambda r:None)
+    monkeypatch.setattr(c,'verify_inputs',lambda r:True)
+    monkeypatch.setattr(c.plan,'sources',lambda:'digest')
+    monkeypatch.setattr(c,'admission',lambda cl,q:None)
+    c.write(tmp_path/'prepared.json',{})
+    c.write(tmp_path/'enabled.json',dict(proof=c.sha(tmp_path/'prepared.json')))
+    for arm in 'ab':
+        c.write(c.SOURCE/arm/'plan.json',dict(identity=arm,sampler_identity=arm,manifest='/fake',
+            manifest_id='manifest',manifest_sha='sum',python='/x',upstream='/up',verl_src='/v',
+            tau=1,probe_result_sha='probe'))
+    return tmp_path
+
+
+class Client:
+    def __init__(self):
+        self.jobs={}
+        self.rows={}
+        self.retired=[]
+    def submit(self,job,continuation):
+        assert continuation(job)
+        jid=str(len(self.jobs)+1)+'.pbs1'
+        self.jobs[jid]=job
+        self.rows[jid]=dict(job_state='Q')
+        c.write(Path(job['folder'])/'intent.json',dict(job=job))
+        c.write(Path(job['folder'])/'submitted.json',dict(id=jid))
+        return jid
+    def observe(self,job):
+        return self.rows[job['id']]
+    def reconcile(self,job):
+        return c.read(Path(job['folder'])/'submitted.json')['id']
+    def cancel_queued(self,job,authorize,held_sibling):
+        assert authorize()
+        self.retired.append(job['id'])
+        c.write(Path(job['folder'])/'revoked.json',dict(id=job['id']))
+        self.rows[job['id']]=dict(job_state='F')
+    def command(self,cmd):return ''
+
+
+@pytest.mark.parametrize('case',c.CASES)
+@pytest.mark.parametrize('q',c.QUEUES)
+def test_script(env,case,q):
+    req=c.build(case,q,'a'*32)
+    txt=c.cw.render(req)
+    assert 'select=2' in txt and '03:00:00' in txt and '0390_dp_'+case+q[0] in txt
+    assert ('#PBS -q '+c.pbs.QUEUES[q]) in txt
+    assert ('RTYPE=rt_HF' in txt)==(q=='reserved')
+    assert 'direct_verl.p01_control worker' in txt and req['limit']==int(case[1:])+1
+    assert Path(req['folder']).parents[1]==env/case
+
+
+def test_no_duplicate(env):
+    cl=Client()
+    for _ in range(2):
+        for case in c.CASES:c.cycle(case,cl)
+    assert [j['case'] for j in cl.jobs.values()]==['a10','a10']
+    assert {j['queue'] for j in cl.jobs.values()}==set(c.QUEUES)
+    c.write(env/'a10/owner.json',dict(id='1.pbs1',queue='spot'))
+    cl.rows['1.pbs1']=dict(job_state='R')
+    c.cycle('a10',cl)
+    assert cl.retired==['2.pbs1']
+    c.cycle('a10',cl)
+    assert len(cl.jobs)==2
+
+
+def test_automatic_fanout(env,monkeypatch):
+    cl=Client()
+    c.cycle('a10',cl)
+    f=Path(cl.jobs['1.pbs1']['folder'])
+    c.write(env/'a10/owner.json',dict(id='1.pbs1',queue='spot'))
+    c.write(f/'accepted.json',dict(id='1.pbs1',proof='proof'))
+    monkeypatch.setattr(c,'verify_results',lambda r:'proof')
+    cl.rows['1.pbs1']=dict(job_state='F',Exit_status=0)
+    for case in c.CASES:c.cycle(case,cl)
+    assert c.passed('a10')
+    assert sorted((v['case'],v['queue']) for v in cl.jobs.values())==[(k,q) for k in c.CASES for q in sorted(c.QUEUES)]
+    c.write(f/'accepted.json',dict(id='1.pbs1',proof='bad'))
+    with pytest.raises(c.pbs.Unknown):c.eligible('a55')
+
+
+def test_application_failure_stops_children(env):
+    cl=Client()
+    c.cycle('a10',cl)
+    cl.rows['1.pbs1']=dict(job_state='F',Exit_status=1)
+    for case in c.CASES:c.cycle(case,cl)
+    assert (env/'a10/blocked.json').is_file() and len(cl.jobs)==2 and cl.retired==['2.pbs1']
+
+
+def test_admin_interrupt_keeps_other_candidate_and_waits(env,monkeypatch):
+    cl=Client()
+    c.cycle('a10',cl)
+    c.write(env/'a10/owner.json',dict(id='2.pbs1',queue='reserved'))
+    cl.rows['2.pbs1']=dict(job_state='F',Exit_status=271,comment='terminated by root@login3')
+    c.cycle('a10',cl)
+    assert len(cl.jobs)==2 and not c.read(env/'a10/owner.json')
+    assert (env/'a10/spot.json').exists()
+    monkeypatch.setattr(c.time,'time',lambda:c.read(env/'a10/reserved_retry.json')['after']+1)
+    c.cycle('a10',cl)
+    assert len(cl.jobs)==3 and cl.jobs['3.pbs1']['queue']=='reserved'
+
+
+def test_loss_of_observation_no_replacement(env):
+    cl=Client()
+    c.cycle('a10',cl)
+    cl.rows.pop('1.pbs1')
+    c.cycle('a10',cl)
+    assert len(cl.jobs)==2 and 'spot' in c.read(env/'a10/poll.json')['errors']
+
+
+def test_unknown_cannot_cancel(env):
+    cl=Client()
+    c.cycle('a10',cl)
+    job=cl.jobs['1.pbs1']
+    c.write(env/'a10/spot.json',dict(job,folder='/foreign'))
+    c.cycle('a10',cl)
+    assert not cl.retired and len(cl.jobs)==2 and c.read(env/'a10/poll.json')['errors']

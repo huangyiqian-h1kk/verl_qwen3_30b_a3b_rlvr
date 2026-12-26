@@ -23,6 +23,14 @@ LIMITS = {"scale_reward_relative": .10, "scale_merged_relative": .10,
           "scale_influence_relative": .20}
 
 
+def p01_active(step):
+    """Only isolated next-step diagnostics have this pair of environment keys."""
+    import os
+    case = os.environ.get("DIRECT_P01_CASE")
+    return case in ("a10", "a55", "b50") and bool(os.environ.get("DIRECT_P01_DIR")) and (
+        type(step) is int and step == int(case[1:]) + 1)
+
+
 def check(value, message):
     if not value:
         raise RuntimeError("Direct scale: " + message)
@@ -35,7 +43,7 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimi
           and all(isinstance(x, (float, int)) and math.isfinite(x) for x in metrics.values()),
           "invalid scale step or nonfinite metrics")
     check(type(optimized_dual) is bool and metrics.get("scale_optimized_dual", 0) == int(optimized_dual)
-          and (not optimized_dual or (training and not dual_recovery and step > 55)),
+          and (not optimized_dual or (training and not dual_recovery and (step > 55 or p01_active(step)))),
           "wrong optimized dual mode")
     reference = dual_recovery or (not training and step == 1)
     required = dict(step=step, world_size=8, probe=0, verified=1, scale_transport_verified=1,

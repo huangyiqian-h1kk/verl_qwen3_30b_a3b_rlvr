@@ -25,6 +25,10 @@ DUAL_FIRST_STEP = {"a": 55, "b": 80}
 
 def dual_training_start(step, arm=None):
     """Validate the arm at admission. Shared dispatchers only see the step."""
+    import os
+    case = os.environ.get("DIRECT_P01_CASE")
+    if case in ("a10", "a55", "b50") and os.environ.get("DIRECT_P01_DIR"):
+        return arm in (None, case[0]) and type(step) is int and step == int(case[1:])
     first = min(DUAL_FIRST_STEP.values()) if arm is None else DUAL_FIRST_STEP.get(arm)
     return first is not None and type(step) is int and first <= step <= 200 and step % 5 == 0
 

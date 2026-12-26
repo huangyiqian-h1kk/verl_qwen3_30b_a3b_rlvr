@@ -115,7 +115,8 @@ class Student(engine.ActorUpdate):
         super().__init__(actor, step, False)
         require(not dual_recovery or (not training and step == 56), "unexpected recovery control")
         if optimized_dual:
-            require(training and not dual_recovery and 55 < step <= 200, "unexpected optimized training control")
+            require(training and not dual_recovery and (55 < step <= 200 or wire.p01_active(step)),
+                    "unexpected optimized training control")
             self.details["scale_optimized_dual"] = 1
         self.dual_recovery = dual_recovery
         self.reference = dual_recovery or (not training and step == 1)
@@ -140,6 +141,11 @@ class Student(engine.ActorUpdate):
                             scale_reward_scheduler_steps=0)
         with self.clock.phase("scale_sync"):
             self.details["scale_weight_bytes"] = _sync(self, data, sock, True)
+        if wire.p01_active(self.step):
+            from .p01_grad import student_rounds
+            require(self.details.get("scale_optimized_dual") == 1 and "p01_row" in data,
+                    "unexpected P01 student layout")
+            return student_rounds(self, data, counts)
         if self.reference:
             initial = RNG(self.tracker)
             if not self.dual_recovery:
@@ -259,9 +265,14 @@ class Reward(engine.ActorUpdate):
         self.shards = shards_for(self.engine.optimizer)
         self.details.update(inventory(self.shards))
         self.details.update(engine._memory_guard(self.shards, False))
-        data, _ = engine._draw(data, self.engine.get_data_parallel_group())
+        data, counts = engine._draw(data, self.engine.get_data_parallel_group())
         with self.clock.phase("reward_sync"):
             self.weight_bytes = _sync(self, data, self.sock, False)
+        if wire.p01_active(self.step):
+            from .p01_grad import reward_rounds
+            require(getattr(self, "fast2_probe", False) and "p01_row" in data,
+                    "unexpected P01 reward layout")
+            return reward_rounds(self, data, counts)
         wire.wait_for_signal(self.sock)
         with self.clock.phase("reward_macro"):
             start = time.monotonic()
@@ -296,7 +307,8 @@ def _schedule(c):
                 and c.get("dual_recovery", False) is False and three is False
                 and c.get("fast_validation") is True and c.get("validation_only", False) is False
                 and type(c.scale_nodes) is int and c.scale_nodes == 2 and arm in ("a", "b")
-                and dual_training_start(start, arm) and type(stop) is int and stop == 200,
+                and dual_training_start(start, arm) and type(stop) is int
+                and stop == (start+1 if wire.p01_active(start+1) else 200),
                 "invalid optimized dual training segment")
         return "optimized_" + arm, start, stop
     if c.get("dual_recovery", False) is not False:

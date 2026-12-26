@@ -54,7 +54,16 @@ def validate_config(config):
     replay = c.get("validation_only", False)
     fast = c.get("fast_validation", False)
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
-    if recovery:
+    diag = c.get("p01")
+    if diag:
+        _need(diag in ("a10", "a55", "b50") and c.direct_arm == diag[0]
+              and start == int(diag[1:]) and limit == start+1 and optimized and fast
+              and not c.get("three_spot") and not config.trainer.val_only
+              and not config.trainer.val_before_train and roll.enable_rollout_routing_replay
+              and not roll.enable_prefix_caching and not roll.calculate_log_probs
+              and config.trainer.save_freq == config.trainer.test_freq == -1,
+              "Invalid isolated joint diagnostic")
+    elif recovery:
         _need(fast and not c.get("three_spot") and c.direct_arm == "a" and (start, limit) == (55, 56)
               and config.trainer.val_before_train
               and not config.trainer.val_only and not roll.disable_log_stats,
@@ -83,9 +92,9 @@ def validate_config(config):
         _need((dual or nodes == 3 and limit in (4, 8, 200))
               and c.direct_arm in ("a", "b") and c.arm == "direct_" + c.direct_arm
               and 0 <= start <= limit
-              and config.trainer.total_training_steps == 200 and config.trainer.test_freq == 10
-              and config.trainer.save_freq == (4 if limit <= 8 else 5)
-              and (start % 10 != 0 or config.trainer.val_before_train)
+              and config.trainer.total_training_steps == 200 and (diag or config.trainer.test_freq == 10)
+              and (diag or config.trainer.save_freq == (4 if limit <= 8 else 5))
+              and (diag or start % 10 != 0 or config.trainer.val_before_train)
               and config.data.val_batch_size == (1024 if replay or fast else VALIDATION_BATCH)
               and roll.agent.num_workers == 8
               and c.effective_spec.validation_per_domain * len(DOMAINS) == VALIDATION_BATCH * VALIDATION_BATCHES
@@ -263,6 +272,14 @@ def _load_adapters():
             # Parent generate() calls this synchronously in finally. The wrapper
             # below waits for the receipt, including exact response length/version.
             _need(self._requests.get(request_id) == server_id, "Wrong server returned a response")
+
+        async def restore_p01(self, request_id, row, ids, params, length, version):
+            """Account for a verified cached response without a second decode."""
+            _need(os.environ.get("DIRECT_P01_DIR") and dual_training_start(version)
+                  and os.environ.get("DIRECT_P01_CASE") in ("a10", "a55", "b50"), "Not a P01 draw")
+            rank, _ = await self._acquire_server(request_id, priority=row, prompt_ids=ids, sampling_params=params)
+            self._release_server(rank, request_id)
+            await self._load_balancer.complete.remote(request_id, self._requests.pop(request_id), length, version)
 
         async def generate(self, request_id, **kwargs):
             output = await super().generate(request_id=request_id, **kwargs)

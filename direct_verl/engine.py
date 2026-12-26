@@ -20,6 +20,7 @@ from .gradients import (
     shards_for, snapshot, squared_norm, sum_world,
 )
 from .probe import AdamCheck, RNG, calibration, check_gradient_noise
+from .scale_engine import p01_active
 
 PREFIX = "actor/direct/"
 GIB = 1024 ** 3
@@ -73,6 +74,13 @@ def prepare_batch(batch, rewards, *, step, probe, aligned_probe=False):
     lengths = batch.batch["attention_mask"].sum(-1).tolist()
     order, folds = dp_order(codes, lengths, step)
     batch.batch["influence_reward"] = scores
+    if p01_active(step):
+        from .p01_rollout import attach_rows
+        from .p01_grad_math import stratified
+        require(not probe and not aligned_probe, "unexpected probe on isolated diagnostic trajectory")
+        attach_rows(batch, step)
+        extra = batch.non_tensor_batch["extra_info"]
+        folds = stratified(codes, [x["source"] for x in extra], [x["sample_id"] for x in extra], 42+step)
     batch.batch["di_domain"] = torch.tensor(codes, dtype=torch.long)
     batch.batch["di_fold"] = torch.tensor(folds, dtype=torch.long)
     batch.batch["di_step"] = torch.full((BATCH,), step, dtype=torch.long)
@@ -421,9 +429,18 @@ class ActorUpdate:
             self.move("cuda", model=False, optimizer=True, grad=False)
         if self.probe:
             compare = AdamCheck(self.shards, native, self.details["native_norm"])
+        if p01_active(self.step):
+            from .p01_grad_math import AdamProjection
+            require(not self.probe and hasattr(self, "p01_reward"), "missing diagnostic gradient")
+            projection = AdamProjection(self.shards, self.p01_reward, self.details["preclip_norm"], self.step)
+            del self.p01_reward
         norm = self.optimizer_step()
         require(math.isclose(float(norm), self.details["preclip_norm"], rel_tol=5e-4),
                 f"optimizer and unique-shard grad norms disagree: {norm}, {self.details['preclip_norm']}")
+        if p01_active(self.step):
+            with self.clock.phase("p01_adam"):
+                self.p01_adam = projection.measure()
+            del projection
         if self.probe:
             with self.clock.phase("adam_check"):
                 self.details.update(compare.check(self.details["gradient_tolerance"]))
@@ -442,6 +459,9 @@ class ActorUpdate:
                 "missing optimizer or LR step")
         self.details.update(self.clock.reduce())
         self.details["verified"] = 1
+        if p01_active(self.step):
+            from .p01_grad import finish
+            finish(self, self.p01_adam)
         if output is not None:
             from verl.utils import tensordict_utils as tu
             metrics = tu.get(output, "metrics")

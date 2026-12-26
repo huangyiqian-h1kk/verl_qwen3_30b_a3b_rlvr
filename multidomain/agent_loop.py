@@ -1,5 +1,6 @@
 """Single assistant turn, native per-row tools, shared 64K budget, no tool execution."""
 import json
+import os
 from uuid import uuid4
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput
 from verl.utils.profiler import simple_timer
@@ -22,15 +23,18 @@ class MultiDomainAgentLoop(AgentLoopBase):
         params['max_tokens'] = budget
         metrics = {}
         with simple_timer('generate_sequences', metrics):
-            result = await self.server_manager.generate(request_id=uuid4().hex, prompt_ids=ids,
-                sampling_params=params, priority=int(priority))
+            if 'DIRECT_P01_CASE' in os.environ or 'DIRECT_P01_DIR' in os.environ:
+                from direct_verl.p01_rollout import generate
+                result = await generate(self.server_manager, uuid4().hex, ids, params, int(priority), extra)
+            else:
+                result = await self.server_manager.generate(request_id=uuid4().hex, prompt_ids=ids,
+                    sampling_params=params, priority=int(priority))
         if len(result.token_ids) > budget:
             raise DataError('Serving backend exceeded the per-record response budget')
         metrics['num_preempted'] = result.num_preempted if result.num_preempted is not None else -1
         fields = dict(result.extra_fields or {})
         fields.update(raw_completion=self.tokenizer.decode(result.token_ids, skip_special_tokens=False),
                       turn_scores=[], tool_rewards=[])
-        import os
         if os.environ.get('MD_STAGE') in ('smoke', 'baseline-train', 'baseline-val', 'evaluate'):
             import socket
             from pathlib import Path
