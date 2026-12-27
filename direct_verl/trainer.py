@@ -28,6 +28,10 @@ from .sampler import DirectSampler, domain_kl
 from .scale_rollout import dual_training_start
 
 
+class MeasurementDone(Exception):
+    """Stop after the H35 projections, before committing the sampler or changing weights."""
+
+
 class Boundary(Exception):
     """All active student replicas have installed the final segment version."""
 
@@ -247,6 +251,16 @@ class Trainer(MOPDTrainer):
             if is_probe:
                 need(np.isfinite(diagnostic["probe_tau"]) and diagnostic["probe_tau"] > 0,
                      "Missing weak signal calibration")
+        if c.get("p01") and engine.h35_active(step):
+            from d3_mopd.curriculum import digest
+            need(c.p01 == "a10" and step == 11 and diagnostic["metrics"]["h35_no_update"] == 1,
+                 "Unbound H35 measurement")
+            draw = dict(counts=self.sampler.counts, ratios=self.sampler.ratios,
+                        ordered_ids=digest(self.sampler.pending_ids))
+            write(self.folder / "h35_measurement.json",
+                  dict(step=step, identity=c.identity, at_utc=now(), draw=draw, direct=diagnostic,
+                       verifier=plain(verifier), optimizer_steps=0, elapsed=time.monotonic()-started))
+            raise MeasurementDone()
         curriculum = self.sampler.commit(step, obs)
         curriculum["kl"] = kl
         self.expected_cursor = self.sampler.cursor
@@ -312,6 +326,15 @@ class Runner(BaseTaskRunner):
             end, evidence = c.segment_limit, {}
             try:
                 trainer.fit()
+            except MeasurementDone:
+                need(c.get("p01") == "a10" and engine.h35_active(end) and end == trainer.global_steps == 11
+                     and trainer.mopd_loaded_step == 10 and (folder / "sync_10.json").is_file()
+                     and sampler.cursor == end * 2048 and (folder / "h35_measurement.json").is_file(),
+                     "Invalid H35 boundary")
+                write(folder / "driver_done.json",
+                      dict(identity=c.identity, start=10, step=end, weight_step=10, p01=c.p01,
+                           terminal_draw=sampler.cursor, optimizer_steps=0))
+                return
             except Boundary:
                 need(c.segment_limit == trainer.global_steps and (c.segment_limit in (2, 4, 8) or dual or c.get("p01")),
                      "Unexpected qualification interrupt")

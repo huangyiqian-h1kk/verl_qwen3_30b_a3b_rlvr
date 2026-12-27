@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
@@ -21,8 +22,11 @@ import torch.distributed as dist
 from d4_mopd import DOMAINS
 
 K, LAYERS, EXPERTS, LOCAL = 8, 48, 128, 1024
-MODES = ("natural", "mixed", "self", "fixed", "r3", "x", "y", "repeat")
-REPLAY = ("self", "fixed", "r3")
+# Loss masks change which examples contribute, never the route source.
+_VLLM = ("r3", "r3x", "r3y", "r512_0", "r512_1", "r256_0", "r256_1", "r256_2", "r256_3")
+_NATIVE = ("natural", "x", "y", "n1024_0", "n512_0", "n512_1", "n256_0", "n256_1", "n256_2", "n256_3")
+REPLAY = ("self", "fixed", *_VLLM)
+MODES = (*_NATIVE, *REPLAY, "mixed", "repeat")
 # Prompt excludes the final prompt position, which predicts response token 1.
 BINS = ("prompt", "r1_128", "r129_512", "r513_2048", "r2049_8192", "r8193_plus")
 CHUNK = 8192
@@ -109,13 +113,21 @@ def _comparison(lhs, rhs, labels, layers, device):
 
 def _save_side(base, tag, routes, meta):
     base.mkdir(parents=True, exist_ok=True)
-    temp = base / (tag + ".part")
-    with temp.open("wb") as stream:
-        np.save(stream, routes, allow_pickle=False)
-    temp.replace(base / (tag + ".npy"))
+    # A restarted natural pass may find old metadata or an interrupted write.
+    # Replace each directory entry atomically with a fresh inode.
+    def replace(suffix, write):
+        with NamedTemporaryFile(dir=base, prefix=tag + ".", delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                write(stream)
+                stream.close()
+                temp.replace(base / (tag + suffix))
+            finally:
+                temp.unlink(missing_ok=True)
+
+    replace(".npy", lambda stream: np.save(stream, routes, allow_pickle=False))
     payload = dict(meta, route_sha=hashlib.sha256(memoryview(routes)).hexdigest())
-    temp.write_text(json.dumps(payload, separators=(",", ":")))
-    temp.replace(base / (tag + ".json"))
+    replace(".json", lambda stream: stream.write(json.dumps(payload, separators=(",", ":")).encode()))
 
 
 def compare_sides(folder):
@@ -281,8 +293,10 @@ class RouteMeter:
     @contextmanager
     def capture(self, mode):
         check(mode in MODES and (mode == "natural" or self.reference is not None), "missing route reference")
+        if mode == "natural":
+            self.reference = None
         self.mode, self.replay = mode, mode in REPLAY
-        self.target = self.rollout if mode == "r3" else self.reference
+        self.target = self.rollout if mode in _VLLM else self.reference
         self.actual = np.zeros_like(self.rollout)
         self.owned = np.zeros(len(self.labels), dtype=np.uint8)
         self.failed = torch.zeros((), dtype=torch.bool, device=self.device)

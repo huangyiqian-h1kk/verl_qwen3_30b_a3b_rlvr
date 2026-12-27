@@ -36,8 +36,15 @@ def check(value, message):
         raise RuntimeError("Direct scale: " + message)
 
 
+def h35_active(step):
+    if not p01_active(step):
+        return False
+    from .p01_rollout import _h35
+    return _h35()
+
+
 def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimized_dual=False):
-    """Require real, concurrent backwards and exactly one trainer step."""
+    """Require concurrent backwards, with optimizer disabled only for bound H35 measurements."""
     check(type(training) is bool and type(dual_recovery) is bool and type(step) is int
           and ((not training and step == 56) if dual_recovery else 1 <= step <= (200 if training else 2))
           and all(isinstance(x, (float, int)) and math.isfinite(x) for x in metrics.values()),
@@ -46,8 +53,14 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimi
           and (not optimized_dual or (training and not dual_recovery and (step > 55 or p01_active(step)))),
           "wrong optimized dual mode")
     reference = dual_recovery or (not training and step == 1)
+    measurement = h35_active(step)
+    check(metrics.get("h35_no_update", 0) == int(measurement)
+          and (not measurement or (optimized_dual and step == 11
+               and metrics.get("h35_natural_norm", 0) > 0 and "adam_seconds" not in metrics
+               and "load_optimizer_seconds" not in metrics)), "wrong H35 measurement mode")
+    updates = int(not measurement)
     required = dict(step=step, world_size=8, probe=0, verified=1, scale_transport_verified=1,
-                    optimizer_steps=1, scheduler_steps=1, scale_reward_world=8,
+                    optimizer_steps=updates, scheduler_steps=updates, scale_reward_world=8,
                     scale_reward_optimizer_steps=0, scale_reward_scheduler_steps=0,
                     scale_weight_step=step-1, scale_baseline=int(reference))
     check(all(metrics.get(k) == v for k, v in required.items()), "incomplete scale receipt")
@@ -79,7 +92,8 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimi
             if optimized_dual:
                 check(metrics.get("preclip_norm", 0) > 0 and all(
                     metrics.get(stage + "_seconds", 0) > 0 for stage in
-                    ("scale_merge", "load_optimizer", "adam", *("scale_mopd_" + d for d in DOMAINS))),
+                    ("scale_merge", *(() if measurement else ("load_optimizer", "adam")),
+                     *("scale_mopd_" + d for d in DOMAINS))),
                     "missing optimized training stages")
     else:
         check(counts == ([512]*4 if step == 1 else [939, 475, 369, 265]), "wrong scale batch")

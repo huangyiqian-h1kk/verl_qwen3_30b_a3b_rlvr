@@ -20,7 +20,7 @@ from .gradients import (
     shards_for, snapshot, squared_norm, sum_world,
 )
 from .probe import AdamCheck, RNG, calibration, check_gradient_noise
-from .scale_engine import p01_active
+from .scale_engine import p01_active, h35_active
 
 PREFIX = "actor/direct/"
 GIB = 1024 ** 3
@@ -81,6 +81,12 @@ def prepare_batch(batch, rewards, *, step, probe, aligned_probe=False):
         attach_rows(batch, step)
         extra = batch.non_tensor_batch["extra_info"]
         folds = stratified(codes, [x["source"] for x in extra], [x["sample_id"] for x in extra], 42+step)
+        from .p01_rollout import _h35
+        if _h35():
+            from .h35_math import nested_folds
+            require(step == 11 and "di_h35" not in batch.batch, "unexpected H35 batch")
+            leaves = nested_folds(codes, [x["source"] for x in extra], [x["sample_id"] for x in extra], folds)
+            batch.batch["di_h35"] = torch.tensor(leaves, dtype=torch.long)
     batch.batch["di_domain"] = torch.tensor(codes, dtype=torch.long)
     batch.batch["di_fold"] = torch.tensor(folds, dtype=torch.long)
     batch.batch["di_step"] = torch.full((BATCH,), step, dtype=torch.long)
@@ -101,7 +107,9 @@ def read_result(result):
             item = item[0]
         require(math.isfinite(float(item)), f"invalid diagnostic {key}")
         values[key[len(PREFIX):]] = float(item)
-    require(values.get("optimizer_steps") == values.get("scheduler_steps") == 1
+    measurement = h35_active(int(values.get("step", 0)))
+    require(values.get("optimizer_steps") == values.get("scheduler_steps") == int(not measurement)
+            and values.get("h35_no_update", 0) == int(measurement)
             and values.get("world_size") == 8 and values.get("verified") == 1,
             "missing eight-rank optimizer receipt")
     primed = values["probe"] and values["step"] == 1
@@ -252,6 +260,7 @@ class ActorUpdate:
             return self.move(device=device, model=model, optimizer=optimizer, grad=grad)
 
     def optimizer_step(self):
+        require(not h35_active(self.details.get("step")), "H35 cannot apply an optimizer update")
         require(self.details["optimizer_steps"] == 0, "second Adam update")
         with self.clock.phase("adam"):
             norm = self.apply()
@@ -259,6 +268,9 @@ class ActorUpdate:
         return norm
 
     def scheduler_step(self):
+        if h35_active(self.details.get("step")):
+            require(self.details.get("h35_no_update") == 1, "H35 missing measurement")
+            return None
         require(self.details["optimizer_steps"] == 1 and not self.details["scheduler_steps"],
                 "unexpected LR scheduler call")
         lr = self.advance()
@@ -422,6 +434,13 @@ class ActorUpdate:
         else:
             output, influence = self._grouped(data, counts, "direct")
         self.details.update({"influence_" + d: score for d, score in influence.items()})
+        if h35_active(self.step):
+            norm = self.details["h35_natural_norm"]
+            require(not self.probe and norm > 0 and math.isfinite(norm), "invalid H35 gradient norm")
+            self.details.update(preclip_norm=norm, h35_no_update=1)
+            if self.engine.is_mp_src_rank_with_outputs():
+                output["metrics"]["grad_norm"] = norm
+            return output
         self.details["preclip_norm"] = math.sqrt(squared_norm(self.shards)[0])
         require(self.details["preclip_norm"] > 0, "empty merged gradient")
         # Reload *only* optimizer state. A model reload resets the grad storage.
@@ -457,11 +476,13 @@ class ActorUpdate:
         with _override(self.engine, to=self.move_tensors, train_batch=self.train,
                        optimizer_step=self.optimizer_step, lr_scheduler_step=self.scheduler_step):
             output = call(data)
-        require(self.details["optimizer_steps"] == self.details["scheduler_steps"] == 1,
+        measurement = h35_active(self.step)
+        require(self.details["optimizer_steps"] == self.details["scheduler_steps"] == int(not measurement)
+                and self.details.get("h35_no_update", 0) == int(measurement),
                 "missing optimizer or LR step")
         self.details.update(self.clock.reduce())
         self.details["verified"] = 1
-        if p01_active(self.step):
+        if p01_active(self.step) and not measurement:
             from .p01_grad import finish
             finish(self, self.p01_adam)
         if output is not None:

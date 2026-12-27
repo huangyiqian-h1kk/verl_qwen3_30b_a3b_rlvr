@@ -25,12 +25,27 @@ from d4_teachers.common import need
 BATCH = 2048
 LAYERS, TOP, EXPERTS = 48, 8, 128
 SCHEMA = "direct-p01-vllm-v1"
+# Bound to the successful A10 P0/P1 run (3316363.pbs1). H35 consumes hard
+# links to its inputs and must never update or republish any of those files.
+H35_ROLLOUT_SHA = "08ad47e833d9255a55cb8429c24d7269b5a57d88d84c2285e18c87ff24cf0ecc"
 DRAWS = {
     "a10": "03c744d0866f38300c04c348f988eff7a98e17dd121bc32e78889dae675911b0",
     "a55": "080d13499e1d5016ad268b489633fb5c30cb4d16fc024d36054e115c0eaccb1f",
     "b50": "9da61567b7ad6e8098cce2fb3d597b6444ae404e06524c8222d85ddde47628a3",
 }
 VERSIONS = ("global_steps", "min_global_steps", "max_global_steps")
+
+
+def _h35():
+    root = Path(os.environ["DIRECT_P01_DIR"])
+    flag = root / "h35.json"
+    enabled = flag.is_file()
+    need(not flag.is_symlink() and (enabled or not any(x.startswith("direct_h35_") for x in root.parts)),
+         "Missing or unsafe H35 binding")
+    if enabled:
+        need(os.environ["DIRECT_P01_CASE"] == "a10" and not (root / "rollout").is_symlink(),
+             "H35 requires the original A10 cache")
+    return enabled
 
 
 def _context():
@@ -102,6 +117,7 @@ def _load(meta, ids):
 
 
 def _store(meta, ids, result):
+    need(not _h35(), "Cannot write an H35 rollout")
     need(result.stop_reason == "completed" and
          all(result.extra_fields.get(k) == meta["version"] for k in VERSIONS),
          "Incomplete rollout or stale student version")
@@ -133,6 +149,7 @@ def _store(meta, ids, result):
 async def generate(client, request_id, ids, params, row, extra):
     """Cache hits still occupy and release one logical slot in SlotRouter."""
     _, case, version = _context()
+    cache_only = _h35()
     need(extra["domain"] in DOMAINS and extra["split"] == "train"
          and 0 < len(ids) < len(ids) + int(params["max_tokens"]) <= 65536
          and params["temperature"] == params["top_p"] == params["repetition_penalty"] == 1
@@ -144,6 +161,7 @@ async def generate(client, request_id, ids, params, row, extra):
     if cached is not None:
         await client.restore_p01(request_id, row, ids, params, len(cached.token_ids), version)
         return cached
+    need(not cache_only, f"Missing frozen H35 rollout row {row}")
     result = await client.generate(request_id=request_id, priority=row, prompt_ids=ids, sampling_params=params)
     return await asyncio.to_thread(_store, meta, ids, result)
 
@@ -167,6 +185,7 @@ def _freeze(batch, order, binding):
              ("old_log_probs", "<f4", total), ("influence_reward", "<f4", len(order)))
     storage = {}
     saved = path.exists()
+    need(not _h35() or saved, "Missing frozen H35 scores")
     if saved:
         header, payload, sig = _read(path)
         need(header == binding and len(payload) == 4 * (2*positions+total+len(order)),
@@ -217,6 +236,13 @@ def attach_rows(batch, step):
     info, data = batch.non_tensor_batch, batch.batch
     rows = [int(x) for x in info["p01_cache_row"]]
     order = sorted(range(len(rows)), key=rows.__getitem__)
+    cache_only = _h35()
+    manifest = folder / "complete.json"
+    if cache_only:
+        need(not manifest.is_symlink() and manifest.is_file()
+             and hashlib.sha256(manifest.read_bytes()).hexdigest() == H35_ROLLOUT_SHA,
+             "Unverified H35 cache manifest")
+        need(list(info["p01_cache_hit"]) == [1] * BATCH, "H35 requires every row from cache")
     need(step == version+1 and [rows[i] for i in order] == list(range(BATCH))
          and "p01_row" not in data, "Missing or repeated P01 row")
     ids = [info["extra_info"][i]["sample_id"] for i in order]
@@ -235,6 +261,9 @@ def attach_rows(batch, step):
                    batch_sha256=digest(hashes), response_tokens=sum(map(int, info[FIELDS[4]])),
                    prompt_tokens=sum(map(int, info[FIELDS[3]])))
     summary["scores_sha256"] = _freeze(batch, order, summary)
-    publish(folder / "complete.json", encode(summary))
+    if cache_only:
+        need(digest(summary) == H35_ROLLOUT_SHA, "H35 rows or scores differ from original A10")
+    else:
+        publish(manifest, encode(summary))
     data["p01_row"] = torch.tensor(rows, dtype=torch.long)
     print("[P01] rollout bound", summary, "reused", sum(map(int, info["p01_cache_hit"])), flush=True)
