@@ -21,6 +21,8 @@ from . import control_worker as cw, plan, receipts, val_execution as ve
 SCHEMA = "direct-p01-two-node-v1"
 SPACE = 80_000_000_000
 CASES = ('a10','a55','b50')
+FOLLOWUPS = ('a55','b50')
+PREDECESSOR = '5c6c6a809ed3ca11c6eb1d93867ca31dff19ae7f'
 PINS = \
 {
   "a10": {
@@ -142,7 +144,7 @@ def preview(case,m,req,rows):
                 counts=s.counts,ordered_ids=digest(s.pending_ids))
 
 
-def prepare():
+def prepare(followups=False):
     validate_release()
     from d4_mopd import assets,preflight
     from d4_mopd.cpu_replay import compiler_runtime
@@ -156,7 +158,7 @@ def prepare():
         versions=preflight.environment(gpu_packages=True)
         m=rows=None
         proof={}
-        for case in CASES:
+        for case in (FOLLOWUPS if followups else CASES):
             root,src=BASE/case,SOURCE/case[0]
             root.mkdir(exist_ok=True)
             check(root.resolve()==root,'Bad root')
@@ -199,7 +201,8 @@ def prepare():
             write(root/'ready.json',ready)
             proof[case]=sha(root/'ready.json')
             print(case,'CPU PASS',replay,flush=True)
-        write(BASE/'prepared.json',dict(revision=REV,cases=proof,**stamp()))
+        scope = {'predecessor':PREDECESSOR} if followups else {}
+        write(BASE/'prepared.json',dict(revision=REV,cases=proof,**scope,**stamp()))
 
 
 def verify_inputs(req):
@@ -267,7 +270,30 @@ def passed(case):
     return True
 
 
+def fence(case):
+    return dict(kind='P01_DELEGATED',case=case,predecessor=PREDECESSOR,
+                successor=REV,proof=sha(BASE/'prepared.json'))
+
+
+def scheduled_cases():
+    # Older releases run the serial A10 -> A55/B50 protocol. A separate
+    # follow-up release must never request A10 or share its writable roots.
+    proof=read(BASE/'prepared.json',{})
+    if 'predecessor' not in proof:
+        check(not proof or set(proof['cases'])==set(CASES),'Incomplete campaign')
+        return CASES
+    check(proof['predecessor']==PREDECESSOR and proof['revision']==REV!=PREDECESSOR
+          and set(proof['cases'])==set(FOLLOWUPS),'Invalid follow-up campaign')
+    prior=BASE.parent/('direct_p01_'+PREDECESSOR)
+    for case in FOLLOWUPS:
+        stop=prior/case/'STOP'
+        check(stop.resolve()==stop and read(stop)==fence(case),'Prior scheduler not fenced: '+case)
+    return FOLLOWUPS
+
+
 def eligible(case):
+    if scheduled_cases()==FOLLOWUPS:
+        return case in FOLLOWUPS
     return case in CASES and (case=='a10' or passed('a10'))
 
 
@@ -472,7 +498,7 @@ def observe():
 def snapshot():
     out=dict(revision=REV,supervisor=read(BASE/'supervisor.json'),watcher=read(BASE/'watcher.json'),
              finished=read(BASE/'finished.json'),cases={})
-    for case in CASES:
+    for case in scheduled_cases():
         root=BASE/case
         info=dict(progress=progress(root),owner=read(root/'owner.json',{}).get('id'),
                   passed=read(root/'pass.json'),blocked=read(root/'blocked.json'),poll=read(root/'poll.json'),jobs={})
@@ -488,7 +514,7 @@ def snapshot():
 
 def done():
     return all((BASE/c/'pass.json').exists() and passed(c) and not any(
-               (BASE/c/f'{q}.json').exists() for q in QUEUES) for c in CASES)
+               (BASE/c/f'{q}.json').exists() for q in QUEUES) for c in scheduled_cases())
 
 
 def supervisor():
@@ -496,7 +522,7 @@ def supervisor():
         client=pbs.PBS(BASE/'commands.jsonl')
         while not (BASE/'STOP').exists():
             write(BASE/'supervisor.json',cw.process())
-            for case in CASES:
+            for case in scheduled_cases():
                 try:
                     if eligible(case):
                         cycle(case,client)
@@ -534,16 +560,17 @@ def watcher():
 def launch():
     with lock(BASE/'prepare.lock'):
         check(not (BASE/'STOP').exists() and not (BASE/'finished.json').exists(),'Disabled or done')
-        for case in CASES:
+        cases=scheduled_cases()
+        for case in cases:
             verify_inputs(build(case,'spot','0'*32))
         proof=sha(BASE/'prepared.json')
         if not (BASE/'enabled.json').exists():
             write(BASE/'enabled.json',dict(proof=proof,**stamp()))
-        check(enabled('a10') or passed('a10'),'A10 blocked')
+        check(enabled(cases[0]) or passed(cases[0]),'Initial case blocked')
         if not active(BASE/'watcher.lock'):
             spawn('watcher')
     for _ in range(60):
-        if active(BASE/'watcher.lock') and active(BASE/'supervisor.lock') and (BASE/'a10/poll.json').exists():
+        if active(BASE/'watcher.lock') and active(BASE/'supervisor.lock') and (BASE/cases[0]/'poll.json').exists():
             break
         time.sleep(1)
     observe()
@@ -552,8 +579,10 @@ def launch():
 if __name__=='__main__':
     os.umask(0o077)
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['prepare','launch','watcher','supervisor','worker','observe'])
+    parser.add_argument('action',choices=['prepare','prepare_followups','launch','watcher','supervisor','worker','observe'])
     parser.add_argument('folder',type=Path,nargs='?')
     args=parser.parse_args()
     validate_release()
+    if args.action=='prepare_followups':
+        raise SystemExit(prepare(followups=True))
     raise SystemExit(worker(args.folder) if args.action=='worker' else globals()[args.action]())

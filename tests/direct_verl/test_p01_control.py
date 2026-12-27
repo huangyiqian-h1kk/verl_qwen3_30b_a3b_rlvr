@@ -144,3 +144,64 @@ def test_unknown_cannot_cancel(env):
     c.write(env/'a10/spot.json',dict(job,folder='/foreign'))
     c.cycle('a10',cl)
     assert not cl.retired and len(cl.jobs)==2 and c.read(env/'a10/poll.json')['errors']
+
+
+@pytest.fixture
+def followup(env,monkeypatch):
+    old=env/('direct_p01_'+c.PREDECESSOR)
+    new=env/'direct_p01_new'
+    monkeypatch.setattr(c,'BASE',new)
+    c.write(new/'prepared.json',dict(predecessor=c.PREDECESSOR,revision=c.REV,
+                                     cases={'a55':'a','b50':'b'}))
+    c.write(new/'enabled.json',dict(proof=c.sha(new/'prepared.json')))
+    for case in c.FOLLOWUPS:
+        c.write(old/case/'STOP',c.fence(case))
+    return old,new
+
+
+def test_followups_both_queues_before_a10(followup):
+    old,new=followup
+    cl=Client()
+    for _ in range(2):
+        for case in c.CASES:c.cycle(case,cl)
+    assert [(j['case'],j['queue']) for j in cl.jobs.values()]==[
+        (c1,q) for c1 in ('a55','b50') for q in ('spot','reserved')]
+    assert not c.enabled('a10') and not c.done()
+    assert set(c.snapshot()['cases'])=={'a55','b50'}
+    assert not (old/'a10').exists()
+    c.write(new/'a55/owner.json',dict(id='1.pbs1',queue='spot'))
+    cl.rows['1.pbs1']=dict(job_state='R')
+    c.cycle('a55',cl)
+    assert cl.retired==['2.pbs1']
+    assert (new/'b50/reserved.json').exists()
+
+
+@pytest.mark.parametrize('bad',['missing','wrong','proof'])
+def test_followups_require_both_fences(followup,bad):
+    old,new=followup
+    stop=old/'a55/STOP'
+    if bad=='missing':stop.unlink()
+    if bad=='wrong':c.write(stop,c.fence('b50'))
+    if bad=='proof':c.write(stop,dict(c.fence('a55'),proof='other'))
+    with pytest.raises(c.pbs.Unknown):c.enabled('b50')
+
+
+def test_followup_no_extra_job_after_done(followup,monkeypatch):
+    old,new=followup
+    monkeypatch.setattr(c,'passed',lambda case:case in c.FOLLOWUPS)
+    for case in c.FOLLOWUPS:c.write(new/case/'pass.json',{})
+    assert c.done()
+    c.write(new/'b50/spot.json',{'pending':True})
+    assert not c.done()
+
+
+def test_followups_keep_other_queue_after_admin(followup):
+    old,new=followup
+    cl=Client()
+    c.cycle('b50',cl)
+    c.write(new/'b50/owner.json',dict(id='2.pbs1',queue='reserved'))
+    cl.rows['2.pbs1']=dict(job_state='F',Exit_status=271,comment='Job run at node and terminated by root@login2')
+    c.cycle('b50',cl)
+    assert len(cl.jobs)==2 and not c.read(new/'b50/owner.json')
+    assert (new/'b50/spot.json').exists() and not (new/'b50/reserved.json').exists()
+    assert c.read(new/'b50/reserved_retry.json')['after']>c.time.time()+1190
