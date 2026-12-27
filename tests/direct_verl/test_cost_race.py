@@ -6,6 +6,15 @@ from d3_mopd.pbs import write,read,lock
 from direct_verl import cost_control as c, cost_race as race, cost_checkpoint as cp, cost_legacy as lg
 from test_cost_control import ref
 
+# PBS comment recorded for the interrupted dual probe 3317156.pbs1.
+ADMIN_RUN = (
+    "Job run at Sun Dec 27 at 06:37 on "
+    "(hnode621[0]:njobs_rt_HF=1:ngpus=4:mem=1006632960kb:ncpus=96+"
+    "hnode621[1]:ngpus=4:mem=1006632960kb:ncpus=96)+"
+    "(hnode623[0]:njobs_rt_HF=1:ngpus=4:mem=1006632960kb:ncpus=96+"
+    "hnode623[1]:ngpus=4:mem=1006632960kb:ncpus=96) and terminated by root@login2"
+)
+
 class MockPBS(pbs.PBS):
     def __init__(self,base):
         super().__init__(base/"fake.jsonl")
@@ -100,12 +109,13 @@ def test_spot_begins_only_after_verified_yield_and_both_locks(sim,monkeypatch):
     assert race.acquire(rs,js,m) is True and read(fs/"restore.json")==saved
     assert read(r/"owner.json")["id"]==js and len(m.calls)==2
 
-def test_admin_deletion_reserved_then_resume(sim,monkeypatch):
+@pytest.mark.parametrize("comment", ["Job deleted at request of root@login2", ADMIN_RUN])
+def test_admin_deletion_reserved_then_resume(sim,monkeypatch,comment):
     r,m=sim
     race.cycle("dual",m)
     fr,rr,jr=start(r,m,"reserved")
     assert race.acquire(rr,jr,m)
-    m.states[jr]=dict(job_state="F",Exit_status=271,comment="Job deleted at request of root@login2")
+    m.states[jr]=dict(job_state="F",Exit_status=271,comment=comment)
     saved=dict(step=172,attempt=fr.name,identity=rr["identity"])
     monkeypatch.setattr(cp,"latest",lambda req:saved)
     race.cycle("dual",m)
@@ -117,13 +127,31 @@ def test_admin_deletion_reserved_then_resume(sim,monkeypatch):
     assert j2!=jr and race.acquire(r2,j2,m) and read(f2/"restore.json")==saved
     assert len(m.calls)==3
 
-def test_failure_halts_race_and_retires_queued_peer(sim):
+@pytest.mark.parametrize("status,code,comment", [
+    ("F",271,ADMIN_RUN.replace("root@", "user@")),
+    ("F",271,ADMIN_RUN + " after an application failure"),
+    ("F",271,"unexpected prefix " + ADMIN_RUN),
+    ("F",271,"Job run at invalid on (invalid) and terminated by root@login2"),
+    ("F",None,ADMIN_RUN), ("F",1,ADMIN_RUN), ("F",0,ADMIN_RUN), ("R",271,ADMIN_RUN),
+])
+def test_long_pbs_comment_requires_terminal_admin_evidence(tmp_path,status,code,comment):
+    row=dict(job_state=status,Exit_status=code,comment=comment)
+    assert race.external(row,tmp_path,MockPBS(tmp_path),"3317156.pbs1") is None
+
+@pytest.mark.parametrize("error", ["worker_error.json","gpu_node_0.json","cuda_runtime_1.json"])
+def test_long_pbs_comment_does_not_override_local_failure(tmp_path,error):
+    write(tmp_path/error,dict(status="FAIL"))
+    row=dict(job_state="F",Exit_status=271,comment=ADMIN_RUN)
+    assert race.external(row,tmp_path,MockPBS(tmp_path),"3317156.pbs1") is None
+
+@pytest.mark.parametrize("comment", ["Job deleted at request of root@login2", ADMIN_RUN])
+def test_failure_halts_race_and_retires_queued_peer(sim,comment):
     r,m=sim
     race.cycle("dual",m)
     fr,rr,jr=start(r,m,"reserved")
     assert race.acquire(rr,jr,m)
     write(fr/"result.json",dict(status="FAIL",error="CUDA out of memory"))
-    m.states[jr]=dict(job_state="F",Exit_status=271,comment="Job deleted at request of root@login2")
+    m.states[jr]=dict(job_state="F",Exit_status=271,comment=comment)
     for _ in range(3):race.cycle("dual",m)
     assert read(r/"blocked.json")["id"]==jr and race.done("dual") and not c.enabled("d3")
     assert len(m.calls)==3 and m.calls[-1]==["qdel","2.pbs1"]

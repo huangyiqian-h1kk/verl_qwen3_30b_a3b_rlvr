@@ -107,6 +107,13 @@ def external(row,f,client,jid):
     pattern = r"(?:terminated by|Job (?:to be )?deleted at request of) root@[\w.-]+"
     if re.fullmatch(pattern,comment,re.I):
         return "ADMIN"
+    # ABCI appends the termination to the original placement for running jobs.
+    # Require the entire PBS sentence and the observed terminal SIGTERM code.
+    if row.get("job_state")=="F" and code=="271" and re.fullmatch(
+            r"Job run at [A-Za-z]{3} [A-Za-z]{3} \d{1,2} at \d{2}:\d{2} on "
+            r"\(hnode\d+[\w:=+.\[\]-]+\)(?:\+\(hnode\d+[\w:=+.\[\]-]+\))* "
+            r"and terminated by root@login\d+", comment):
+        return "ADMIN"
     if re.search("request of|terminated by|deleted by",comment,re.I):
         return None
     trace=client.command(["tracejob","-n","2",jid])
