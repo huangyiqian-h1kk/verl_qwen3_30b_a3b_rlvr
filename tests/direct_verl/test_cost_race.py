@@ -176,3 +176,81 @@ def test_spot_winner_revokes_reserved_before_qdel(sim):
     assert m.calls[-1]==["qdel","1.pbs1"] and (queued/"revoked.json").exists()
     assert race.acquire(read(queued/"request.json"),"1.pbs1",m) is False
     assert read(r/"owner.json")["id"]==js
+
+
+# Redacted Ray 2.55.1 signature from the aborted Reserved probe 3323103.
+RAY_NODE = (
+    "The actor died unexpectedly before finishing this task.\n"
+    "\tclass_name: Runner\n\tactor_id: abc123\n\tpid: 123\n"
+    "\tnamespace: test\n\tip: 127.0.0.1\n"
+    "The actor died because its node has died. Node Id: abc123\n"
+    "\tthe actor's node was terminated expectedly: received SIGTERM"
+)
+NEVER_RAN = "\nThe actor never ran - it was cancelled before it started running."
+
+
+def ray_failure(identity, error=RAY_NODE + NEVER_RAN):
+    return dict(status="FAIL", identity=identity, error=error,
+                traceback="Traceback (most recent call last):\n    raise value\n"
+                          "ray.exceptions.ActorDiedError: " + error + "\n")
+
+
+@pytest.mark.parametrize("suffix", [NEVER_RAN, ""])
+def test_ray_node_admin_retry_preserves_spot_and_cooldown(sim, suffix):
+    root, client = sim
+    race.cycle("dual", client)
+    spot = read(root/"spot.json")
+    f, req, jid = start(root, client, "reserved")
+    assert race.acquire(req, jid, client)
+    write(f/"result.json", ray_failure(req["identity"], RAY_NODE + suffix))
+    client.states[jid] = dict(job_state="F", Exit_status=271, comment=ADMIN_RUN)
+    race.cycle("dual", client)
+    assert read(f/"terminal.json")["outcome"] == "ADMIN"
+    assert read(root/"reserved_retry.json")["after"] > time.time() + 1190
+    assert not race.done("dual") and not race.done("vanilla") and not race.done("d3")
+    assert not (root/"blocked.json").exists() and not (root/"owner.json").exists()
+    race.cycle("dual", client)
+    assert len(client.calls) == 2 and not (root/"reserved.json").exists()
+    write(root/"reserved_retry.json", dict(after=0))
+    race.cycle("dual", client)
+    assert len(client.calls) == 3 and read(root/"spot.json") == spot
+    assert read(root/"reserved.json")["folder"] != str(f)
+    assert all(call[0] == "qsub" for call in client.calls)
+
+
+@pytest.mark.parametrize("bad", [
+    "wrong-id", "no-identity", "trace", "nested", "mismatch", "oom", "sigkill",
+    "worker", "cuda", "gpu", "not-final", "other-exit", "non-admin", "no-evidence"
+])
+def test_ray_node_failure_needs_explicit_consistent_evidence(tmp_path, bad):
+    result = ray_failure("right")
+    row = dict(job_state="F", Exit_status=271, comment=ADMIN_RUN)
+    if bad == "wrong-id":
+        result["identity"] = "other"
+    if bad == "no-identity":
+        result.pop("identity")
+    else:
+        write(tmp_path/"request.json", dict(identity="right"))
+    if bad == "trace":
+        result["traceback"] = result["traceback"].replace("ActorDiedError", "RayTaskError")
+    if bad == "nested":
+        result["traceback"] = "Traceback (most recent call last):\nRuntimeError\n" + result["traceback"]
+    if bad == "mismatch":
+        result["error"] = "CUDA out of memory"
+    if bad == "oom":
+        result = ray_failure("right", RAY_NODE + "\nRuntimeError: CUDA out of memory")
+    if bad == "sigkill":
+        result = ray_failure("right", RAY_NODE.replace("SIGTERM", "SIGKILL"))
+    if bad in ("worker", "cuda", "gpu"):
+        name = dict(worker="worker_error", cuda="cuda_runtime_0", gpu="gpu_node_1")[bad]
+        write(tmp_path/(name + ".json"), dict(status="FAIL"))
+    if bad == "not-final":
+        row["job_state"] = "R"
+    if bad == "other-exit":
+        row["Exit_status"] = 1
+    if bad == "non-admin":
+        row["comment"] = ADMIN_RUN.replace("root@", "user@")
+    if bad == "no-evidence":
+        row["comment"] = "terminated by unknown"
+    write(tmp_path/"result.json", result)
+    assert race.external(row, tmp_path, MockPBS(tmp_path), "3323103.pbs1") is None

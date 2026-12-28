@@ -82,6 +82,25 @@ def _bound(case,q,job):
     return req,f
 
 
+def _ray_node_sigterm(result):
+    """A dead actor alone does not establish a scheduler termination."""
+    trace = result.get("traceback")
+    error = result.get("error")
+    if not isinstance(trace, str) or not isinstance(error, str):
+        return False
+    # Ray can report this both before the Runner starts and during a task.
+    # Match the final exception and its complete message in the same receipt.
+    return (trace.count("Traceback (most recent call last):") == 1
+            and trace.rstrip().endswith("\nray.exceptions.ActorDiedError: " + error.rstrip())
+            and re.fullmatch(
+                r"The actor died unexpectedly before finishing this task\.\n"
+                r"(?:[ \t]+(?:class_name|actor_id|pid|namespace|ip): [^\r\n]+\n)*"
+                r"The actor died because its node has died\. Node Id: [0-9a-f]+\n"
+                r"[ \t]*the actor's node was terminated expectedly: received SIGTERM"
+                r"(?:\nThe actor never ran - it was cancelled before it started running\.)?",
+                error.rstrip()) is not None)
+
+
 def external(row,f,client,jid):
     """Exit codes alone are insufficient. Require scheduler attribution."""
     code = str(row.get("Exit_status"))
@@ -97,7 +116,11 @@ def external(row,f,client,jid):
         bridge=ray_exit_trace(result)
         direct=(details.get("type")=="SystemExit" and details.get("code")==15
                 and "in sigterm_handler" in result.get("traceback",""))
-        if not (bridge or direct) or result.get("identity")!=read(f/"request.json",{}).get("identity"):
+        identity = read(f/"request.json",{}).get("identity")
+        if not identity or result.get("identity") != identity:
+            return None
+        if not (bridge or direct) and not (
+                row.get("job_state") == "F" and code == "271" and _ray_node_sigterm(result)):
             return None
     if code=="-29" and re.search("walltime|wall time",comment,re.I):
         return "WALLTIME"
