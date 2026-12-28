@@ -19,6 +19,11 @@ def options(ctrl):
     check(type(cfg.get("r1_reserved_only", False)) is bool, "invalid R1 route")
     check(cfg.get("storage_admission", "aggregate") in ("aggregate", "per_job"),
           "unknown storage admission mode")
+    check(type(cfg.get("formal_spot", False)) is bool, "invalid SPOT policy")
+    if cfg.get("formal_spot"):
+        check(cfg.get("admission_mode") == "d3_formal_only" and not cfg.get("r1_reserved_only")
+              and type(cfg.get("spot_hours")) is int and 1 <= cfg["spot_hours"] <= 24,
+              "invalid formal SPOT configuration")
     return cfg
 
 
@@ -36,12 +41,33 @@ def spec_for(ctrl, name, nodes):
         frozen(rel, revision)
         check(rel.resolve() == rel, "worker release must be a frozen sibling")
     path = rel/"d3_mopd/payload.sh"
-    queues = ["reserved"] if name == "r4" or cfg.get("r1_reserved_only") else ["reserved", "spot"]
+    # In paired mode the original Reserved spec stays immutable under the
+    # existing PBS request. Only the additional job uses the SPOT release.
+    queues = (["reserved"] if name == "r4" or cfg.get("r1_reserved_only") or cfg.get("formal_spot")
+              else ["reserved", "spot"])
     check(name in ctrl.registrations and nodes in (1,2), "invalid topology")
     return dict(root=str(ctrl.root), task=name, release=str(rel), nodes=nodes,
                 payload=str(path), payload_sha=sha(path), python=cfg["python"], hours=24,
                 guardian_sha=sha(rel/"d3_mopd/guardian.py"), pbs_sha=sha(rel/"d3_mopd/pbs.py"),
                 reserve_bytes=2500000000000, queues=queues)
+
+
+def spot_spec(ctrl, state):
+    """Derive a sibling request without modifying the queued Reserved script."""
+    from .promotion import frozen
+    cfg = options(ctrl)
+    base = state["spec"]
+    name = base["task"]
+    check(cfg.get("formal_spot") and state["registration"] == ctrl.registrations[name]
+          and base == spec_for(ctrl, name, base["nodes"])
+          and (base["nodes"] == 2) == bool(state.get("challenge")),
+          "unbound formal SPOT request")
+    rel = g.RELEASE
+    frozen(rel, cfg["release"])
+    path = rel/"d3_mopd/payload.sh"
+    return dict(base, release=str(rel), queues=["reserved", "spot"], formal_spot=True,
+                hours=cfg["spot_hours"], payload=str(path), payload_sha=sha(path),
+                guardian_sha=sha(rel/"d3_mopd/guardian.py"), pbs_sha=sha(rel/"d3_mopd/pbs.py"))
 
 
 def draining(ctrl, state):
@@ -104,7 +130,7 @@ def owner_job(st):
     check(f.parent == pair and str(f) == owner["folder"] and read(f/"owner.json") == owner
           and job["id"] == owner["id"] == read(f/"submitted.json")["id"]
           and req["registration"] == owner["registration"] == st["registration"]
-          and req["spec"] == st["spec"] and req["job"]["folder"] == str(f)
+          and req["spec"] == pbs.effective_spec(st, job) and req["job"]["folder"] == str(f)
           and req["job"]["script_sha"] == job["script_sha"] == sha(f/"stage.pbs")
           and owner["task"] == st["spec"]["task"], "PBS owner changed")
     return owner,job
@@ -122,7 +148,7 @@ def live_owner(ctrl, st, owner, job, *, waiting=False):
                 or w["registration"] != owner["registration"] or (f/"abort.json").exists()
                 or (f/"skipped.json").exists()
                 or (now()-dt.datetime.fromisoformat(owner["utc"])).total_seconds() >
-                    st["spec"]["hours"]*3600 - 1200):
+                    pbs.effective_spec(st, job)["hours"]*3600 - 1200):
             return False
     return True
 
@@ -306,7 +332,7 @@ def advance(ctrl,st,ch):
     else:
         trial=t4_worker.verify(cf)
         check(trial["identity"]==options(ctrl)["identities"][name] and trial["generation"]==token
-              and trial["id"]==cj["id"] and trial["release"]==Path(ch["spec"]["release"]).name,
+              and trial["id"]==cj["id"] and trial["release"]==Path(pbs.effective_spec(ch, cj)["release"]).name,
               "stale qualification")
     gate=Path(st["pair"])/"gate.lock" if st["jobs"] else ctrl.control/(name+".empty.lock")
     with lock(gate,wait=True):
@@ -364,7 +390,7 @@ def advance(ctrl,st,ch):
 def tick(ctrl,states):
     options(ctrl)
     extra=[]
-    for st in reversed(states):  # R4 has only Reserved. Offer it the two slots first.
+    for st in reversed(states):  # Preserve R4 priority for dual-node attempts.
         name=st["spec"]["task"]
         path=g.record(ctrl.root,name,True)
         ch=read(path)
@@ -401,4 +427,3 @@ def tick(ctrl,states):
             ch.update(status="ADOPTED",jobs={})
             ctrl.save(ch)
     return extra
-

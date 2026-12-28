@@ -4,7 +4,7 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from . import UPSTREAM_COMMIT, CONTAINER,checkpoint
+from . import UPSTREAM_COMMIT, CONTAINER,checkpoint,pbs
 from .curriculum import digest, OPTIONS
 from .pbs import check,read,write,sha,stamp
 
@@ -82,7 +82,15 @@ def create():
     if trial:
         check(owner["folder"]==str(attempt.parent),"trial owner mismatch")
     if task=="r4":
-        check(owner["queue"]=="reserved" and os.environ["PBS_QUEUE"]=="R9920261000","R4 formal queue")
+        q=owner["queue"]
+        check(q in pbs.QUEUES and q==job["queue"] and os.environ["PBS_QUEUE"]==pbs.QUEUES[q],
+              "R4 formal queue")
+    if task in ("r1","r4") and owner["queue"]=="spot" and (task=="r4" or spec.get("formal_spot")):
+        check(owner.get("registration")==request.get("registration") and spec["task"]==task
+              and os.environ.get("D3_QUEUE")==job["queue"]=="spot"
+              and os.environ["PBS_QUEUE"]==pbs.QUEUES["spot"] and str(release)==spec["release"],
+              "formal SPOT owner mismatch")
+        pbs.check_spot_policy(base,spec,request.get("registration"))
     if limit==200:
         binding=formal_binding(task,read(run/"recipe.json"),binding)
         proof=read(base/"guardian/adoptions"/(arm+".json"))

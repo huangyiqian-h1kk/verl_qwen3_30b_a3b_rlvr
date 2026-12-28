@@ -109,12 +109,51 @@ def event(path, kind, **fields):
         os.fsync(output.fileno())
 
 
+def queue_allowed(spec, q):
+    """Only an explicitly dual-queue formal R4 request may use SPOT."""
+    return (q in QUEUES and q in spec.get("queues", ())
+            and (spec["task"] != "r4" or q == "reserved"
+                 or (spec.get("formal_spot") is True and spec["queues"] == ["reserved", "spot"])))
+
+
+def effective_spec(state, job):
+    """Keep existing PBS submissions immutable while adding a SPOT sibling."""
+    base = state["spec"]
+    if "spot_spec" not in job:
+        return base
+    from .promotion import frozen
+    spec = job["spot_spec"]
+    check(job["queue"] == "spot" and isinstance(spec, dict)
+          and spec.get("task") in ("r1", "r4") and spec.get("formal_spot") is True
+          and spec.get("queues") == ["reserved", "spot"]
+          and all(k in spec and spec[k] == base[k]
+                  for k in ("root", "task", "nodes", "python", "reserve_bytes"))
+          and type(spec.get("hours")) is int and 1 <= spec["hours"] <= base["hours"],
+          "invalid formal SPOT sibling")
+    release = Path(spec["release"])
+    check(release.parent == Path(base["release"]).parent and release.resolve() == release,
+          "invalid formal SPOT release")
+    frozen(release, release.name)
+    return spec
+
+
+def check_spot_policy(root, spec, registration):
+    """Bind the SPOT opt-in to the current campaign before GPU work."""
+    cfg = read(Path(root) / "guardian/prefer_t4.json", {})
+    task = spec["task"]
+    check(task in ("r1", "r4") and spec.get("formal_spot") is True
+          and spec.get("queues") == ["reserved", "spot"] and str(root) == spec["root"]
+          and cfg.get("formal_spot") is True and cfg.get("release") == Path(spec["release"]).name
+          and registration and cfg.get("registrations", {}).get(task) == registration,
+          "formal SPOT policy or registration changed")
+
+
 def render(spec, job):
     """Every script has a unique absolute path. PBS generally starts in home."""
     q = job["queue"]
     directory = Path(job["folder"])
     check(job["name"] == "0390_d3_" + spec["task"] + "_" + q[0], "job name mismatch")
-    check(q in spec["queues"] and (spec["task"] != "r4" or q == "reserved"), "queue forbidden")
+    check(queue_allowed(spec, q), "queue forbidden")
     cmd = [spec["python"], "-B", "-E", "-s", "-m", "d3_mopd.guardian",
            "worker", "--root", spec["root"], "--attempt", str(directory)]
     return "\n".join([

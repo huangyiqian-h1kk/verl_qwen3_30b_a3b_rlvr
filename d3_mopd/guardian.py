@@ -179,7 +179,10 @@ def worker(root, folder):
     jid = os.environ["PBS_JOBID"]
     check(spec["root"] == str(root) and spec["release"] == str(RELEASE)
           and job["folder"] == str(folder) and ID.fullmatch(jid), "worker identity")
-    check(q in spec["queues"] and (name != "r4" or q == "reserved"), "queue not allowed")
+    check(pbs.queue_allowed(spec, q), "queue not allowed")
+    if spec.get("formal_spot"):
+        check(q == "spot" and job.get("spot_spec") == spec, "unbound SPOT worker")
+        pbs.check_spot_policy(root, spec, request["registration"])
     if "PBS_QUEUE" in os.environ:
         check(os.environ["PBS_QUEUE"] == QUEUES[q], "actual PBS queue mismatch")
     check(job["name"] == os.environ["PBS_JOBNAME"], "wrong job name")
@@ -199,7 +202,7 @@ def worker(root, folder):
     with lock(pair / "gate.lock", wait=True):
         state = read(record(root, name, job.get("challenge")))
         current = state.get("jobs", {}).get(q, {})
-        if (state["spec"] != spec or state["registration"] != request["registration"]
+        if (pbs.effective_spec(state, current) != spec or state["registration"] != request["registration"]
                 or state["status"] != "OPEN" or
                 current.get("folder") != str(folder) or (folder / "revoked.json").exists()
                 or (root / "STOP").exists()):
@@ -283,7 +286,7 @@ def account(rows, states):
             if job.get("id"):
                 seen.add(job["id"])
             if q == "spot":
-                reserved_points += RATE * spec["hours"] * spec["nodes"]
+                reserved_points += RATE * pbs.effective_spec(state, job)["hours"] * spec["nodes"]
     for jid,row in rows.items():
         if jid in seen or row["job_state"] in TERMINAL:
             continue
@@ -301,7 +304,7 @@ def check_final(root, state, job):
     """A saved rollout 200 may still need a fresh allocation for validation."""
     from .checkpoint import recover
     from .curriculum import digest
-    spec = state["spec"]
+    spec = pbs.effective_spec(state, job)
     name = spec["task"]
     run = root / "runs" / name
     recipe = read(run / "recipe.json")
@@ -376,15 +379,28 @@ class Guardian:
         except (OSError, KeyError, TypeError, ValueError, pbs.Unknown):
             return False
 
-    def route_allowed(self, st, queue):
-        if queue not in st["spec"]["queues"]:
-            return False
+    def routes(self, st):
+        # A granted T4 pair is never a source of new direct submissions.
+        # After its owner exits, handoff.tick creates a new challenger.
+        if st.get("handoff"):
+            return ()
         if self.registrations and (self.control / "prefer_t4.json").exists():
             from . import handoff
-            if handoff.options(self).get("r1_reserved_only"):
-                # Old grants can finish, but never admit another job on their spec.
-                return queue == "reserved" and not handoff.draining(self, st)
-        return True
+            cfg = handoff.options(self)
+            if cfg.get("formal_spot"):
+                return ("reserved", "spot")
+            if cfg.get("r1_reserved_only"):
+                return ("reserved",)
+        return st["spec"]["queues"]
+
+    def route_allowed(self, st, queue):
+        return queue in self.routes(st)
+
+    def submission_spec(self, st, q):
+        if q == "spot" and "spot" not in st["spec"]["queues"]:
+            from . import handoff
+            return handoff.spot_spec(self, st)
+        return st["spec"]
 
     def continuation_allowed(self, job):
         folder = Path(job["folder"])
@@ -394,7 +410,8 @@ class Guardian:
         if job.get("challenge"):
             from . import handoff
             state = handoff.bound_candidate(self, state)
-        return (state["registration"] == request["registration"] and state["spec"] == spec
+        return (state["registration"] == request["registration"]
+                and pbs.effective_spec(state, job) == spec == self.submission_spec(state, job["queue"])
                 and state["status"] == "OPEN" and state["jobs"].get(job["queue"]) == job
                 and self.route_allowed(state, job["queue"]) and request["job"] == job
                 and folder.parent == Path(state["pair"])
@@ -413,7 +430,7 @@ class Guardian:
         self.save(st)
 
     def end_job(self, st, q, job, row):
-        spec = st["spec"]
+        spec = pbs.effective_spec(st, job)
         folder = Path(job["folder"])
         pair = folder.parent
         with lock(pair / "gate.lock", wait=True):
@@ -481,9 +498,13 @@ class Guardian:
         folder = Path(job["folder"])
         request = read(folder / "request.json")
         check(folder.parent == Path(st["pair"]) and request["registration"] == st["registration"]
-              and request["spec"] == st["spec"] and request["job"]["script_sha"] == job["script_sha"]
+              and request["spec"] == pbs.effective_spec(st, job) and request["job"]["script_sha"] == job["script_sha"]
               and read(folder / "submitted.json")["id"] == job["id"], "stale backup")
         if (self.root / "STOP").exists() or st["status"] != "OPEN":
+            return True
+        # After T4 adoption the challenger record is closed. Its non-winning
+        # sibling cannot train and must not delay reset if the owner dies.
+        if st.get("handoff") and job.get("challenge") and job["id"] != st["handoff"]["id"]:
             return True
         if not owner or read(folder.parent / "owner.json") != owner:
             return False
@@ -547,7 +568,9 @@ class Guardian:
         for q,job in list(st["jobs"].items()):
             if job["observation"]["job_state"] not in ("Q","H") or job["folder"] == owner.get("folder"):
                 continue
-            cancel = (self.root / "STOP").exists() or st["status"] != "OPEN"
+            cancel = ((self.root / "STOP").exists() or st["status"] != "OPEN"
+                      or bool(st.get("handoff") and job.get("challenge")
+                              and job["id"] != st["handoff"]["id"]))
             if owner:
                 current = st["jobs"][owner["queue"]]
                 check(current.get("id") == owner["id"], "owner identity conflict")
@@ -556,16 +579,16 @@ class Guardian:
                     cancel |= owner["queue"] == "spot" or halfway.get("status") == "PASS"
             if cancel:
                 self.pbs.cancel_queued(job, lambda: self.can_revoke(st, job, owner),
-                                       held_sibling=bool(owner) or st["status"] in ("FINISHING", "NEXT", "RETIRING", "BLOCKING"))
+                                       held_sibling=bool(owner or st.get("handoff")) or st["status"] in ("FINISHING", "NEXT", "RETIRING", "BLOCKING"))
         self.complete(st)
         self.save(st)
 
     def propose(self, st, q):
-        spec = st["spec"]
-        task = spec["task"]
         if self.stopped():
             return
-        check(self.route_allowed(st, q) and (task != "r4" or q == "reserved"), "forbidden route")
+        spec = self.submission_spec(st, q)
+        task = spec["task"]
+        check(self.route_allowed(st, q) and pbs.queue_allowed(spec, q), "forbidden route")
         check(st["status"] in ("READY","OPEN") and q not in st["jobs"], "duplicate task route")
         check(sha(spec["payload"]) == spec["payload_sha"], "payload drift")
         if st["status"] == "READY":
@@ -578,6 +601,8 @@ class Guardian:
             folder = pair / (q + "-" + uuid.uuid4().hex)
         folder.mkdir()
         job = dict(folder=str(folder), queue=q, name="0390_d3_" + task + "_" + q[0])
+        if spec.get("formal_spot"):
+            job["spot_spec"] = spec
         if st.get("challenge"):
             job.update(challenge=True, qualified=bool(st.get("qualified")))
         write(folder / "stage.pbs", pbs.render(spec,job))
@@ -600,7 +625,7 @@ class Guardian:
 
     def admit(self, states):
         waiting = [s for s in states if s["status"] in ("OPEN", "READY")
-                   and len(s["jobs"]) < len(s["spec"]["queues"])
+                   and any(q not in s["jobs"] for q in self.routes(s))
                    and (not s.get("next_after") or now() >= dt.datetime.fromisoformat(s["next_after"]))
                    and (not s["jobs"] or not (Path(s["pair"])/"owner.json").exists())]
         if not waiting or self.stopped():
@@ -625,9 +650,7 @@ class Guardian:
             lane = lane_for(self.root, st)
             if not st["jobs"] and (lane in busy_lanes or active(lane)):
                 continue
-            for q in spec["queues"]:
-                if not self.route_allowed(st, q):
-                    continue
+            for q in self.routes(st):
                 if (not formal_only and q == "reserved" and st.get("challenge") and spec["task"] == "r1"
                         and self.formal_state("r4")["status"] != "DONE"):
                     # Do not take R4's only two slots during a retry backoff.
@@ -653,7 +676,7 @@ class Guardian:
                         ready[q] = False
                 if not ready[q]:
                     continue
-                cost = RATE * spec["nodes"] * spec["hours"] if q == "spot" else Decimal(0)
+                cost = RATE * spec["nodes"] * self.submission_spec(st, q)["hours"] if q == "spot" else Decimal(0)
                 if q == "spot":
                     if point_room is None:
                         user, group = self.pbs.points()

@@ -29,7 +29,7 @@ def _request(folder):
           and owner["task"] == task and owner["registration"] == req["registration"]
           and owner["folder"] == str(folder) and owner["queue"] == job["queue"]
           and owner["id"] == read(folder / "submitted.json")["id"]
-          and job["queue"] in spec["queues"] and (task != "r4" or job["queue"] == "reserved"),
+          and pbs.queue_allowed(spec, job["queue"]),
           "T4 request or owner mismatch")
     return req, owner, root
 
@@ -200,7 +200,7 @@ def _formal(folder, req, owner, root):
         grant = read(folder / "handoff.json")
         check(st["status"] == "OPEN" and not st.get("challenge")
               and st["registration"] == owner["registration"]
-              and st["spec"] == req["spec"] and st["pair"] == str(folder.parent)
+              and job and pbs.effective_spec(st, job) == req["spec"] and st["pair"] == str(folder.parent)
               and _matches(job, id=owner["id"], folder=str(folder))
               and owner == read(folder / "owner.json") == read(folder.parent / "owner.json")
               and st.get("handoff") == grant
@@ -232,6 +232,8 @@ def main():
           and owner["queue"] == os.environ["D3_QUEUE"] and pbs.QUEUES[owner["queue"]] == os.environ["PBS_QUEUE"]
           and owner == read(folder.parent / "owner.json") and req["spec"]["release"] == str(Path.cwd()),
           "T4 job identity changed")
+    if owner["queue"] == "spot" and (owner["task"] == "r4" or req["spec"].get("formal_spot")):
+        pbs.check_spot_policy(root, req["spec"], owner["registration"])
     action = _wait(folder, req, owner, root, direct=True) if req["job"].get("qualified") else "trial"
     if action == "trial":
         _trial(folder, req, owner, root)
