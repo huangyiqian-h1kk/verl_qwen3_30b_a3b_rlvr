@@ -16,7 +16,7 @@ import uuid
 
 from d3_mopd import pbs
 from d3_mopd.pbs import check, lock, read, sha, stamp, write, active, event
-from . import h35_control, h35_math, control_worker as cw, plan, receipts, val_execution as ve
+from . import h35_control, pack22_math, control_worker as cw, plan, receipts, val_execution as ve
 
 SCHEMA = "direct-p01-two-node-v1"
 SPACE = 80_000_000_000
@@ -46,14 +46,14 @@ PINS = \
 }
 REV = cw.RELEASE.name
 DI = cw.RELEASE.parents[1]
-BASE = DI / 'diagnostics' / ('direct_h35_' + REV)
+BASE = DI / 'diagnostics' / ('direct_pack22_' + REV)
 SOURCE = DI / 'campaigns' / (cw.THREE_PREFIX + ve.SOURCE)
 QUEUES = ('spot','reserved')
 PHASES = ('natural','mixed','self','fixed','r3','x','y','repeat')
 
 
 def h35():
-    return BASE.name == 'direct_h35_' + REV
+    return BASE.name == 'direct_pack22_' + REV
 
 
 def validate_release():
@@ -65,8 +65,8 @@ def validate_release():
 def name(case, queue):
     check(case in CASES and queue in QUEUES, 'Unknown queue or case')
     if h35():
-        check(case == 'a10', 'H35 is A10 only')
-        return '0390_h35_' + case + queue[0]
+        check(case == 'a10', 'Pack22 is A10 only')
+        return '0390_pc_' + case + queue[0]
     return '0390_dp_' + case + queue[0]
 
 
@@ -102,7 +102,7 @@ def pin(case, src, p):
     from d4_mopd import checkpoints
     source = DI/'diagnostics'/PINS[case]['path']
     if h35():
-        check(case == 'a10', 'Wrong H35 source')
+        check(case == 'a10', 'Wrong Pack22 source')
         source = BASE.parent/('direct_p01_'+PREDECESSOR)/case/'checkpoints'/'global_step_10'
     dst = checkpoint(case)
     step = int(case[1:])
@@ -168,7 +168,7 @@ def prepare(followups=False):
         versions=preflight.environment(gpu_packages=True)
         m=rows=None
         proof={}
-        check(not (h35() and followups), 'No H35 follow-ups')
+        check(not (h35() and followups), 'No Pack22 follow-ups')
         for case in (('a10',) if h35() else FOLLOWUPS if followups else CASES):
             root,src=BASE/case,SOURCE/case[0]
             root.mkdir(exist_ok=True)
@@ -296,7 +296,7 @@ def scheduled_cases():
     proof=read(BASE/'prepared.json',{})
     if h35():
         check(proof.get('revision') == REV and set(proof['cases']) == {'a10'}
-              and 'predecessor' not in proof, 'Unbound H35 campaign')
+              and 'predecessor' not in proof, 'Unbound Pack22 campaign')
         return ('a10',)
     if 'predecessor' not in proof:
         check(not proof or set(proof['cases'])==set(CASES),'Incomplete campaign')
@@ -434,8 +434,19 @@ def submit(case,q,client):
 
 
 def progress(root):
+    grad = root / 'grad'
+    rounds = [m for m in (pack22_math.ROUNDS if h35() else PHASES) if (grad/f'{m}.json').is_file()]
+    if h35():
+        # Ignore stale fragments of a failed factorial block. They must not
+        # trigger retirement of the still-queued SPOT job after a new start.
+        info = read(grad/'inputs.json', {})
+        owner = read(root/'owner.json', {})
+        if info and not (grad/'factorial.json').is_file():
+            current = not owner or Path(owner['folder']).name == info['attempt']
+            rounds = [m for m in rounds if m in ('repeat', 'self') or
+                      (current and read(grad/f'{m}.json').get('run') == info['run'])]
     return dict(rollouts=len(list((root/'rollout').glob('[0-9][0-9][0-9][0-9].bin'))),
-                rounds=[m for m in (h35_math.ROUNDS if h35() else PHASES) if (root/'grad'/f'{m}.json').is_file()])
+                rounds=rounds)
 
 
 def reconcile(case,q,client):
@@ -459,7 +470,7 @@ def reconcile(case,q,client):
     write(f/'pbs_state.json',dict(record,**stamp()))
     if status not in pbs.TERMINAL:
         if status in ('Q','H') and (not enabled(case) or (owner and owner['id']!=jid and
-                       (owner['queue']=='spot' or len(progress(root)['rounds'])>=(10 if h35() else 4)))):
+                       (owner['queue']=='spot' or len(progress(root)['rounds'])>=4))):
             client.cancel_queued(full,authorize=lambda: read(path)==job and
                                  read(root/'owner.json',{}).get('id')!=jid,held_sibling=True)
             event(BASE/'events.jsonl','RETIRE_SIBLING',case=case,queue=q,id=jid)

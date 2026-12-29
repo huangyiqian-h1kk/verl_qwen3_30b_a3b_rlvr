@@ -108,7 +108,7 @@ def _losses(root, mode):
         )
         peers = [r for r in ranks if r["pp"] == 1 and r["tp"] == 0]
         require(sorted(r["dp"] for r in peers) == [0, 1], "bad loss ownership")
-        names = ("batch",) if mode in ("mixed", "fixed") else DOMAINS
+        names = ("batch",) if mode in ("mixed", "fixed", "coef", "both") else DOMAINS
         scores[side] = {name: sum(r["loss"][name] for r in peers) / 2 for name in names}
     return scores
 

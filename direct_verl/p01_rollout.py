@@ -40,7 +40,7 @@ def _h35():
     root = Path(os.environ["DIRECT_P01_DIR"])
     flag = root / "h35.json"
     enabled = flag.is_file()
-    need(not flag.is_symlink() and (enabled or not any(x.startswith("direct_h35_") for x in root.parts)),
+    need(not flag.is_symlink() and (enabled or not any(x.startswith(("direct_h35_", "direct_pack22_")) for x in root.parts)),
          "Missing or unsafe H35 binding")
     if enabled:
         need(os.environ["DIRECT_P01_CASE"] == "a10" and not (root / "rollout").is_symlink(),

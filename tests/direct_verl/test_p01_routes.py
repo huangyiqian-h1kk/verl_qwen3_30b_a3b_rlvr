@@ -1,5 +1,6 @@
 """CPU tests of the actual compact router interface and hook lifetimes."""
 
+import hashlib
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -125,16 +126,40 @@ def test_exact_replay_after_repacking_and_activation_recompute(meter, fused):
     a = run(meter, "natural", groups)
     assert a["vs_rollout"]["changed_total"] == 22
     assert a["logp"]["math"][0] == 3 and a["logp"]["math"][4] < 1e-6
+    natural_sha = hashlib.sha256(meter.reference.tobytes()).hexdigest()
+    assert a["actual_route_sha"] == a["natural_route_sha"] == natural_sha
+    assert a["target_route_sha"] is None and not a["replay"]
     b = run(meter, "mixed", mixed, True)
     assert b["vs_natural"]["replacements_total"] == 44
-    for mode in ["self", "fixed"]:
+    assert b["pack_sha"] != a["pack_sha"] and b["microbatches"] == a["microbatches"]
+    assert b["actual_route_sha"] != natural_sha
+    coef = run(meter, "coef", mixed, True)
+    assert coef == dict(b, mode="coef")
+    assert coef["natural_route_sha"] == natural_sha and coef["target_route_sha"] is None
+    assert not coef["replay"]
+    for mode in ["self", "fixed", "both"]:
         c = run(meter, mode, groups if mode == "self" else mixed, True)
         assert c["vs_natural"]["changed_total"] == 0
         assert c["replay_recomputes"] == 4
+        assert c["mode"] == mode and c["replay"]
+        assert c["actual_route_sha"] == c["target_route_sha"] == c["natural_route_sha"] == natural_sha
+        assert c["pack_sha"] == (a if mode == "self" else b)["pack_sha"]
     d = run(meter, "r3", groups)
     assert d["vs_natural"]["changed_total"] == 22
     assert d["vs_rollout"]["changed_total"] == 0
-    assert run(meter, "repeat", groups)["vs_natural"]["changed_total"] == 0
+    assert d["target_route_sha"] == hashlib.sha256(meter.rollout.tobytes()).hexdigest() != natural_sha
+    repeat = run(meter, "repeat", groups)
+    assert repeat["vs_natural"]["changed_total"] == 0
+    assert repeat["pack_sha"] == a["pack_sha"]
+
+
+def test_joint_replay_rejects_changed_grouped_targets(meter):
+    groups = [[1, 2], [0]]
+    run(meter, "natural", groups)
+    # Swapping two IDs keeps the expert set intact but changes the table.
+    meter.reference[0, 0, [0, 1]] = meter.reference[0, 0, [1, 0]]
+    with pytest.raises(RuntimeError, match="altered grouped reference"):
+        run(meter, "both", [[0, 2], [1]], True)
 
 
 def test_incomplete_recomputation_fails(meter):

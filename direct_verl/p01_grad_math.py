@@ -114,10 +114,13 @@ def _compare(own, ref, distance, dot):
 
 
 @torch.no_grad()
-def project(shards, h, index, lr, refs, full=True):
+def project(shards, h, index, lr, refs, full=True, *, layer_error=False):
     """Stream the current live g and CPU h. Reference pairs can be on either device."""
     device = shards[0].grad.device
     accum = torch.zeros((1 + LAYERS, len(PARTS), 4), dtype=torch.float64, device=device)
+    layer_delta = torch.zeros_like(accum[..., 0]) if layer_error and refs else None
+    if layer_delta is not None:
+        require(tuple(refs) == ("natural",), "layer errors require one common reference")
     extra = torch.zeros((len(refs), 8), dtype=torch.float64, device=device)
     for s, local, flat in blocks(shards):
         if not s.unique:
@@ -133,7 +136,10 @@ def project(shards, h, index, lr, refs, full=True):
             for k, v in enumerate(
                 (x.square(), y.square(), (a - x).square(), (b - y).square(), a * x, b * y, x * b, a * y)
             ):
-                extra[j, k] += v.sum(dtype=torch.float64)
+                reduced = v.sum(dtype=torch.float64)
+                extra[j, k] += reduced
+                if layer_delta is not None and k == 3:
+                    layer_delta[index[id(s.param)]] += reduced
     vals = sum_world(accum)
     h2, g2, dot, numel = vals.sum(dim=(0, 1)).tolist()
     require(all(math.isfinite(x) for x in (h2, g2, dot)) and min(h2, g2) > 0, "invalid gradient")
@@ -169,6 +175,15 @@ def project(shards, h, index, lr, refs, full=True):
                 reference_h_current_g=lr * xb,
                 current_h_reference_g=lr * ay,
             )
+    if layer_delta is not None:
+        errors = sum_world(layer_delta)
+        require(math.isclose(errors.sum().item(), dy, rel_tol=1e-8, abs_tol=1e-24),
+                "incomplete per-layer gradient error")
+        for i, parts in enumerate(errors.tolist()):
+            layer = layers[str(i) if i else "outside"]
+            for k, err in zip(PARTS, parts, strict=True):
+                if k in layer:
+                    layer[k]["g_delta2"] = err
     return result
 
 

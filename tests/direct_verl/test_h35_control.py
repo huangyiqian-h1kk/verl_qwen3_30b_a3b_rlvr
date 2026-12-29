@@ -4,7 +4,7 @@ import sys
 import os
 
 import pytest
-from direct_verl import engine, h35_control as hc, h35_math as hm, p01_control as c, scale_engine as wire
+from direct_verl import engine, h35_control as hc, pack22_math as hm, p01_control as c, scale_engine as wire
 
 # Share the PBS and worker simulators used by the original diagnostics.
 sys.path.insert(0, str(Path(__file__).parent))
@@ -17,7 +17,7 @@ finally:
 
 @pytest.fixture
 def isolated(env, monkeypatch):
-    base = env / ("direct_h35_" + c.REV)
+    base = env / ("direct_pack22_" + c.REV)
     monkeypatch.setattr(c, "BASE", base)
     c.write(base / "prepared.json", dict(revision=c.REV, cases=dict(a10="pinned")))
     c.write(base / "enabled.json", dict(proof=c.sha(base / "prepared.json")))
@@ -31,7 +31,7 @@ def test_two_queues_single_experiment(isolated, monkeypatch):
             c.cycle(case, cl)
     assert c.scheduled_cases() == ("a10",)
     assert len(cl.jobs) == 2
-    assert {v["name"] for v in cl.jobs.values()} == {"0390_h35_a10r", "0390_h35_a10s"}
+    assert {v["name"] for v in cl.jobs.values()} == {"0390_pc_a10r", "0390_pc_a10s"}
     for job in cl.jobs.values():
         f = Path(job["folder"])
         req = c.read(f / "request.json")
@@ -42,16 +42,16 @@ def test_two_queues_single_experiment(isolated, monkeypatch):
         c.name("b50", "spot")
     cl.rows["2.pbs1"] = dict(job_state="R")
     c.write(isolated / "owner.json", dict(id="2.pbs1",queue="reserved"))
-    for n, mode in enumerate(hm.ROUNDS[:10], 1):
+    for n, mode in enumerate(hm.ROUNDS[:4], 1):
         c.write(isolated / "grad" / f"{mode}.json", {})
         c.cycle("a10", cl)
-        assert cl.retired == ([] if n < 10 else ["1.pbs1"])
+        assert cl.retired == ([] if n < 4 else ["1.pbs1"])
     cl.rows["2.pbs1"] = dict(job_state="F", Exit_status=271, comment="terminated by root@login3")
     c.cycle("a10", cl)
     assert list(cl.jobs)[-1] == "3.pbs1" and cl.jobs["3.pbs1"]["queue"] == "spot"
     monkeypatch.setattr(c.time, "time", lambda: c.read(isolated / "reserved_retry.json")["after"] + 1)
     c.cycle("a10", cl)
-    assert cl.jobs["4.pbs1"]["queue"] == "reserved" and len(c.progress(isolated)["rounds"]) == 10
+    assert cl.jobs["4.pbs1"]["queue"] == "reserved" and len(c.progress(isolated)["rounds"]) == 4
     assert len(cl.jobs) == 4
 
 
@@ -140,3 +140,15 @@ def test_no_sampler_commit(isolated, monkeypatch):
         t._update_actor(batch)
     assert c.read(t.folder / "h35_measurement.json")["optimizer_steps"] == 0
     assert not (t.folder / "update_11.json").exists()
+
+
+def test_interrupted_matrix_cannot_retire_spot_on_restart(isolated):
+    root = isolated
+    c.write(root/'owner.json', dict(folder=str(root/'attempts'/'new')))
+    c.write(root/'grad'/'inputs.json', dict(run="r0",attempt="old"))
+    for mode in hm.ROUNDS[:-1]:
+        c.write(root/'grad'/(mode+'.json'), dict(run="r0"))
+    assert c.progress(root)["rounds"] == ["repeat","self"]
+    c.write(root/'grad'/'inputs.json', dict(run="r1",attempt="new"))
+    c.write(root/'grad'/'natural.json', dict(run="r1"))
+    assert c.progress(root)["rounds"] == ["natural","repeat","self"]

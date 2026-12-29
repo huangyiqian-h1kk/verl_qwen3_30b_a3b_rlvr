@@ -143,7 +143,7 @@ class Student(engine.ActorUpdate):
             self.details["scale_weight_bytes"] = _sync(self, data, sock, True)
         if wire.p01_active(self.step):
             if wire.h35_active(self.step):
-                from .h35_grad import student_rounds
+                from .pack22_grad import student_rounds
             else:
                 from .p01_grad import student_rounds
             require(self.details.get("scale_optimized_dual") == 1 and "p01_row" in data,
@@ -273,7 +273,7 @@ class Reward(engine.ActorUpdate):
             self.weight_bytes = _sync(self, data, self.sock, False)
         if wire.p01_active(self.step):
             if wire.h35_active(self.step):
-                from .h35_grad import reward_rounds
+                from .pack22_grad import reward_rounds
             else:
                 from .p01_grad import reward_rounds
             require(getattr(self, "fast2_probe", False) and "p01_row" in data,

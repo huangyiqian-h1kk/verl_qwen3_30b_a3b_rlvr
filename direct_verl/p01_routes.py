@@ -25,8 +25,10 @@ K, LAYERS, EXPERTS, LOCAL = 8, 48, 128, 1024
 # Loss masks change which examples contribute, never the route source.
 _VLLM = ("r3", "r3x", "r3y", "r512_0", "r512_1", "r256_0", "r256_1", "r256_2", "r256_3")
 _NATIVE = ("natural", "x", "y", "n1024_0", "n512_0", "n512_1", "n256_0", "n256_1", "n256_2", "n256_3")
-REPLAY = ("self", "fixed", *_VLLM)
-MODES = (*_NATIVE, *REPLAY, "mixed", "repeat")
+# Coefficient freezing is local to the loss. Keep each factorial cell's
+# identity in the route trace even when its routing is unchanged.
+REPLAY = ("self", "fixed", "both", *_VLLM)
+MODES = (*_NATIVE, *REPLAY, "mixed", "coef", "repeat")
 # Prompt excludes the final prompt position, which predicts response token 1.
 BINS = ("prompt", "r1_128", "r129_512", "r513_2048", "r2049_8192", "r8193_plus")
 CHUNK = 8192
@@ -303,6 +305,7 @@ class RouteMeter:
         self.seen, self.lp_seen = set(), set()
         self.lp = np.zeros((len(DOMAINS), 5), dtype=np.float64)
         self.microbatches = 0
+        self._pack = hashlib.sha256()
         self.proxies = [_Router(self, i) for i in range(len(self.layers))]
         old_in, old_out = self.engine.prepare_model_inputs, self.engine.prepare_model_outputs
         previous = {name: vars(self.engine).get(name) for name in ("prepare_model_inputs", "prepare_model_outputs")}
@@ -359,6 +362,9 @@ class RouteMeter:
             check(np.array_equal(ids[offsets[j]:offsets[j+1]], self.ids[row]), "input token alignment")
         cu = kwargs["packed_seq_params"].cu_seqlens_q_padded.tolist()
         key = _placed(rows, self.slots, cu, self.seen)
+        # Every rank fingerprints the observed ordered row IDs and padded
+        # boundaries, so equal microbatch counts cannot mask a repartition.
+        self._pack.update(json.dumps([rows, cu], separators=(",", ":")).encode() + b"\n")
         self.frame = dict(key=key, indices={})
         self.microbatches += 1
 
@@ -425,10 +431,22 @@ class RouteMeter:
             check(np.all(self.owned == 1), "unobserved route")
         if self.replay:
             check(np.array_equal(self.actual, self.target), "forward did not replay exact targets")
+        # Hash after TP assembly, in original row/position order, including
+        # top-k order. The existing reference_sha instead binds input/vLLM.
+        actual_sha = hashlib.sha256(memoryview(self.actual)).hexdigest()
+        if self.mode == "natural":
+            self._natural_sha = actual_sha
+        target_sha = None
+        if self.replay:
+            target_sha = hashlib.sha256(memoryview(self.target)).hexdigest()
+            check(actual_sha == target_sha and (self.mode in _VLLM or target_sha == self._natural_sha),
+                  "wrong replay source or altered grouped reference")
         report = dict(mode=self.mode, side=self.side, dp=self.dp, pp=self.pp, tp=self.tp,
                       status="PASS", rows=len(self.rows), layers=self.layers, topk=K,
                       microbatches=self.microbatches, positions=len(self.labels), replay=self.replay,
                       native_fused=self.fused, replay_recomputes=sum(p.hits for p in self.proxies),
+                      pack_sha=self._pack.hexdigest(), actual_route_sha=actual_sha,
+                      natural_route_sha=self._natural_sha, target_route_sha=target_sha,
                       reference_sha=self.meta["input_hash"])
         if self.tp == 0:
             if self.pp == 1:

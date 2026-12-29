@@ -5,9 +5,9 @@ import uuid
 
 from d3_mopd.pbs import check, read, sha, write
 from d4_teachers.common import digest, file_sha
-from . import h35_math, scale_engine
+from . import h35_math, pack22_math, pack22_trace, scale_engine
 
-SCHEMA = "direct-h35-a10-projections-v1"
+SCHEMA = "direct-pack22-a10-k1-training-route-v1"
 PASS_SHA = "ff214de4d64bd7400b960c1f4c0cdbb6a291eefa7d9f1b5a27f2ef1ba5c6b2f9"
 ORIGINAL = "e9fbb1c7c080ff14f8255291acfd2b73e91984e4b3211a54f611bf0107c6d013"
 SCORES = "1acbb677050629496c29846cb53252b3df037fbfc26426a47968e379fad04478"
@@ -37,7 +37,7 @@ def adopt(root, prior, rev, preview):
     from d3_mopd.curriculum import digest as draw_digest
     source = prior / "a10"
     check(source.resolve(strict=True) == source and root.name == "a10" and
-          root.parent.name == "direct_h35_" + rev and sha(source / "pass.json") == PASS_SHA,
+          root.parent.name == "direct_pack22_" + rev and sha(source / "pass.json") == PASS_SHA,
           "Unbound A10 source")
     old = read(source / "pass.json")
     accepted = source / "attempts" / old["attempt"] / "accepted.json"
@@ -59,7 +59,7 @@ def adopt(root, prior, rev, preview):
     rows = [_read(root / "rollout" / f"{i:04d}.bin")[2] for i in range(2048)]
     check(draw_digest(rows) == cache["batch_sha256"], "Corrupt A10 cache")
     spec = dict(schema=SCHEMA, source=str(source), job=old["id"], revision=rev,
-                inputs=original, modes=list(h35_math.ROUNDS), scores=SCORES)
+                inputs=original, modes=list(pack22_math.ROUNDS), scores=SCORES)
     path = root / "h35.json"
     if not path.exists():
         write(path, spec)
@@ -71,20 +71,19 @@ def verify_rounds(root, grad):
     rows, info = grad["rounds"], grad["inputs"]
     original = read(root / "h35.json")["inputs"]
     check(all(info[k] == original[k] for k in ("case","step","counts","folds","rollout","shards"))
-          and info["h35_sha256"] == sha(root / "h35.json") and info["modes"] == list(h35_math.ROUNDS)
+          and info["h35_sha256"] == sha(root / "h35.json") and info["modes"] == list(pack22_math.ROUNDS)
           and info["leaf_counts"] == [list(x) for x in h35_math.LEAF_COUNTS]
           and len(info["leaf_shards"]) == 8 and digest(info) == grad["binding"]
-          and grad["summary"] == h35_math.assess(rows) and "adam" not in grad, "Wrong H35 summary")
+          and grad["summary"] == pack22_math.assess(rows) and "adam" not in grad, "Wrong Pack22 summary")
     for mode, row in rows.items():
         files = [f"{mode}_{side}_{rank}.json" for side in ("g","h") for rank in range(8)]
         check(row["mode"] == mode and row["status"] == "PASS" and row["binding"] == grad["binding"]
               and read(root / "grad" / f"{mode}.json") == row
               and row["checksum"] == digest({k:v for k,v in row.items() if k != "checksum"})
               and row["routes"] == {p:sha(root / "grad" / p) for p in files}, "Invalid H35 round " + mode)
-    for first, last in (("x","y"), ("r3x","r3y")):
-        check(read(root / "grad" / f"block_{first}.json") == dict(run=rows[first]["run"],
-              binding=grad["binding"], checksums={k:rows[k]["checksum"] for k in (first,last)}),
-              "Incomplete paired H35 projection")
+    check(grad["summary"]["single_factorial_run"]
+          and grad["trace"] == pack22_trace.validate(root / "grad", rows),
+          "Unpaired 2x2 cells or incomplete trace evidence")
 
 
 def verify(req, draw):
