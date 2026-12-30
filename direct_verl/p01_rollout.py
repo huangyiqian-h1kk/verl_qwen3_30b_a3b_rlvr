@@ -29,6 +29,7 @@ SCHEMA = "direct-p01-vllm-v1"
 # links to its inputs and must never update or republish any of those files.
 H35_ROLLOUT_SHA = "08ad47e833d9255a55cb8429c24d7269b5a57d88d84c2285e18c87ff24cf0ecc"
 DRAWS = {
+    "a0": "7cac1bf5d8150c19acba77ac1895964db3a3c51081b6192d5cc666ae9c961776",
     "a10": "03c744d0866f38300c04c348f988eff7a98e17dd121bc32e78889dae675911b0",
     "a55": "080d13499e1d5016ad268b489633fb5c30cb4d16fc024d36054e115c0eaccb1f",
     "b50": "9da61567b7ad6e8098cce2fb3d597b6444ae404e06524c8222d85ddde47628a3",
@@ -37,6 +38,7 @@ VERSIONS = ("global_steps", "min_global_steps", "max_global_steps")
 
 
 def _h35():
+    """Only the legacy A10 run consumes an externally supplied read-only archive."""
     root = Path(os.environ["DIRECT_P01_DIR"])
     flag = root / "h35.json"
     enabled = flag.is_file()
@@ -53,6 +55,11 @@ def _context():
     case = os.environ["DIRECT_P01_CASE"]
     need(case in DRAWS and root.is_absolute() and root.is_dir() and ".." not in root.parts,
          "Unbound P01 rollout cache")
+    if case == "a0":
+        need(root.name == case and root.parent.name.startswith("direct_pack0_")
+             and root.parent.parent.name == "diagnostics" and not root.is_symlink()
+             and not (root / "rollout").is_symlink() and not _h35(),
+             "Unsafe initial-weight draw or imported archive")
     return root / "rollout", case, int(case[1:])
 
 
@@ -148,8 +155,8 @@ def _store(meta, ids, result):
 
 async def generate(client, request_id, ids, params, row, extra):
     """Cache hits still occupy and release one logical slot in SlotRouter."""
-    _, case, version = _context()
-    cache_only = _h35()
+    folder, case, version = _context()
+    cache_only = _h35() or (case == "a0" and (folder / "complete.json").exists())
     need(extra["domain"] in DOMAINS and extra["split"] == "train"
          and 0 < len(ids) < len(ids) + int(params["max_tokens"]) <= 65536
          and params["temperature"] == params["top_p"] == params["repetition_penalty"] == 1
@@ -186,6 +193,8 @@ def _freeze(batch, order, binding):
     storage = {}
     saved = path.exists()
     need(not _h35() or saved, "Missing frozen H35 scores")
+    if binding["case"] == "a0":
+        need(saved or not (path.parent / "complete.json").exists(), "Missing committed initial-weight scores")
     if saved:
         header, payload, sig = _read(path)
         need(header == binding and len(payload) == 4 * (2*positions+total+len(order)),
@@ -243,6 +252,9 @@ def attach_rows(batch, step):
              and hashlib.sha256(manifest.read_bytes()).hexdigest() == H35_ROLLOUT_SHA,
              "Unverified H35 cache manifest")
         need(list(info["p01_cache_hit"]) == [1] * BATCH, "H35 requires every row from cache")
+    if case == "a0":
+        need(not manifest.is_symlink() and (not manifest.exists() or list(info["p01_cache_hit"]) == [1] * BATCH),
+             "Initial-weight batch changed after publication")
     need(step == version+1 and [rows[i] for i in order] == list(range(BATCH))
          and "p01_row" not in data, "Missing or repeated P01 row")
     ids = [info["extra_info"][i]["sample_id"] for i in order]

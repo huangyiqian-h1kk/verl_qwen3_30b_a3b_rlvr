@@ -16,7 +16,7 @@ import uuid
 
 from d3_mopd import pbs
 from d3_mopd.pbs import check, lock, read, sha, stamp, write, active, event
-from . import h35_control, pack22_math, control_worker as cw, plan, receipts, val_execution as ve
+from . import h35_control, zero_control, pack22_math, control_worker as cw, plan, receipts, val_execution as ve
 
 SCHEMA = "direct-p01-two-node-v1"
 SPACE = 80_000_000_000
@@ -25,6 +25,11 @@ FOLLOWUPS = ('a55','b50')
 PREDECESSOR = '5c6c6a809ed3ca11c6eb1d93867ca31dff19ae7f'
 PINS = \
 {
+  "a0": {
+    "next_ids": "7cac1bf5d8150c19acba77ac1895964db3a3c51081b6192d5cc666ae9c961776",
+    "sample_ids_sha256": "cd84b89a1a3ce291d60881ba97beef6bb16b4879f971cc90de32063a049ab985",
+    "sampler": "30c92032bcad01d73653f08e51039351fc5fd62804e052c4f295962a9b3d8bb0"
+  },
   "a10": {
     "path": "val1024_a10_20261221_r3/replay/checkpoints/global_step_10",
     "marker": "7bb3f66fcc5bc931558c77b2eebf93c3a5060c81941c0554934acb5a2f01aa8f",
@@ -46,10 +51,14 @@ PINS = \
 }
 REV = cw.RELEASE.name
 DI = cw.RELEASE.parents[1]
-BASE = DI / 'diagnostics' / ('direct_pack22_' + REV)
+BASE = DI / 'diagnostics' / ('direct_pack0_' + REV)
 SOURCE = DI / 'campaigns' / (cw.THREE_PREFIX + ve.SOURCE)
 QUEUES = ('spot','reserved')
 PHASES = ('natural','mixed','self','fixed','r3','x','y','repeat')
+
+
+def zero():
+    return BASE.name == 'direct_pack0_' + REV
 
 
 def h35():
@@ -57,12 +66,15 @@ def h35():
 
 
 def validate_release():
-    check(h35() and cw.RELEASE.parent.name == 'releases' and re.fullmatch('[a-f0-9]{40}', REV)
+    check(zero() and cw.RELEASE.parent.name == 'releases' and re.fullmatch('[a-f0-9]{40}', REV)
           and (cw.RELEASE / 'RELEASE_SHA').read_text().strip() == REV
           and BASE.resolve() == BASE and BASE.is_dir(), 'Not an installed P01 release')
 
 
 def name(case, queue):
+    if zero():
+        check(case == 'a0' and queue in QUEUES, 'Expected only the cold-start a0 diagnostic')
+        return '0390_pk0_' + queue[0]
     check(case in CASES and queue in QUEUES, 'Unknown queue or case')
     if h35():
         check(case == 'a10', 'Pack22 is A10 only')
@@ -78,7 +90,7 @@ def build(case, queue, token):
     r = {k:p[k] for k in ('identity','sampler_identity','manifest','manifest_id',
        'manifest_sha','python','upstream','verl_src','tau','probe_result_sha')}
     start = int(case[1:])
-    return dict(r, p01=case, schema=h35_control.SCHEMA if h35() else SCHEMA, revision=REV, release=str(cw.RELEASE),
+    return dict(r, p01=case, schema=zero_control.SCHEMA if zero() else h35_control.SCHEMA if h35() else SCHEMA, revision=REV, release=str(cw.RELEASE),
                 sources=plan.sources(), arm=case[0], stage='diagnostic', start=start, limit=start+1,
                 folder=str(root/'attempts'/token), root=str(root), nodes=2, hours=3, queue=queue,
                 fast_validation=True, dual_training=True, optimized_dual=True, reserve_bytes=SPACE,
@@ -100,6 +112,11 @@ def checkpoint(case):
 
 def pin(case, src, p):
     from d4_mopd import checkpoints
+    if zero():
+        check(case == 'a0' and p['arm'] == 'a', 'Unexpected source plan')
+        root = BASE / case
+        zero_control.assert_empty_state(root)
+        return copy_metadata(root, src, ('agent.yaml', 'cpu_preflight.json'))
     source = DI/'diagnostics'/PINS[case]['path']
     if h35():
         check(case == 'a10', 'Wrong Pack22 source')
@@ -130,6 +147,10 @@ def pin(case, src, p):
     check(re.fullmatch('[a-zA-Z0-9_.-]+',token) and token not in ('.','..'), 'Bad source attempt')
     paths=['agent.yaml','cpu_preflight.json',f'attempts/{token}/update_{step}.json']
     check(sha(src/paths[-1])==PINS[case]['source_update'], 'Wrong prior lengths')
+    return copy_metadata(root, src, paths)
+
+
+def copy_metadata(root, src, paths):
     for key in paths:
         source_file=src/key
         check(source_file.stat().st_size<32<<20 and source_file.is_file() and not source_file.is_symlink(),
@@ -143,10 +164,16 @@ def preview(case,m,req,rows):
     from d3_mopd.curriculum import digest
     from .sampler import DirectSampler
     s=DirectSampler(rows,m['spec'],req['upstream'],arm=case[0],tau=req['tau'] if case[0]=='a' else 0.)
-    proof=receipts.boundary(req['root'],req,req['start'])
-    s.load_state_dict(proof['sampler'])
+    if not zero():
+        proof=receipts.boundary(req['root'],req,req['start'])
+        s.load_state_dict(proof['sampler'])
     before=s.state_dict()
     indices=s._draw()
+    if zero():
+        from d4_teachers.common import digest as receipt_digest
+        check(case=='a0' and req['start']==before['cursor']==0 and before['sha256']==PINS[case]['sampler']
+              and receipt_digest(sorted(s.pending_ids))==PINS[case]['sample_ids_sha256']
+              and sorted(s.counts.values())==[512]*4, 'Changed initial state or original probe prompts')
     check(s.identity==req['sampler_identity'] and len(s.pending_ids)==2048 and
           s.pending_ids==[rows[i]['sample_id'] for i in indices] and
           digest(s.pending_ids)==PINS[case]['next_ids'], 'CPU sampler differs from historical next step')
@@ -168,8 +195,8 @@ def prepare(followups=False):
         versions=preflight.environment(gpu_packages=True)
         m=rows=None
         proof={}
-        check(not (h35() and followups), 'No Pack22 follow-ups')
-        for case in (('a10',) if h35() else FOLLOWUPS if followups else CASES):
+        check(not ((zero() or h35()) and followups), 'No Pack22 follow-ups')
+        for case in (('a0',) if zero() else ('a10',) if h35() else FOLLOWUPS if followups else CASES):
             root,src=BASE/case,SOURCE/case[0]
             root.mkdir(exist_ok=True)
             check(root.resolve()==root,'Bad root')
@@ -195,11 +222,16 @@ def prepare(followups=False):
             with scale_topology.install():
                 cfg=plan.compose(m,req)
                 native=preflight.validate_native_config(cfg)
-                check(scale_topology.validate_config(cfg)==2 and len(scale_topology._resume_means(cfg.mopd))==4
+                check(scale_topology.validate_config(cfg)==2 and len(scale_topology._resume_means(cfg.mopd))==(0 if zero() else 4)
                       and cfg.trainer.default_local_dir==str(root/'checkpoints')
                       and cfg.mopd.run_dir==cfg.mopd.control_root==str(root) and cfg.data.val_batch_size==1024
                       and not cfg.trainer.del_local_ckpt_after_load and cfg.data.dataloader_num_workers==0,
                       'Non-isolated diagnostic')
+                if zero():
+                    check(cfg.trainer.save_freq==-1 and cfg.trainer.test_freq==-1
+                          and not cfg.trainer.val_before_train and p01_rollout.DRAWS[case]==replay['ordered_ids']
+                          and cfg.actor_rollout_ref.model.path==m['student']['path'],
+                          'Invalid released model, save, validation or rollout configuration')
                 old=OmegaConf.load(src/'cpu_config_3n_200.yaml')
                 for path in ('actor_rollout_ref.actor','actor_rollout_ref.model','distillation','data'):
                     def values(c):
@@ -221,12 +253,14 @@ def prepare(followups=False):
 def verify_inputs(req):
     verify_request(req)
     case,root=req['p01'],Path(req['root'])
+    if zero():
+        zero_control.assert_empty_state(root)
     ready=read(root/'ready.json')
     check(read(BASE/'prepared.json')['cases'][case]==sha(root/'ready.json')
           and ready['sources']==req['sources'] and ready['status']=='PASS' and ready['pins']==PINS[case]
           and ready['identity']==req['identity'] and ready['revision']==REV
           and all(sha(root/k)==v for k,v in ready['files'].items())
-          and sha(checkpoint(case)/'mopd_complete.json')==PINS[case]['marker']
+          and (zero() or sha(checkpoint(case)/'mopd_complete.json')==PINS[case]['marker'])
           and receipts.latest(root,req)==req['start'] and not (root/'validation').exists(),
           'CPU binding, checkpoint or diagnostic root changed')
     return ready
@@ -237,6 +271,8 @@ def verify_results(req):
     ready=verify_inputs(req)
     start,end=req['start'],req['limit']
     draw=ready['preview']
+    if zero():
+        return zero_control.verify(req,draw)
     if h35():
         return h35_control.verify(req,draw)
     from .dual_forward import verify_receipt
@@ -294,6 +330,10 @@ def scheduled_cases():
     # Older releases run the serial A10 -> A55/B50 protocol. A separate
     # follow-up release must never request A10 or share its writable roots.
     proof=read(BASE/'prepared.json',{})
+    if zero():
+        check(proof.get('revision')==REV and set(proof.get('cases', {}))=={'a0'}
+              and 'predecessor' not in proof, 'Unbound cold-start campaign')
+        return ('a0',)
     if h35():
         check(proof.get('revision') == REV and set(proof['cases']) == {'a10'}
               and 'predecessor' not in proof, 'Unbound Pack22 campaign')
@@ -311,7 +351,7 @@ def scheduled_cases():
 
 
 def eligible(case):
-    if h35():
+    if zero() or h35():
         return case in scheduled_cases()
     if scheduled_cases()==FOLLOWUPS:
         return case in FOLLOWUPS
@@ -405,7 +445,7 @@ def external(job,row,client):
 
 def admission(client,q):
     from d3_mopd.guardian import wall_hours
-    check(client.storage()['headroom']>=SPACE*(1 if h35() else len(CASES)),'Insufficient storage')
+    check(client.storage()['headroom']>=SPACE*(1 if zero() or h35() else len(CASES)),'Insufficient storage')
     if q=='spot':
         rows=client.live()
         used,left=client.points()
@@ -435,8 +475,8 @@ def submit(case,q,client):
 
 def progress(root):
     grad = root / 'grad'
-    rounds = [m for m in (pack22_math.ROUNDS if h35() else PHASES) if (grad/f'{m}.json').is_file()]
-    if h35():
+    rounds = [m for m in (pack22_math.ROUNDS if zero() or h35() else PHASES) if (grad/f'{m}.json').is_file()]
+    if zero() or h35():
         # Ignore stale fragments of a failed factorial block. They must not
         # trigger retirement of the still-queued SPOT job after a new start.
         info = read(grad/'inputs.json', {})

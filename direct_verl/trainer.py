@@ -25,7 +25,7 @@ from . import engine, reward
 from .control import require_save_headroom
 from .receipts import handoff_ready, verify_recovery_validation
 from .sampler import DirectSampler, domain_kl
-from .scale_rollout import dual_training_start
+from .scale_rollout import P01_CASES, dual_training_start
 
 
 class MeasurementDone(Exception):
@@ -43,7 +43,7 @@ class Handoff(Exception):
 def _dual_training(c):
     """Keep the two-node production actor separate from the one-update recovery test."""
     if c.get("p01"):
-        need(c.p01 in ("a10","a55","b50") and c.p01 == os.environ["DIRECT_P01_CASE"]
+        need(c.p01 in P01_CASES and c.p01 == os.environ["DIRECT_P01_CASE"]
              and os.environ["DIRECT_P01_DIR"] == c.run_dir and c.direct_arm == c.p01[0]
              and int(c.p01[1:]) == c.segment_start == c.segment_limit-1
              and c.scale_nodes == 2 and c.optimized_dual and c.dual_training,
@@ -58,7 +58,7 @@ def _dual_training(c):
         and c.get("fast_validation") is True and not c.get("three_spot") and not c.get("dual_recovery")
         and c.execution_profile == topology.PROFILE and type(c.direct_tau) in (int, float)
         and (0 < c.direct_tau < float("inf") if c.direct_arm == "a" else c.direct_tau == 0)
-        and dual_training_start(c.segment_start, c.direct_arm) and c.segment_limit == 200)),
+        and dual_training_start(c.segment_start, c.direct_arm) and c.segment_start > 0 and c.segment_limit == 200)),
         "Invalid Direct two-node training segment")
     return enabled
 
@@ -111,6 +111,9 @@ class Trainer(MOPDTrainer):
         sync = self.checkpoint_manager.update_weights
 
         def record_sync(global_steps=None):
+            if c.get("p01") == "a0":
+                need(global_steps == 0 and not (self.folder / "sync_0.json").exists(),
+                     "Initial-weight diagnostic must publish exactly once, at step zero")
             before = time.monotonic()
             metrics = sync(global_steps)
             need(global_steps == self.global_steps, "Sync step mismatch")
@@ -138,9 +141,19 @@ class Trainer(MOPDTrainer):
         self.checkpoint_manager.update_weights = record_sync
 
     def _load_checkpoint(self):
-        super()._load_checkpoint()
         c = self.config.mopd
+        if c.get("p01") == "a0":
+            target = Path(self.config.trainer.default_local_dir)
+            need(_dual_training(c) and engine.h35_active(1) and c.test_checkpoint is None
+                 and target == Path(c.run_dir) / "checkpoints" and not target.is_symlink()
+                 and not any(target.glob("global_step_*")), "Expected released weights with no checkpoint")
+        super()._load_checkpoint()
         need(self.global_steps == c.segment_start, "Controller and native checkpoint disagree")
+        if c.get("p01") == "a0":
+            need(self.global_steps == self.mopd_loaded_step == self.sampler.cursor == 0
+                 and not self.sampler.pending_ids and self.sampler.ratios == dict.fromkeys(DOMAINS, .25)
+                 and self.config.trainer.resume_mode == "disable" and not self.config.trainer.val_before_train,
+                 "Initial-weight diagnostic must start with a fresh uniform Direct A draw")
         if self.global_steps:
             path = Path(self.config.trainer.default_local_dir) / f"global_step_{self.global_steps}"
             proof = read(path / "direct.json")
@@ -206,6 +219,9 @@ class Trainer(MOPDTrainer):
         phase_runtime.assert_training_ready(self)
         c, step = self.config.mopd, self.global_steps
         need(not (Path(c.run_dir) / "STOP").exists(), "STOP requested")
+        if c.get("p01") == "a0":
+            need(step == 1 and engine.h35_active(step) and self.sampler.counts == dict.fromkeys(DOMAINS, 512),
+                 "Unexpected initial-weight measurement")
         need(step <= c.segment_limit and self.sampler.cursor == step * 2048 == self.expected_cursor + 2048,
              "Stale or prefetched curriculum draw")
         record = check_batch(batch, c.effective_spec, c.arm, step, self.sampler.pending_ids,
@@ -253,7 +269,7 @@ class Trainer(MOPDTrainer):
                      "Missing weak signal calibration")
         if c.get("p01") and engine.h35_active(step):
             from d3_mopd.curriculum import digest
-            need(c.p01 == "a10" and step == 11 and diagnostic["metrics"]["h35_no_update"] == 1,
+            need((c.p01, step) in (("a0", 1), ("a10", 11)) and diagnostic["metrics"]["h35_no_update"] == 1,
                  "Unbound H35 measurement")
             draw = dict(counts=self.sampler.counts, ratios=self.sampler.ratios,
                         ordered_ids=digest(self.sampler.pending_ids))
@@ -327,12 +343,14 @@ class Runner(BaseTaskRunner):
             try:
                 trainer.fit()
             except MeasurementDone:
-                need(c.get("p01") == "a10" and engine.h35_active(end) and end == trainer.global_steps == 11
-                     and trainer.mopd_loaded_step == 10 and (folder / "sync_10.json").is_file()
+                start = c.segment_start
+                need((c.get("p01"), start) in (("a0", 0), ("a10", 10)) and engine.h35_active(end)
+                     and end == trainer.global_steps == start + 1 and trainer.mopd_loaded_step == start
+                     and (folder / f"sync_{start}.json").is_file() and not (folder / f"sync_{end}.json").exists()
                      and sampler.cursor == end * 2048 and (folder / "h35_measurement.json").is_file(),
                      "Invalid H35 boundary")
                 write(folder / "driver_done.json",
-                      dict(identity=c.identity, start=10, step=end, weight_step=10, p01=c.p01,
+                      dict(identity=c.identity, start=start, step=end, weight_step=start, p01=c.p01,
                            terminal_draw=sampler.cursor, optimizer_steps=0))
                 return
             except Boundary:

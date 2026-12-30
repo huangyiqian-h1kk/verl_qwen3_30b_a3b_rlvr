@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 
 from d4_mopd import DOMAINS
+from .scale_rollout import P01_CASES
 
 
 CHUNK_BYTES = 16 << 20
@@ -27,7 +28,7 @@ def p01_active(step):
     """Only isolated next-step diagnostics have this pair of environment keys."""
     import os
     case = os.environ.get("DIRECT_P01_CASE")
-    return case in ("a10", "a55", "b50") and bool(os.environ.get("DIRECT_P01_DIR")) and (
+    return case in P01_CASES and bool(os.environ.get("DIRECT_P01_DIR")) and (
         type(step) is int and step == int(case[1:]) + 1)
 
 
@@ -37,10 +38,11 @@ def check(value, message):
 
 
 def h35_active(step):
+    """Both packing measurements bypass Adam. Only A10 requires a frozen input archive."""
     if not p01_active(step):
         return False
     from .p01_rollout import _h35
-    return _h35()
+    return _h35() or step == 1
 
 
 def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimized_dual=False):
@@ -55,7 +57,7 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimi
     reference = dual_recovery or (not training and step == 1)
     measurement = h35_active(step)
     check(metrics.get("h35_no_update", 0) == int(measurement)
-          and (not measurement or (optimized_dual and step == 11
+          and (not measurement or (optimized_dual and step in (1, 11)
                and metrics.get("h35_natural_norm", 0) > 0 and "adam_seconds" not in metrics
                and "load_optimizer_seconds" not in metrics)), "wrong H35 measurement mode")
     updates = int(not measurement)
@@ -76,6 +78,8 @@ def verify_metrics(metrics, step, *, training=False, dual_recovery=False, optimi
           "incorrect reward size or timing")
     counts = [metrics.get("prompts_" + d, -1) for d in DOMAINS]
     if training or dual_recovery:
+        if measurement and step == 1:
+            check(counts == [512]*4, "unexpected initial Direct A draw")
         # The trainer checks exact quotas against the live A/B sampler.
         check(all(n >= 4 and int(n) == n for n in counts) and sum(counts) == 2048,
               "wrong training batch")

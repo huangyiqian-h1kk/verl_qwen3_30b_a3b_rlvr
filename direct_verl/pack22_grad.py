@@ -1,4 +1,4 @@
-"""A10 paired 2x2 diagnostic on a frozen rollout, without parameter updates.
+"""Released-weight paired 2x2 diagnostic on one frozen rollout, no update.
 
 Two cheap controls resume independently. The four mixed interventions are
 one indivisible block: an interrupted block must rebuild the same grouped
@@ -25,8 +25,11 @@ REFS = {m: () if m == "natural" else ("natural",) for m in ROUNDS}
 
 
 def signature(data, step, counts, group):
-    root, info = h35_grad.signature(data, step, counts, group)
-    info.update(modes=list(ROUNDS), schema="pack22-k1-training-top8-v1")
+    require(step == 1 and os.environ["DIRECT_P01_CASE"] == "a0"
+            and tuple(counts) == pack22_trace.ZERO_COUNTS, "Expected initial balanced A0 draw")
+    root, info = base.signature(data, step, counts, group)
+    info.update(weight_step=0, modes=list(ROUNDS), schema=pack22_trace.ZERO_SCHEMA,
+                **pack22_trace.zero_coverage(root, info))
     return root, info
 
 

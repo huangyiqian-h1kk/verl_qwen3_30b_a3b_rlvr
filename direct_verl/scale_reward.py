@@ -314,6 +314,7 @@ def _schedule(c):
                 and c.get("fast_validation") is True and c.get("validation_only", False) is False
                 and type(c.scale_nodes) is int and c.scale_nodes == 2 and arm in ("a", "b")
                 and dual_training_start(start, arm) and type(stop) is int
+                and (start > 0 or (c.get("p01") == "a0" and wire.h35_active(1)))
                 and stop == (start+1 if wire.p01_active(start+1) else 200),
                 "invalid optimized dual training segment")
         return "optimized_" + arm, start, stop
@@ -335,6 +336,9 @@ def _schedule(c):
 
 def _begin(worker, schedule, step):
     mode, start, stop = schedule
+    if mode in _OPTIMIZED and start == 0:
+        require(schedule == ("optimized_a", 0, 1) and step == 1 and wire.h35_active(step),
+                "missing initial-weight no-update binding on worker")
     require(getattr(worker, "scale_schedule", schedule) == schedule
             and step == getattr(worker, "scale_done", start) + 1 and start < step <= stop
             and (mode != "calibration" or step == 1)

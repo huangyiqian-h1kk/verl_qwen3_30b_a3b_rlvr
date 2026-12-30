@@ -39,6 +39,11 @@ def _execute(req, root, folder):
     from d4_mopd.profile_report import memory_summary
     from .trainer import Runner
     m = verify(req["manifest"])
+    if req.get("p01") == "a0":
+        from .p01_rollout import _context
+        need(_context() == (root / "rollout", "a0", 0) and (req["start"], req["limit"]) == (0, 1)
+             and not any((root / "checkpoints").glob("global_step_*")),
+             "Expected an isolated initial-weight run without checkpoints")
     need(latest(root, req) == req["start"] and not (root / "STOP").exists(), "Unexpected launch state")
     for path in (root / "checkpoints").glob("global_step_*"):
         if path.is_dir() and not (path / "mopd_complete.json").exists():

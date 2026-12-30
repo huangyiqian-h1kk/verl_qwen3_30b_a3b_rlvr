@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from d4_mopd import phase_runtime as phase
 from d4_teachers.common import digest, need, read, write
-from .scale_rollout import BATCH, dual_training_start
+from .scale_rollout import BATCH, P01_CASES, dual_training_start
 
 _INPUTS = ("input_ids", "position_ids", "attention_mask", "response_mask", "prompts", "responses")
 
@@ -105,7 +105,7 @@ def verify_receipt(folder, identity, *, step=56, optimized_dual=False, p01=None)
     folder = Path(folder)
     need(type(optimized_dual) is bool and type(step) is int and
          ((56 <= step <= 200 if optimized_dual else step == 56) if p01 is None else
-          optimized_dual and p01 in ("a10", "a55", "b50") and step == int(p01[1:])+1),
+          optimized_dual and p01 in P01_CASES and step == int(p01[1:])+1),
          "Unexpected dual forward step")
     proof = read(folder / f"dual_forward_{step}.json")
     clock = {key: proof[key] for key in ("start_ns", "end_ns", "actor_start_ns", "actor_end_ns")}
@@ -127,7 +127,7 @@ def install(trainer):
         need(cfg.get("dual_training") is True and cfg.get("dual_recovery", False) is False
              and cfg.get("fast_validation") is True and cfg.direct_arm in ("a", "b")
              and cfg.arm == "direct_" + cfg.direct_arm and dual_training_start(start, cfg.direct_arm)
-             and (end == 200 if p01 is None else p01 in ("a10", "a55", "b50")
+             and (start > 0 and end == 200 if p01 is None else p01 in P01_CASES
                   and p01 == f"{cfg.direct_arm}{start}" and end == start+1),
              "Invalid optimized training segment")
     else:

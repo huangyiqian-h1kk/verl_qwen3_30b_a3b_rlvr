@@ -75,6 +75,11 @@ def verify_rounds(root, grad):
           and info["leaf_counts"] == [list(x) for x in h35_math.LEAF_COUNTS]
           and len(info["leaf_shards"]) == 8 and digest(info) == grad["binding"]
           and grad["summary"] == pack22_math.assess(rows) and "adam" not in grad, "Wrong Pack22 summary")
+    verify_factorial(root, grad)
+
+
+def verify_factorial(root, grad):
+    rows = grad["rounds"]
     for mode, row in rows.items():
         files = [f"{mode}_{side}_{rank}.json" for side in ("g","h") for rank in range(8)]
         check(row["mode"] == mode and row["status"] == "PASS" and row["binding"] == grad["binding"]

@@ -37,7 +37,7 @@ def directory(step):
     path = Path(os.environ["DIRECT_P01_DIR"])
     case = os.environ["DIRECT_P01_CASE"]
     require(
-        case in ("a10", "a55", "b50")
+        case in ("a0", "a10", "a55", "b50")
         and step == int(case[1:]) + 1
         and path.is_absolute()
         and path.is_dir()

@@ -17,7 +17,7 @@ from d3_verl import topology as joint
 from d4_mopd import DOMAINS, phase_runtime as phase
 from d4_mopd.phase_runtime import _need
 from d4_teachers.common import read
-from .scale_rollout import (BATCH, CONCURRENCY, VALIDATION_BATCH, VALIDATION_BATCHES, WINDOW,
+from .scale_rollout import (BATCH, CONCURRENCY, P01_CASES, VALIDATION_BATCH, VALIDATION_BATCHES, WINDOW,
                             SlotRouter, dual_training_start)
 
 POOLS = ("global_pool", "teacher_pool", "reward_pool", "extra_pool")
@@ -56,7 +56,7 @@ def validate_config(config):
     _need(type(fast) is bool and not (fast and replay), "Conflicting validation modes")
     diag = c.get("p01")
     if diag:
-        _need(diag in ("a10", "a55", "b50") and c.direct_arm == diag[0]
+        _need(diag in P01_CASES and c.direct_arm == diag[0]
               and start == int(diag[1:]) and limit == start+1 and optimized and fast
               and not c.get("three_spot") and not config.trainer.val_only
               and not config.trainer.val_before_train and roll.enable_rollout_routing_replay
@@ -70,7 +70,7 @@ def validate_config(config):
               "Two-node scale layout is restricted to the A55 recovery test")
     elif dual_training:
         _need(fast and c.get("three_spot", False) is False and c.direct_arm in ("a", "b")
-              and dual_training_start(start, c.direct_arm) and type(limit) is int and limit == 200
+              and dual_training_start(start, c.direct_arm) and start > 0 and type(limit) is int and limit == 200
               and (not config.trainer.val_only or start == 200) and not roll.disable_log_stats,
               "Unsafe Direct two-node training segment")
     elif fast:
@@ -276,7 +276,7 @@ def _load_adapters():
         async def restore_p01(self, request_id, row, ids, params, length, version):
             """Account for a verified cached response without a second decode."""
             _need(os.environ.get("DIRECT_P01_DIR") and dual_training_start(version)
-                  and os.environ.get("DIRECT_P01_CASE") in ("a10", "a55", "b50"), "Not a P01 draw")
+                  and os.environ.get("DIRECT_P01_CASE") in P01_CASES, "Not a P01 draw")
             rank, _ = await self._acquire_server(request_id, priority=row, prompt_ids=ids, sampling_params=params)
             self._release_server(rank, request_id)
             await self._load_balancer.complete.remote(request_id, self._requests.pop(request_id), length, version)

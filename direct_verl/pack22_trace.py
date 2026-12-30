@@ -1,6 +1,7 @@
-"""Torch-free verification of the A10 coefficient × training-route intervention."""
+"""Torch-free verification of coefficient × training-route interventions."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -12,14 +13,54 @@ from d4_teachers.common import digest, file_sha, need, read
 from .h35_math import COUNTS
 from .pack22_math import CELLS, ROUNDS
 
+# Archived A10 traces have a fixed rollout. A0 always binds its own manifest.
 TOKENS = 4_592_273
 LAYER_POSITIONS = 375_695_184
+ZERO_COUNTS = (512,) * 4
+ZERO_SCHEMA = "pack0-k1-training-top8-v1"
 FROZEN = ("self", "coef", "both")
 REPLAY = ("self", "fixed", "both")
 
 
 def _sha(s):
     return isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) is not None
+
+
+def zero_coverage(root, info):
+    """Derive coverage from the scored rollout, independently of rank traces."""
+    case = Path(root).parent
+    path = case / "rollout" / "complete.json"
+    need(case.name == "a0" and not case.is_symlink() and not path.parent.is_symlink()
+         and not path.is_symlink() and path.is_file()
+         and not (case / "h35.json").exists(), "Missing or unsafe A0 evidence")
+    raw = path.read_bytes()
+    meta = json.loads(raw)
+    batch = sum(ZERO_COUNTS)
+    prompt, response = meta["prompt_tokens"], meta["response_tokens"]
+    need(info["case"] == meta["case"] == "a0" and info["step"] == meta["step"] == 1
+         and tuple(info["counts"]) == ZERO_COUNTS and meta["rows"] == batch
+         and info["rollout"] == hashlib.sha256(raw).hexdigest()
+         and all(_sha(meta[k]) for k in ("ordered_ids", "batch_sha256", "scores_sha256"))
+         and type(prompt) is int and type(response) is int and min(prompt, response) >= batch
+         and prompt + response <= batch * 65536, "Unbound or invalid A0 rollout totals")
+    # Row j covers len(prompt_j)+len(response_j)-1 positions in each MoE layer.
+    return dict(response_tokens=response, layer_positions=48 * (prompt + response - batch))
+
+
+def _coverage(root, binding):
+    path = root / "inputs.json"
+    if root.parent.name != "a0" and not path.exists():
+        return COUNTS, TOKENS, LAYER_POSITIONS
+    need(path.is_file() and not path.is_symlink(), "Missing A0 input binding")
+    info = read(path)
+    if root.parent.name != "a0" and info["case"] == "a10":
+        return COUNTS, TOKENS, LAYER_POSITIONS
+    expected = zero_coverage(root, info)
+    signed = {k:v for k,v in info.items() if k not in ("binding", "resumed", "attempt", "run")}
+    need(info["schema"] == ZERO_SCHEMA and info["weight_step"] == 0
+         and info["modes"] == list(ROUNDS) and info["binding"] == digest(signed) == binding
+         and all(info[k] == v for k,v in expected.items()), "Changed A0 gradient input binding")
+    return ZERO_COUNTS, expected["response_tokens"], expected["layer_positions"]
 
 
 def _load(root, row):
@@ -56,7 +97,8 @@ def _coefs(parts):
                 coefficient_delta_squared=d2, coefficient_relative_l2=math.sqrt(d2/n2) if n2 else None)
 
 
-def _k1(mode, current, natural):
+def _k1(mode, current, natural, coverage):
+    expected_counts, expected_tokens, _ = coverage
     frozen = mode in FROZEN
     records = []
     for key, t in current.items():
@@ -75,13 +117,14 @@ def _k1(mode, current, natural):
             records.append(item)
     by_domain = {d: _coefs([r["by_domain"][d] for r in records]) for d in DOMAINS}
     out = _coefs(records)
-    need(tuple(by_domain[d]["rows"] for d in DOMAINS) == COUNTS and out["rows"] == sum(COUNTS)
-         and out["tokens"] == sum(v["tokens"] for v in by_domain.values()) == TOKENS
-         and out["reference_squared"] > 0, "Incomplete A10 K1 coverage")
+    need(tuple(by_domain[d]["rows"] for d in DOMAINS) == expected_counts and out["rows"] == sum(expected_counts)
+         and out["tokens"] == sum(v["tokens"] for v in by_domain.values()) == expected_tokens
+         and out["reference_squared"] > 0, "Incomplete K1 coverage")
     return dict(out, frozen=frozen, by_domain=by_domain)
 
 
-def _side(mode, side, current, natural, mixed):
+def _side(mode, side, current, natural, mixed, coverage):
+    _, expected_tokens, expected_positions = coverage
     replay = mode in REPLAY
     counts = changed = replaced = tokens = 0
     coordinates = set()
@@ -116,8 +159,8 @@ def _side(mode, side, current, natural, mixed):
                      and (not replay or not c["changed_total"]), "Invalid expert-set differences")
                 changed += c["changed_total"]
                 replaced += c["replacements_total"]
-    need(coordinates == set(itertools.product(range(2), repeat=3)) and tokens == TOKENS
-         and counts == LAYER_POSITIONS, "Incomplete A10 TP/PP/DP or token coverage")
+    need(coordinates == set(itertools.product(range(2), repeat=3)) and tokens == expected_tokens
+         and counts == expected_positions, "Incomplete TP/PP/DP or token coverage")
     return dict(layer_positions=counts, changed_total=changed, changed_fraction=changed/counts,
                 replacements_total=replaced, replacement_fraction=replaced/(8*counts))
 
@@ -127,7 +170,8 @@ def validate(root, rows):
     root = Path(root)
     need(set(rows) == set(ROUNDS) and all(rows[m]["mode"] == m for m in ROUNDS)
          and len({rows[m]["run"] for m in CELLS}) == 1,
-         "Incomplete or split A10 factorial block")
+         "Incomplete or split factorial block")
+    coverage = _coverage(root, rows["natural"]["binding"])
     current = {m: _load(root, rows[m]) for m in ROUNDS}
     natural = rows["natural"]
     refs = {natural["run"]: current["natural"]}
@@ -136,7 +180,7 @@ def validate(root, rows):
     for mode in ROUNDS:
         item = rows[mode]
         run = item["run"]
-        need(item["binding"] == natural["binding"], "Unbound A10 trace")
+        need(item["binding"] == natural["binding"], "Unbound training trace")
         if run not in refs:
             archive = root / "references" / digest(run)
             old = read(archive / "natural.json")
@@ -147,12 +191,12 @@ def validate(root, rows):
             checksums[run] = old["checksum"]
             ref = refs[run] = _load(archive, old)
             for side in ("g", "h"):
-                _side("natural", side, ref, ref, None)
-            _k1("natural", ref, ref)
+                _side("natural", side, ref, ref, None, coverage)
+            _k1("natural", ref, ref, coverage)
         need(mode == "natural" or item["paired_reference"] == checksums[run],
-             "Wrong paired A10 natural reference")
+             "Wrong paired natural reference")
         ref, t = refs[run], current[mode]
-        result[mode] = dict(run=run, k1=_k1(mode, t, ref),
-                            **{s: _side(mode, s, t, ref, current["mixed"]) for s in ("g","h")})
+        result[mode] = dict(run=run, k1=_k1(mode, t, ref, coverage),
+                            **{s: _side(mode, s, t, ref, current["mixed"], coverage) for s in ("g","h")})
     json.dumps(result, allow_nan=False)
     return result

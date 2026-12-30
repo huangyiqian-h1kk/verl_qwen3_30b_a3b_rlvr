@@ -36,6 +36,7 @@ unset D4_MOPD_EXECUTION_RECORD
 PYTHONPATH=$("$mopd_python" -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["release"]+":"+r["verl_src"])' "$mopd_request")
 cd "${PYTHONPATH%%:*}"
 if [[ "$mopd_folder" == */diagnostics/direct_p01_*/[ab]*/attempts/* ||
+      "$mopd_folder" == */diagnostics/direct_pack0_*/a0/attempts/* ||
       "$mopd_folder" == */diagnostics/direct_pack22_*/a10/attempts/* ]]; then
   export DIRECT_P01_DIR="${mopd_folder%/attempts/*}"
   export DIRECT_P01_CASE="${DIRECT_P01_DIR##*/}"
