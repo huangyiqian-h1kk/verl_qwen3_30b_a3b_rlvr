@@ -215,6 +215,8 @@ def retire_snapshot(run: Path, *, identity: str, responses: int, expected_source
                 check(ck._inventory(save, entry["rollout_id"]) == proof["files"],
                       "shadow native payload changed")
                 data["retired"].append(dict(entry, retired=stamp()))
+            from .trial_gc import archive_metadata
+            archive_metadata(base, data)
             journal = dict(expected_source=expected_source, best=data.get("best"),
                            digests=[e["digest"] for e in data["retired"] if "cleared" not in e],
                            **stamp())

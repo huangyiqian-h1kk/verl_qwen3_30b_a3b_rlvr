@@ -265,6 +265,47 @@ def classify(job, row):
     return "UNCLASSIFIED"
 
 
+def capacity_interruption(job, row, owner, spec):
+    """Recognize only a quota refusal by this allocation, before a save.
+
+    Reserved workers use a pinned older release. Cross-check their final
+    traceback against the independently recorded host quota and outcome.
+    Stale samples, a generic failed application or an actual I/O failure
+    are not enough to schedule another allocation.
+    """
+    f = Path(job["folder"])
+    if (not owner or owner.get("id") != job["id"] or owner.get("folder") != str(f)
+            or owner.get("task") != spec["task"] or row.get("job_state") not in TERMINAL):
+        return False
+    code = str(row.get("Exit_status"))
+    if code == "66":
+        rec = read(f / "storage_start.json", {})
+        result = read(f / "result.json", {})
+        return (result.get("status") == "FAIL" and result.get("error") == "insufficient storage"
+                and not (f / "outcome.json").exists()
+                and type(rec.get("headroom")) is int and rec["headroom"] < spec["reserve_bytes"])
+    out = read(f / "outcome.json", {})
+    sample = read(f / "storage.json", {})
+    if (code != "1" or out.get("token") != owner or out.get("rc") != 1
+            or out.get("signals") != [] or out.get("status") is not None
+            or (f / "result.json").exists() or type(sample.get("headroom")) is not int
+            or sample["headroom"] >= 2_400_000_000_000):
+        return False
+    try:
+        age = dt.datetime.fromisoformat(out["utc"]) - dt.datetime.fromisoformat(sample["utc"])
+        if not 0 <= age.total_seconds() <= 120:
+            return False
+        log = f / "container_0.log"
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 2**20))
+            tail = stream.read().decode(errors="replace")
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    _, trace, last = tail.rpartition("Traceback (most recent call last):")
+    return bool(trace and 'training.py"' in last and "in guard_save" in last
+                and "d3_mopd.pbs.Unknown: save blocked by capacity or stale quota" in last.splitlines())
+
+
 def wall_hours(row):
     raw = row.get("Resource_List", {}).get("walltime", "")
     check(re.fullmatch(r"\d+:\d\d:\d\d", raw), "missing walltime on another SPOT request")
@@ -438,6 +479,16 @@ class Guardian:
             if owner.get("folder") == str(folder):
                 check(not active(lane_for(self.root, st)), "ended writer still holds lock")
             reason = classify(job, row)
+            if (reason == "PAYLOAD_FAILURE" and self.registrations and spec["task"] == "r4"
+                    and st["registration"] == self.registrations["r4"]
+                    and owner.get("registration") == st["registration"]
+                    and capacity_interruption(job, row, owner, spec)):
+                from . import handoff
+                proof = handoff.latest(self, "r4")
+                if handoff.validated(self, "r4", proof):
+                    reason = "EXTERNAL_CAPACITY"
+                    event(self.log, "CAPACITY_RETRY", job_id=job["id"],
+                          checkpoint=proof["checkpoint_identity"], step=proof["next_rollout_id"])
             if (reason == "UNCLASSIFIED" and q == "spot" and spec["task"] == "r1"
                     and self.registrations and (folder/"reserved_retire.json").exists()):
                 from . import handoff
@@ -459,6 +510,9 @@ class Guardian:
                       requested_ceiling=str(RATE * spec["nodes"] * spec["hours"]))
             write(folder / "terminal.json", report)
             event(self.log, "TERMINAL", report=report)
+            if self.registrations and job.get("challenge"):
+                from . import trial_gc
+                trial_gc.enqueue(self, report)
             st["last_terminal"] = report
             del st["jobs"][q]
             if reason == "PASS":
@@ -664,8 +718,9 @@ class Guardian:
                 # A queued alternative has not allocated its checkpoint space.
                 # Always require enough real space for this worker to start.
                 charged = 0 if per_job_storage else reserved
-                if used["headroom"] < charged + need_bytes:
-                    st["admission"] = dict(reason="storage", reserved=charged, required=need_bytes, **used)
+                required = spec["reserve_bytes"] if per_job_storage else need_bytes
+                if used["headroom"] < charged + required:
+                    st["admission"] = dict(reason="storage", reserved=charged, required=required, **used)
                     self.save(st)
                     continue
                 if q not in ready:
@@ -716,6 +771,8 @@ class Guardian:
                 try:
                     from . import handoff
                     extra = handoff.tick(self, states)
+                    from . import trial_gc
+                    trial_gc.drain(self)
                 except Exception as e:
                     failures["handoff"] = repr(e)
             if not failures:
